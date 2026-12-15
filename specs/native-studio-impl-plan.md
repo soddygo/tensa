@@ -84,9 +84,22 @@
 | 5.7 | SVG 对齐 web | 状态行显示 vision / prefill / preprocess 耗时（metrics）。 |
 | 5.8 | 录音真机验证 | `tests/microphone.rs`（ignored，本机运行，实录音频 1.00 s @ 48 kHz 单声道）+ `Microphone.test.tsx`（macOS host：Record → Stop → 进入转写）。Record 按钮的 accessibility label 现随状态变化。 |
 
-测试：`cargo nextest run` 82 passed（1 skipped 为真机录音用例）。
+测试：`cargo nextest run` 85 passed（1 skipped 为真机录音用例）。
 
 补充（对齐 web 的收尾）：真实服务联调修复（语音请求头、artifact 下载后播放）；Speech 流式合成播放（cpal 输出）、声音克隆保存/删除、chunk 预览；语音**录制工作室**（datasets 列表/创建/删除，clips 添加/录音/删除，导出训练集）；Transcribe 音频播放与按词定位；Music 分类筛选/Library 搜索/复制 CLI 命令；Video Stage-1 尺寸与帧数预设；SVG 示例图与源码视图；Kids 可编辑分镜与三套预设故事板；Transcribe 与 SVG 支持把文件拖进窗口。
+
+收尾二轮（对齐 web 的细节）：
+- Speech：IndexTTS NDJSON 逐句流式（`/v1/audio/indextts/stream`，逐句显示「n/N: 文本」）；情绪参考音频（`emoAudioBase64`）选择器；8 维情绪滑杆（`emoVector`，带 Reset）与段落停顿、48 kHz、跨句延续、贪心采样开关；样本文本两条、克隆示例句填充；Annotate 支持自备 DeepSeek key；已存声音参考音频试听与 voices 刷新。保存声音支持「参考音频的文本」（Ultimate Cloning，promptAudioBase64 + promptText）。
+- Transcribe：dual 结果的词级 diff（`− 删去 · + 新增`）。
+- SVG：Compare（源图与矢量并排）、Source/Drawing 视图与缩放；模板导出。
+- Music：seed 随机骰子。
+- Kids：场景新增/删除与每场景时长（1–60 s）。
+- Runtime：Saved states 列表与释放（`DELETE /v1/state/{id}`）、模型 `Load and pin`；顶栏 resident 模型 pill 显示 `· pin` 并带卸载按钮（Power 图标）。
+- Chat：侧栏折叠/展开；设置对话框的 Reset to defaults、8K/32K/64K/128K 预设与 JSON schema 预设（Summary / CityInfo），默认 schema 与 web 一致。
+- 录制工作室：录音时显示计时与电平条；Delivery 说明文案；已录 clip 回放（复用播放器，下载到本地文件）。
+- 上游修复：`tensa pull indextts` 现在按精确文件清单下载（含 `spk_proj.npz`、`tiktoken` 与 `raw/*`），之前 `FullModel` 过滤会漏掉这些文件导致模型注册失败（`apps/cli/src/hub.rs` 的 `INDEXTTS_REQUIRED_FILES` + 单测）。
+
+真实服务联调：本机 `./target/debug/tensa serve`（worktree 构建）注册了 `cohere-transcribe-nano`、`voxcpm2-8bit`、`indextts-2.5`（经代理拉取 yunfengwang/IndexTTS-2.5-mlx）、`unlimited-svg`（baidu/Unlimited-SVG）。已验证真实服务：Speech 非流式与 IndexTTS NDJSON 流式、Transcribe（单声道与 dual/align）、Kids 离线渲染（经 native 客户端点选预设→Render episode）、SVG `/v1/svg/vectorize` 与 `/v1/svg/trace/stream`（SSE status/vision_complete/token/done，8.5 s）。
 
 ## 暂不纳入
 
