@@ -109,6 +109,30 @@ pub fn start_player() -> Spawned<()> {
 /// before stops.
 pub fn play(id: &str, url: &str, from_ms: Option<f64>) {
     stop();
+    // A remote clip is fetched to a file first: the platform player needs a
+    // server that answers byte ranges, and the tensa server sends the whole
+    // body to every artifact request. A file plays as it is.
+    if url.starts_with("http://") || url.starts_with("https://") {
+        let loading = view();
+        loading.id.set(Some(id.to_owned()));
+        loading.state.set(PlaybackState::Loading);
+        loading.error.set(None);
+        loading.position_ms.set(0.0);
+        loading.duration_ms.set(None);
+        let id = id.to_owned();
+        let url = url.to_owned();
+        crate::store::media::root_spawn(async move {
+            match crate::api::download::cached(&url).await {
+                Ok(path) => play(&id, &format!("file://{}", path.display()), from_ms),
+                Err(error) => {
+                    log::warn!("audio {id}: {error}");
+                    loading.state.set(PlaybackState::Failed);
+                    loading.error.set(Some(error.to_string()));
+                }
+            }
+        });
+        return;
+    }
     let view = view();
     let player = audio_player(url, PlayerSettings::default());
     if let Some(from_ms) = from_ms.filter(|ms| *ms > 0.0) {

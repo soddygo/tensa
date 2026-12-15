@@ -7,7 +7,7 @@ use nsh_core::prelude::{HttpRequest, HttpResponse, fetch};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    client::{ApiError, ApiResult},
+    client::{self, ApiError, ApiResult},
     encode_path,
     multipart::{Multipart, audio_content_type},
 };
@@ -386,7 +386,7 @@ pub fn artifact_url(id: &str) -> String {
 /// as the audio is bytes.
 pub async fn synthesize(request: &SpeechRequest) -> ApiResult<Synthesized> {
     let body = serde_json::to_vec(request).map_err(|error| ApiError::Encode(error.to_string()))?;
-    let response = send(HttpRequest::post(store::url("/v1/audio/speech"), body)).await?;
+    let response = send(client::request("POST", "/v1/audio/speech").body(body)).await?;
     let header = |name: &str| response.header(name);
     let number = |name: &str| header(name).and_then(|value| value.parse::<u64>().ok());
     Ok(Synthesized {
@@ -405,7 +405,7 @@ pub async fn synthesize(request: &SpeechRequest) -> ApiResult<Synthesized> {
 ///
 /// As [`synthesize`].
 pub async fn voices() -> ApiResult<Voices> {
-    decode(&send(HttpRequest::get(store::url("/v1/audio/voices"))).await?)
+    decode(&send(client::request("GET", "/v1/audio/voices")).await?)
 }
 
 /// Transcribes an audio file (`verbose_json`, with word times) in `style`.
@@ -499,11 +499,12 @@ pub async fn transcribe_dual(
 ///
 /// As [`synthesize`].
 pub async fn history(capability: &str, limit: usize) -> ApiResult<Vec<HistoryEntry>> {
-    let url = store::url(&format!(
+    let path = format!(
         "/v1/history?capability={}&limit={limit}",
         encode_path(capability)
-    ));
-    decode::<HistoryResponse>(&send(HttpRequest::get(url)).await?).map(|response| response.items)
+    );
+    decode::<HistoryResponse>(&send(client::request("GET", &path)).await?)
+        .map(|response| response.items)
 }
 
 /// An artifact's bytes, to save them somewhere.
@@ -512,7 +513,8 @@ pub async fn history(capability: &str, limit: usize) -> ApiResult<Vec<HistoryEnt
 ///
 /// As [`synthesize`].
 pub async fn artifact(id: &str) -> ApiResult<Vec<u8>> {
-    Ok(send(HttpRequest::get(artifact_url(id))).await?.body)
+    let path = format!("/v1/artifacts/{}", encode_path(id));
+    Ok(send(client::request("GET", &path)).await?.body)
 }
 
 /// Deletes an artifact (and its history entry).

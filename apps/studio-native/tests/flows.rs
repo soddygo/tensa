@@ -333,6 +333,28 @@ fn wav_response(artifact: &str) -> StubResponse {
     response
 }
 
+/// Waits for the player to open a clip (the player fetches the artifact to a
+/// file first); gives the calls heard so far.
+fn wait_for_open(app: &Headless) -> Vec<nsh_testing::AudioCall> {
+    for _ in 0..150 {
+        let calls = app.audio_calls();
+        if calls.iter().any(|call| call.command == "open") {
+            return calls;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    app.audio_calls()
+}
+
+/// An artifact as the server answers it: a whole WAV body.
+fn clip_file() -> StubResponse {
+    let mut response = StubResponse::default();
+    response.status = 200;
+    response.headers = vec![("content-type".to_owned(), "audio/wav".to_owned())];
+    response.body = b"RIFF\0\0\0WAVEfmt ".to_vec();
+    response
+}
+
 #[test]
 fn generating_speech_plays_the_clip_and_lists_it() {
     let history = {
@@ -349,6 +371,7 @@ fn generating_speech_plays_the_clip_and_lists_it() {
                 "POST http://127.0.0.1:8420/v1/audio/speech",
                 wav_response("art-9"),
             ),
+            ("GET http://127.0.0.1:8420/v1/artifacts/art-9", clip_file()),
             (
                 "GET http://127.0.0.1:8420/v1/history?capability=tts&limit=50",
                 history,
@@ -360,12 +383,13 @@ fn generating_speech_plays_the_clip_and_lists_it() {
     app.type_text("text:Text", "Welcome to the studio").unwrap();
     app.press("role:button[Generate]").unwrap();
     app.wait_for("text:Welcome to the studio").unwrap();
-    app.wait_until("the clip plays", WAIT, |_| true).unwrap();
-    let calls = app.audio_calls();
-    let opened = calls
-        .iter()
-        .any(|call| call.command == "open" && call.src.ends_with("/v1/artifacts/art-9"));
-    assert!(opened, "the player opened the artifact: {calls:?}");
+    let calls = wait_for_open(&app);
+    let opened = calls.iter().any(|call| {
+        call.command == "open"
+            && call.src.starts_with("file://")
+            && call.src.contains("tensa-clip-")
+    });
+    assert!(opened, "the player opened the clip file: {calls:?}");
     assert!(
         calls
             .iter()
@@ -478,6 +502,7 @@ fn making_music_follows_its_job_and_plays_the_song() {
                 ok(r#"{"presets":[]}"#),
             ),
             ("GET http://127.0.0.1:8420/v1/music/library", library),
+            ("GET http://127.0.0.1:8420/v1/artifacts/art-m1", clip_file()),
         ],
         vec![(
             "/v1/jobs/job-media/events",
@@ -495,11 +520,13 @@ fn making_music_follows_its_job_and_plays_the_song() {
     app.press("role:button[Generate]").unwrap();
     app.wait_until("the song", WAIT, |screen| screen.shows("rainy lofi"))
         .unwrap();
-    let calls = app.audio_calls();
+    let calls = wait_for_open(&app);
     assert!(
-        calls
-            .iter()
-            .any(|call| call.command == "open" && call.src.ends_with("/v1/artifacts/art-m1")),
+        calls.iter().any(|call| {
+            call.command == "open"
+                && call.src.starts_with("file://")
+                && call.src.contains("tensa-clip-")
+        }),
         "the song opens in the player: {calls:?}"
     );
     assert!(

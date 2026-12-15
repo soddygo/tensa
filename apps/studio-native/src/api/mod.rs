@@ -4,6 +4,7 @@
 
 pub mod anthropic;
 pub mod client;
+pub mod download;
 pub mod dto;
 pub mod media;
 pub mod multipart;
