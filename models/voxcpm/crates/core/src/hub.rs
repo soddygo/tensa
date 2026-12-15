@@ -5,8 +5,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(feature = "download")]
 use hf_hub::HFClientSync;
 use serde::Deserialize;
+#[cfg(feature = "download")]
 use tracing::info;
 
 use crate::error::{Result, VoxCpmError};
@@ -59,7 +61,13 @@ pub fn resolve_model_files(model_spec: &str) -> Result<ResolvedModelFiles> {
     if candidate.is_dir() {
         return resolve_local_dir(candidate);
     }
+    resolve_repo_files(model_spec)
+}
 
+/// Downloads the repo's files into the HuggingFace cache and returns their local paths.
+#[cfg(feature = "download")]
+#[allow(clippy::disallowed_methods)]
+fn resolve_repo_files(model_spec: &str) -> Result<ResolvedModelFiles> {
     let (owner, name) = parse_repo_id(model_spec)?;
     info!(
         repo = model_spec,
@@ -128,6 +136,15 @@ pub fn resolve_model_files(model_spec: &str) -> Result<ResolvedModelFiles> {
     })
 }
 
+/// Build without the `download` feature: only local directories can be resolved.
+#[cfg(not(feature = "download"))]
+fn resolve_repo_files(model_spec: &str) -> Result<ResolvedModelFiles> {
+    Err(VoxCpmError::Hub(format!(
+        "model path '{model_spec}' does not exist locally and this build was compiled without \
+         the `download` feature; pass a local model directory"
+    )))
+}
+
 #[allow(clippy::disallowed_methods)]
 fn resolve_local_dir(dir: &Path) -> Result<ResolvedModelFiles> {
     let config_path = dir.join("config.json");
@@ -182,6 +199,7 @@ fn resolve_local_dir(dir: &Path) -> Result<ResolvedModelFiles> {
     })
 }
 
+#[cfg(feature = "download")]
 fn parse_repo_id(spec: &str) -> Result<(&str, &str)> {
     let mut parts = spec.split('/');
     let owner = parts.next().filter(|s| !s.is_empty());
@@ -201,6 +219,7 @@ fn parse_repo_id(spec: &str) -> Result<(&str, &str)> {
 }
 
 #[cfg(test)]
+#[cfg(feature = "download")]
 mod tests {
     use super::parse_repo_id;
 

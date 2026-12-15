@@ -12,16 +12,19 @@ rust-version.workspace = true
 readme.workspace = true
 
 [features]
-default = []
+default = ["download"]
+# Hugging Face Hub download (`TranscribeEngine::from_pretrained`). Disable for embedded use that
+# only calls `from_local*` with a model directory it manages itself (drops reqwest/indicatif).
+download = ["dep:futures-util", "dep:indicatif", "dep:reqwest"]
 cuda = ["dep:tensa-cuda", "cohere-transcribe-metal-runtime/cuda"]
 
 [dependencies]
 cohere-transcribe-core.workspace = true
 cohere-transcribe-metal-runtime.workspace = true
-futures-util.workspace = true
-indicatif.workspace = true
+futures-util = { workspace = true, optional = true }
+indicatif = { workspace = true, optional = true }
 rand.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 tensa-core.workspace = true

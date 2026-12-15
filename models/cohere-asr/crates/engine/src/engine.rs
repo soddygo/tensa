@@ -15,7 +15,9 @@ use cohere_transcribe_metal_runtime::{DeviceContext, MetalError};
 use thiserror::Error;
 use tokenizers::Tokenizer;
 
-use crate::{config::ModelConfig, hub, model::CohereAsrModel};
+use crate::{config::ModelConfig, model::CohereAsrModel};
+#[cfg(feature = "download")]
+use crate::hub;
 
 /// Default lightweight 456M Apache-2.0 model (`CohereLabs/cohere-transcribe-2.0-nano`).
 pub const NANO_MODEL: &str = "CohereLabs/cohere-transcribe-2.0-nano";
@@ -128,6 +130,7 @@ impl TranscribeEngine {
     ///
     /// # Errors
     /// Returns [`EngineError`] on download, config, tokenizer, or Metal load failure.
+    #[cfg(feature = "download")]
     pub async fn from_pretrained(cfg: EngineConfig) -> Result<Self, EngineError> {
         let dir = hub::ensure_model(&cfg.model, cfg.show_progress).await?;
         Self::from_local(&dir, cfg)
