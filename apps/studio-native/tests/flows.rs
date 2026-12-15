@@ -399,6 +399,10 @@ fn transcribing_a_picked_file_shows_what_was_said() {
     );
     app.on_pick_paths(vec![file]).unwrap();
     app.press("role:button[ASR]").unwrap();
+    // One way: as said (verbatim), a single decode.
+    app.press("role:combobox[How to read it]").unwrap();
+    app.wait_for("role:option[One way]").unwrap();
+    app.press("role:option[One way]").unwrap();
     app.press("role:button[Choose a file]").unwrap();
     app.wait_for("text:tensa-studio-flow-clip.wav").unwrap();
     app.press("role:button[Transcribe]").unwrap();
@@ -611,4 +615,94 @@ fn writing_a_storyboard_and_rendering_an_episode() {
         .unwrap();
     // The rendered episode is the latest: the page offers to save it.
     app.wait_for("role:button[Save]").unwrap();
+}
+
+/// A file to read, as the transcriber sees it.
+#[allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "a test writes its fixture before the engine, which the async file system needs"
+)]
+fn audio_fixture(name: &str) -> std::path::PathBuf {
+    let file = std::env::temp_dir().join(name);
+    std::io::Write::write_all(&mut std::fs::File::create(&file).unwrap(), b"RIFFfake").unwrap();
+    file
+}
+
+#[test]
+#[allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "a test writes its fixture before the engine, which the async file system needs"
+)]
+fn reading_the_same_audio_twice_shows_it_as_said_and_as_written() {
+    let file = audio_fixture("tensa-studio-flow-dual.wav");
+    let mut dual = StubResponse::default();
+    dual.status = 200;
+    dual.body = br#"{"verbatim":"um hello there","clean":"hello there","words":[{"text":"hello","start":0.0,"end":0.4}],"fillers":[{"text":"um","start":0.0,"end":0.2}],"metrics":{"total_ms":12.0,"realtime_factor":50.0}}"#
+        .to_vec();
+    let mut app = start_with(
+        vec![],
+        vec![("POST http://127.0.0.1:8420/v1/audio/transcribe/dual", dual)],
+    );
+    app.on_pick_paths(vec![file]).unwrap();
+    app.press("role:button[ASR]").unwrap();
+    app.press("role:button[Choose a file]").unwrap();
+    app.wait_for("text:tensa-studio-flow-dual.wav").unwrap();
+    app.press("role:button[Transcribe]").unwrap();
+    app.wait_for("text:hello there").unwrap();
+    app.wait_for("text:As said and as written").unwrap();
+    assert!(shows_containing(&app, "1 left out: um"));
+    assert!(
+        app.screen().shows("1 words · 50.0× real time")
+            || shows_containing(&app, "50.0× real time")
+    );
+}
+
+#[test]
+#[allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "a test writes its fixture before the engine, which the async file system needs"
+)]
+fn placing_a_script_marks_the_words() {
+    let file = audio_fixture("tensa-studio-flow-align.wav");
+    let mut align = StubResponse::default();
+    align.status = 200;
+    align.body = br#"{"text":"hello there","words":[{"text":"hello","start":0.0,"end":0.4},{"text":"there","start":0.5,"end":0.9}],"unaligned_words":[],"metrics":{"total_ms":8.0}}"#
+        .to_vec();
+    let mut app = start_with(
+        vec![],
+        vec![("POST http://127.0.0.1:8420/v1/audio/align", align)],
+    );
+    app.on_pick_paths(vec![file]).unwrap();
+    app.press("role:button[ASR]").unwrap();
+    app.press("role:combobox[How to read it]").unwrap();
+    app.wait_for("role:option[Place a script]").unwrap();
+    app.press("role:option[Place a script]").unwrap();
+    app.type_text("text:Reference script", "hello there")
+        .unwrap();
+    app.press("role:button[Choose a file]").unwrap();
+    app.wait_for("text:tensa-studio-flow-align.wav").unwrap();
+    app.press("role:button[Transcribe]").unwrap();
+    app.wait_for("text:Script placed").unwrap();
+    app.wait_for("text:hello").unwrap();
+}
+
+#[test]
+fn the_speech_voice_choice_lists_the_servers_voices() {
+    let voices = ok(
+        r#"{"presets":[{"id":"narrator","label":"Narrator","category":"story","instruct":"calm narrator","sampleText":"Once."}],"voices":[{"name":"mine","hasRefAudio":true}],"indexttsVoices":[{"id":"warm","durationSecs":2.0}]}"#,
+    );
+    let mut app = start_with(
+        vec![],
+        vec![("GET http://127.0.0.1:8420/v1/audio/voices", voices)],
+    );
+    app.press("role:button[Speech]").unwrap();
+    app.wait_for("text:Default voice").unwrap();
+    app.press("role:combobox[Voice]").unwrap();
+    app.wait_for("role:option[Preset · Narrator]").unwrap();
+    app.wait_for("role:option[Cloned · mine]").unwrap();
+    app.press("role:option[Preset · Narrator]").unwrap();
+    app.wait_for("text:Preset · Narrator").unwrap();
 }

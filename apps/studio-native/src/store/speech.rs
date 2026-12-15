@@ -1,5 +1,5 @@
-//! Speech synthesis: what to say and how, the clips made (the server's
-//! history of them, and the latest), and playing them.
+//! Speech synthesis: what to say and how, the voices the server has, the clips
+//! made (the server's history of them, and the latest), and playing them.
 
 use nsh_core::{
     file_dialog::{FileFilter, SaveDialog},
@@ -9,10 +9,62 @@ use nsh_core::{
 use crate::{
     api::{
         self,
-        speech::{HistoryEntry, SpeechRequest, TtsEngine, artifact_url, base64},
+        speech::{HistoryEntry, SpeechRequest, TtsEngine, Voices, artifact_url, base64},
     },
     audio::playback,
+    store::media as runner,
 };
+
+/// The tone presets the Studio offers, as `(id, label, instruction)`.
+pub const TONE_PRESETS: [(&str, &str, &str); 11] = [
+    ("", "Natural Default", ""),
+    (
+        "tech-pod",
+        "Tech Podcast",
+        "calm conversational tech podcast host, clear articulation",
+    ),
+    (
+        "studio-host",
+        "Studio Host",
+        "warm confident studio host, natural pacing",
+    ),
+    (
+        "news",
+        "News Anchor",
+        "crisp authoritative news anchor, steady rhythm",
+    ),
+    (
+        "bedtime",
+        "Gentle Story",
+        "soft gentle bedtime storyteller, unhurried warm tone",
+    ),
+    (
+        "energetic",
+        "Energetic",
+        "upbeat enthusiastic creator, expressive dynamic energy",
+    ),
+    (
+        "whisper",
+        "Soft Whisper",
+        "close intimate soft whisper, calm and delicate",
+    ),
+    (
+        "bilingual",
+        "Bilingual Tech",
+        "clear bilingual technical lecturer, crisp English and Chinese",
+    ),
+    (
+        "assistant",
+        "Polite Helper",
+        "friendly helpful assistant, polite and concise",
+    ),
+    (
+        "intimate",
+        "Warm Friendly",
+        "warm natural friend chatting over coffee",
+    ),
+    ("__custom__", "Custom…", ""),
+];
 
 /// A clip: what the server kept, or what this device wrote.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,23 +131,92 @@ pub struct ReferenceAudio {
     pub base64: String,
 }
 
+/// Which voice says it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum VoiceChoice {
+    /// The engine's own voice, shaped by the instruction.
+    #[default]
+    Default,
+    /// A built-in `VoxCPM` voice-design preset, by id.
+    Preset(String),
+    /// A cloned voice saved on the server, or an `IndexTTS` voice, by name.
+    Saved(String),
+}
+
+impl VoiceChoice {
+    /// The voice as a choice shows it.
+    #[must_use]
+    pub fn value(&self) -> String {
+        match self {
+            VoiceChoice::Default => "default".to_owned(),
+            VoiceChoice::Preset(id) => format!("preset:{id}"),
+            VoiceChoice::Saved(name) => format!("voice:{name}"),
+        }
+    }
+
+    /// Reads back what [`VoiceChoice::value`] wrote.
+    #[must_use]
+    pub fn of(value: &str) -> Self {
+        if let Some(id) = value.strip_prefix("preset:") {
+            VoiceChoice::Preset(id.to_owned())
+        } else if let Some(name) = value.strip_prefix("voice:") {
+            VoiceChoice::Saved(name.to_owned())
+        } else {
+            VoiceChoice::Default
+        }
+    }
+}
+
 /// The Speech page.
+#[allow(clippy::struct_excessive_bools)] // a form of switches: the switches themselves
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpeechState {
     /// The engine.
     pub engine: TtsEngine,
-    /// The voice: a preset's name, or a `.itts_voice` profile.
-    pub voice: String,
+    /// Which voice says it.
+    pub voice: VoiceChoice,
     /// How to say it, in words.
     pub instruct: String,
     /// The speaking rate.
     pub speed: f32,
+    /// The pitch shift, in semitones.
+    pub pitch: f32,
+    /// Whether the pitch is kept when the rate is not 1.
+    pub preserve_pitch: bool,
     /// The language (`en`, `zh`), for `IndexTTS`.
     pub language: String,
     /// What to say.
     pub text: String,
     /// A clip to clone the voice from.
     pub ref_audio: Option<ReferenceAudio>,
+    /// The CFM guidance scale, as typed.
+    pub cfg: String,
+    /// The CFM ODE steps, as typed.
+    pub steps: String,
+    /// The sampling temperature, as typed.
+    pub temperature: String,
+    /// A seed for a reproducible clip, as typed.
+    pub seed: String,
+    /// The most audio patches per chunk, as typed.
+    pub max_tokens: String,
+    /// The weighted length of a chunk, as typed.
+    pub chunk_units: String,
+    /// The streaming chunk patches, as typed.
+    pub stream_patches: String,
+    /// Whether punctuation splits the text into chunks.
+    pub auto_chunk: bool,
+    /// Whether silence is trimmed from a reference clip.
+    pub trim_vad: bool,
+    /// Whether CFG-Zero* projection scaling is on.
+    pub cfg_zero_star: bool,
+    /// The emotion vector, for `IndexTTS` (`happy:0.6,calm:0.2`).
+    pub emo: String,
+    /// How strongly the emotion vector applies.
+    pub emo_alpha: String,
+    /// The language model's top-k, for `IndexTTS`.
+    pub top_k: String,
+    /// Whether the advanced fields show.
+    pub advanced: bool,
     /// Whether a synthesis runs.
     pub busy: bool,
     /// Why the last one failed.
@@ -110,12 +231,28 @@ impl Default for SpeechState {
     fn default() -> Self {
         Self {
             engine: TtsEngine::default(),
-            voice: String::new(),
+            voice: VoiceChoice::Default,
             instruct: String::new(),
             speed: 1.0,
+            pitch: 0.0,
+            preserve_pitch: true,
             language: "en".to_owned(),
             text: String::new(),
             ref_audio: None,
+            cfg: "2.0".to_owned(),
+            steps: "15".to_owned(),
+            temperature: "1.0".to_owned(),
+            seed: String::new(),
+            max_tokens: String::new(),
+            chunk_units: String::new(),
+            stream_patches: String::new(),
+            auto_chunk: true,
+            trim_vad: true,
+            cfg_zero_star: true,
+            emo: String::new(),
+            emo_alpha: "1.0".to_owned(),
+            top_k: "3".to_owned(),
+            advanced: false,
             busy: false,
             error: None,
             clips: Vec::new(),
@@ -135,6 +272,64 @@ pub fn update(change: impl FnOnce(&mut SpeechState) + 'static) {
     speech().update(|state| change(state));
 }
 
+/// The voices the server has.
+#[must_use]
+pub fn voices() -> Signal<Voices> {
+    global()
+}
+
+/// Opens on the page: reads the voices and the clips.
+pub fn load() {
+    runner::root_spawn(async move {
+        load_voices().await;
+        load_clips().await;
+    });
+}
+
+/// Reads the voices the server has.
+pub async fn load_voices() {
+    match api::speech::voices().await {
+        Ok(list) => voices().set(list),
+        Err(error) => log::debug!("speech voices: {error}"),
+    }
+}
+
+/// The tone preset an instruction names, when it is one (`__custom__`
+/// otherwise).
+#[must_use]
+pub fn tone_of(instruct: &str) -> &'static str {
+    TONE_PRESETS
+        .iter()
+        .find(|(id, _, text)| *id != "__custom__" && *text == instruct)
+        .map_or("__custom__", |(id, _, _)| *id)
+}
+
+/// A tone preset's label.
+#[must_use]
+pub fn tone_label(tone: &str) -> &'static str {
+    TONE_PRESETS
+        .iter()
+        .find(|(id, _, _)| *id == tone)
+        .map_or("Custom…", |(_, label, _)| *label)
+}
+
+/// Picks a tone preset: its instruction fills the field.
+pub fn pick_tone(id: &str) {
+    let id = id.to_owned();
+    update(move |state| {
+        if let Some((_, _, instruct)) = TONE_PRESETS.iter().find(|(tone, _, _)| *tone == id) {
+            state.instruct.clear();
+            state.instruct.push_str(instruct);
+        }
+    });
+}
+
+/// Picks a voice: a preset's id, a cloned voice's name, or the default.
+pub fn pick_voice(value: &str) {
+    let voice = VoiceChoice::of(value);
+    update(move |state| state.voice = voice);
+}
+
 /// Reads the clips the server kept.
 pub async fn load_clips() {
     match api::speech::history("tts", 50).await {
@@ -145,9 +340,9 @@ pub async fn load_clips() {
     }
 }
 
-/// Picks a reference clip for `IndexTTS`.
+/// Picks a reference clip for zero-shot cloning.
 pub fn pick_reference_audio() {
-    drop(spawn(async move {
+    runner::root_spawn(async move {
         let filter = FileFilter::new("Audio", ["wav", "mp3", "m4a", "flac", "ogg"]);
         let picked = pick_paths(nsh_core::file_dialog::OpenDialog::files().filter(filter)).await;
         let Some(path) = picked
@@ -169,7 +364,11 @@ pub fn pick_reference_audio() {
                 base64: base64(&bytes),
             });
         });
-    }));
+    });
+}
+
+fn number<T: std::str::FromStr>(value: &str) -> Option<T> {
+    value.trim().parse::<T>().ok()
 }
 
 /// Says the text with the engine and the voice chosen, plays the clip, and
@@ -184,12 +383,33 @@ pub fn generate() -> bool {
         Some(SpeechRequest {
             model: state.engine.id().to_owned(),
             input: state.text.trim().to_owned(),
-            voice: (!state.voice.trim().is_empty()).then(|| state.voice.trim().to_owned()),
+            voice: match &state.voice {
+                VoiceChoice::Saved(name) => Some(name.clone()),
+                VoiceChoice::Default | VoiceChoice::Preset(_) => None,
+            },
+            preset: match &state.voice {
+                VoiceChoice::Preset(id) => Some(id.clone()),
+                VoiceChoice::Default | VoiceChoice::Saved(_) => None,
+            },
             instruct: (!state.instruct.trim().is_empty()).then(|| state.instruct.trim().to_owned()),
             speed: state.speed,
+            pitch_semitones: (state.pitch.abs() > f32::EPSILON).then_some(state.pitch),
+            preserve_pitch: Some(state.preserve_pitch),
+            cfg_value: number::<f32>(&state.cfg),
+            inference_timesteps: number::<usize>(&state.steps),
+            temperature: number::<f32>(&state.temperature),
+            stream_chunk_patches: number::<usize>(&state.stream_patches),
+            max_tokens: number::<usize>(&state.max_tokens),
+            chunk_max_units: number::<usize>(&state.chunk_units),
+            auto_chunk: Some(state.auto_chunk),
+            use_cfg_zero_star: Some(state.cfg_zero_star),
+            trim_silence_vad: Some(state.trim_vad),
             ref_audio_base64: state.ref_audio.as_ref().map(|audio| audio.base64.clone()),
             language: (state.engine == TtsEngine::IndexTts).then(|| state.language.clone()),
-            seed: None,
+            emo: (!state.emo.trim().is_empty()).then(|| state.emo.trim().to_owned()),
+            emo_alpha: number::<f32>(&state.emo_alpha),
+            top_k: number::<u32>(&state.top_k),
+            seed: number::<u64>(&state.seed),
             save_artifact: true,
         })
     });
@@ -201,7 +421,7 @@ pub fn generate() -> bool {
         state.error = None;
     });
     let title: String = request.input.chars().take(60).collect();
-    drop(spawn(async move {
+    runner::root_spawn(async move {
         let outcome = api::speech::synthesize(&request).await;
         speech().update(|state| state.busy = false);
         match outcome {
@@ -216,7 +436,7 @@ pub fn generate() -> bool {
             }
             Err(error) => speech().update(|state| state.error = Some(error.to_string())),
         }
-    }));
+    });
     true
 }
 
@@ -258,8 +478,8 @@ pub fn save_latest() {
     let Some(clip) = speech().with(|state| state.latest.clone()) else {
         return;
     };
-    let file_name = format!("{}.wav", crate::store::media::sanitize(&clip.title));
-    drop(spawn(async move {
+    let file_name = format!("{}.wav", runner::sanitize(&clip.title));
+    runner::root_spawn(async move {
         let dialog = SaveDialog::new()
             .file_name(file_name)
             .filter(FileFilter::new("WAV", ["wav"]))
@@ -287,7 +507,7 @@ pub fn save_latest() {
         if let Err(error) = write_bytes(path, bytes).await {
             speech().update(|state| state.error = Some(error));
         }
-    }));
+    });
 }
 
 async fn read_bytes(path: std::path::PathBuf) -> Vec<u8> {
@@ -323,5 +543,29 @@ mod tests {
         // what a test can see.
         assert_eq!(clip.artifact_id(), Some("art-1"));
         assert_eq!(clip.source, ClipSource::Artifact("art-1".to_owned()));
+    }
+
+    #[test]
+    fn test_should_write_and_read_a_voice_choice_back() {
+        assert_eq!(VoiceChoice::Default.value(), "default");
+        assert_eq!(VoiceChoice::Preset("p1".to_owned()).value(), "preset:p1");
+        assert_eq!(VoiceChoice::Saved("mine".to_owned()).value(), "voice:mine");
+        assert_eq!(
+            VoiceChoice::of("preset:p1"),
+            VoiceChoice::Preset("p1".to_owned())
+        );
+        assert_eq!(
+            VoiceChoice::of("voice:mine"),
+            VoiceChoice::Saved("mine".to_owned())
+        );
+        assert_eq!(VoiceChoice::of("default"), VoiceChoice::Default);
+        assert_eq!(VoiceChoice::of("anything else"), VoiceChoice::Default);
+    }
+
+    #[test]
+    fn test_should_name_the_tone_presets() {
+        assert_eq!(tone_label(""), "Natural Default");
+        assert_eq!(tone_label("news"), "News Anchor");
+        assert_eq!(tone_label("missing"), "Custom…");
     }
 }

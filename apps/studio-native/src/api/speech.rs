@@ -54,25 +54,166 @@ pub struct SpeechRequest {
     pub model: String,
     /// What to say.
     pub input: String,
-    /// The voice (a preset's name, or a `.itts_voice` profile).
+    /// The voice (a saved clone's name, or an `.itts_voice` profile).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub voice: Option<String>,
+    /// A built-in `VoxCPM` voice-design preset's id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
     /// How to say it, in words (`warm radio host`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instruct: Option<String>,
     /// The speaking rate.
     pub speed: f32,
-    /// A reference clip to clone the voice from, as base64 (`IndexTTS`).
+    /// Pitch shift in semitones (`-6.0..=+6.0`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pitch_semitones: Option<f32>,
+    /// Whether the pitch is kept when the rate is not 1.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preserve_pitch: Option<bool>,
+    /// The CFM guidance scale (`0.5..=6.0`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cfg_value: Option<f32>,
+    /// The CFM ODE steps (`1..=50`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inference_timesteps: Option<usize>,
+    /// The sampling temperature.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+    /// Streaming chunk patches (`1..=8`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream_chunk_patches: Option<usize>,
+    /// The most audio patches per chunk.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<usize>,
+    /// The weighted length of a chunk.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chunk_max_units: Option<usize>,
+    /// Whether punctuation splits the text into chunks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_chunk: Option<bool>,
+    /// Whether CFG-Zero* projection scaling is on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub use_cfg_zero_star: Option<bool>,
+    /// Whether silence is trimmed from a reference clip.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trim_silence_vad: Option<bool>,
+    /// A reference clip to clone the voice from, as base64.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ref_audio_base64: Option<String>,
     /// The language (`en`, `zh`), for `IndexTTS`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
+    /// The emotion vector (`happy:0.6,calm:0.2`), for `IndexTTS`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub emo: Option<String>,
+    /// How strongly the emotion vector applies (`0.0..=2.0`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub emo_alpha: Option<f32>,
+    /// The top-k of the language model, for `IndexTTS`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<u32>,
     /// A seed for a reproducible clip.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seed: Option<u64>,
     /// Whether the server keeps the clip as an artifact (what plays it later).
     pub save_artifact: bool,
+}
+
+/// A built-in `VoxCPM` voice-design preset (`GET /v1/audio/voices`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoicePreset {
+    /// Its id, as a request names it.
+    pub id: String,
+    /// The name shown.
+    pub label: String,
+    /// Its group.
+    #[serde(default)]
+    pub category: String,
+    /// How it sounds, in words.
+    #[serde(default)]
+    pub instruct: String,
+    /// What it is good at saying.
+    #[serde(default)]
+    pub sample_text: String,
+}
+
+/// A cloned voice the server keeps.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedVoice {
+    /// Its name, as a request names it.
+    pub name: String,
+    /// What it is.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// How it sounds, in words.
+    #[serde(default)]
+    pub instruct: Option<String>,
+    /// Whether the server has a reference clip for it.
+    #[serde(default)]
+    pub has_ref_audio: bool,
+    /// How long its reference clip is.
+    #[serde(default)]
+    pub duration_secs: Option<f64>,
+}
+
+/// An `IndexTTS` voice the server serves.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexTtsVoice {
+    /// Its id, as a request names it.
+    pub id: String,
+    /// How long its reference clip is.
+    #[serde(default)]
+    pub duration_secs: Option<f64>,
+}
+
+/// The voices the server has: built-in presets, saved clones and `IndexTTS`
+/// voices (`GET /v1/audio/voices`).
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Voices {
+    /// The built-in `VoxCPM` voice-design presets.
+    pub presets: Vec<VoicePreset>,
+    /// The cloned voices saved on the server.
+    pub voices: Vec<SavedVoice>,
+    /// The `IndexTTS` voices.
+    pub indextts_voices: Vec<IndexTtsVoice>,
+}
+
+/// How a transcription writes: every word as said, or without the fillers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TranscriptStyle {
+    /// Every word, fillers and all.
+    #[default]
+    Verbatim,
+    /// Without the fillers and false starts.
+    Clean,
+}
+
+impl TranscriptStyle {
+    /// Every style, in the order the choice shows them.
+    pub const ALL: [TranscriptStyle; 2] = [TranscriptStyle::Verbatim, TranscriptStyle::Clean];
+
+    /// The word the choice shows.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            TranscriptStyle::Verbatim => "Verbatim",
+            TranscriptStyle::Clean => "Clean",
+        }
+    }
+
+    /// What the request names it by.
+    #[must_use]
+    pub fn mode(self) -> &'static str {
+        match self {
+            TranscriptStyle::Verbatim => "verbatim",
+            TranscriptStyle::Clean => "clean",
+        }
+    }
 }
 
 /// What `/v1/audio/speech` answered: the audio, and what the server kept.
@@ -102,19 +243,28 @@ pub struct WordTimestamp {
     pub end: f64,
 }
 
-/// What a transcription cost.
+/// What a transcription cost (`snake_case` as the server writes it, camelCase
+/// as some clients read it).
 #[derive(Debug, Clone, Copy, PartialEq, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(default)]
 pub struct TranscriptMetrics {
     /// How long the audio is.
+    #[serde(alias = "audioDurationS")]
     pub audio_duration_s: Option<f64>,
     /// The encoder's time.
+    #[serde(alias = "encoderMs")]
     pub encoder_ms: Option<f64>,
     /// The decoder's time.
+    #[serde(alias = "decoderMs")]
     pub decoder_ms: Option<f64>,
+    /// The alignment's time.
+    #[serde(alias = "alignMs")]
+    pub align_ms: Option<f64>,
     /// Everything's time.
+    #[serde(alias = "totalMs")]
     pub total_ms: Option<f64>,
     /// The audio's length over the time taken (over 1: faster than real time).
+    #[serde(alias = "realtimeFactor")]
     pub realtime_factor: Option<f64>,
 }
 
@@ -154,7 +304,7 @@ pub struct FillerSpan {
 
 /// `POST /v1/audio/transcribe/dual`: the words as said, and as written.
 #[derive(Debug, Clone, PartialEq, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(default)]
 pub struct DualTranscript {
     /// Every word and filler as said.
     pub verbatim: String,
@@ -166,6 +316,24 @@ pub struct DualTranscript {
     pub fillers: Vec<FillerSpan>,
     /// Why the two texts may not line up, when they may not.
     pub alignment_warning: Option<String>,
+    /// What it cost.
+    pub metrics: Option<TranscriptMetrics>,
+}
+
+/// `POST /v1/audio/align`: the reference text placed on the audio.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(default)]
+pub struct AlignResult {
+    /// The reference text.
+    pub text: String,
+    /// The words with their times.
+    pub words: Vec<WordTimestamp>,
+    /// The words that could not be placed.
+    pub unaligned_words: Vec<String>,
+    /// Why the alignment may not be trusted, when it may not.
+    pub alignment_warning: Option<String>,
+    /// What it cost.
+    pub metrics: Option<TranscriptMetrics>,
 }
 
 /// One entry of `GET /v1/history`: something a model made and the server kept.
@@ -230,7 +398,17 @@ pub async fn synthesize(request: &SpeechRequest) -> ApiResult<Synthesized> {
     })
 }
 
-/// Transcribes an audio file as said (`verbose_json`, with word times).
+/// The voices the server has: built-in presets, saved clones and `IndexTTS`
+/// voices.
+///
+/// # Errors
+///
+/// As [`synthesize`].
+pub async fn voices() -> ApiResult<Voices> {
+    decode(&send(HttpRequest::get(store::url("/v1/audio/voices"))).await?)
+}
+
+/// Transcribes an audio file (`verbose_json`, with word times) in `style`.
 ///
 /// # Errors
 ///
@@ -240,15 +418,48 @@ pub async fn transcribe(
     file_name: &str,
     bytes: &[u8],
     language: Option<&str>,
+    style: TranscriptStyle,
 ) -> ApiResult<Transcript> {
     let mut form = Multipart::new()
         .file("file", file_name, audio_content_type(file_name), bytes)
         .field("timestamps", "true")
-        .field("response_format", "verbose_json");
+        .field("response_format", "verbose_json")
+        .field("mode", style.mode());
     if let Some(language) = language.filter(|language| !language.is_empty()) {
         form = form.field("language", language);
     }
     decode(&send(formed("/v1/audio/transcriptions", form)).await?)
+}
+
+/// Places a reference script on an audio file (`POST /v1/audio/align`): the
+/// words' times without decoding.
+///
+/// # Errors
+///
+/// As [`transcribe`].
+pub async fn align(
+    file_name: &str,
+    bytes: &[u8],
+    script: &str,
+    language: Option<&str>,
+) -> ApiResult<AlignResult> {
+    let mut form = Multipart::new()
+        .file("file", file_name, audio_content_type(file_name), bytes)
+        .field("text", script);
+    if let Some(language) = language.filter(|language| !language.is_empty()) {
+        form = form.field("language", language);
+    }
+    let response = send(formed("/v1/audio/align", form)).await?;
+    let text = response.text();
+    serde_json::from_str::<AlignResult>(&text)
+        .or_else(|_| {
+            serde_json::from_str::<serde_json::Value>(&text)?
+                .get("result")
+                .cloned()
+                .ok_or(serde_json::Error::io(std::io::Error::other("no result")))
+                .and_then(serde_json::from_value)
+        })
+        .map_err(|error| ApiError::Decode(error.to_string()))
 }
 
 /// Transcribes an audio file twice at once: as said and as written.
@@ -304,6 +515,28 @@ pub async fn artifact(id: &str) -> ApiResult<Vec<u8>> {
     Ok(send(HttpRequest::get(artifact_url(id))).await?.body)
 }
 
+/// Deletes an artifact (and its history entry).
+///
+/// # Errors
+///
+/// As [`synthesize`]; a `404` counts as done.
+pub async fn delete_artifact(id: &str) -> ApiResult<()> {
+    let request = HttpRequest::new("DELETE", artifact_url(id));
+    let request = store::auth_headers()
+        .into_iter()
+        .fold(request, |request, (name, value)| {
+            request.header(name, value)
+        });
+    match fetch(request).await.map_err(ApiError::Network) {
+        Ok(response) if response.ok() || response.status() == 404 => Ok(()),
+        Ok(response) => Err(ApiError::Http {
+            status: response.status(),
+            body: response.text().chars().take(500).collect(),
+        }),
+        Err(error) => Err(error),
+    }
+}
+
 fn formed(path: &str, form: Multipart) -> HttpRequest {
     let (content_type, body) = form.finish();
     let mut request = HttpRequest::post(store::url(path), body);
@@ -349,18 +582,65 @@ mod tests {
             model: "voxcpm2-8bit".to_owned(),
             input: "Hi".to_owned(),
             voice: None,
+            preset: Some("warm-host".to_owned()),
             instruct: Some("warm".to_owned()),
             speed: 1.0,
+            pitch_semitones: Some(-2.0),
+            preserve_pitch: Some(true),
+            cfg_value: Some(2.0),
+            inference_timesteps: Some(15),
+            temperature: None,
+            stream_chunk_patches: None,
+            max_tokens: None,
+            chunk_max_units: None,
+            auto_chunk: Some(true),
+            use_cfg_zero_star: Some(true),
+            trim_silence_vad: Some(true),
             ref_audio_base64: None,
             language: None,
+            emo: None,
+            emo_alpha: None,
+            top_k: None,
             seed: None,
             save_artifact: true,
         };
         let json = serde_json::to_string(&request).unwrap();
         assert!(json.contains("\"instruct\":\"warm\""));
+        assert!(json.contains("\"preset\":\"warm-host\""));
+        assert!(json.contains("\"pitchSemitones\":-2.0"));
+        assert!(json.contains("\"inferenceTimesteps\":15"));
+        assert!(json.contains("\"cfgValue\":2.0"));
         assert!(!json.contains("voice"));
         assert!(!json.contains("refAudioBase64"));
+        assert!(!json.contains("temperature"));
         assert!(json.contains("\"saveArtifact\":true"));
+    }
+
+    #[test]
+    fn test_should_read_the_serve_metrics_and_the_voice_lists() {
+        let metrics: TranscriptMetrics = serde_json::from_str(
+            r#"{"audio_duration_s":3.4,"encoder_ms":20.0,"align_ms":5.0,"total_ms":38.2,"realtime_factor":89.0}"#,
+        )
+        .unwrap();
+        assert_eq!(metrics.audio_duration_s, Some(3.4));
+        assert_eq!(metrics.align_ms, Some(5.0));
+        let camel: TranscriptMetrics =
+            serde_json::from_str(r#"{"audioDurationS":1.5,"totalMs":10.0}"#).unwrap();
+        assert_eq!(camel.audio_duration_s, Some(1.5));
+        assert_eq!(camel.total_ms, Some(10.0));
+        let dual: DualTranscript = serde_json::from_str(
+            r#"{"verbatim":"um hi","clean":"hi","alignment_warning":"bad","metrics":{"total_ms":4.0}}"#,
+        )
+        .unwrap();
+        assert_eq!(dual.alignment_warning.as_deref(), Some("bad"));
+        assert_eq!(dual.metrics.and_then(|m| m.total_ms), Some(4.0));
+        let voices: Voices = serde_json::from_str(
+            r#"{"presets":[{"id":"p","label":"Preset","instruct":"warm"}],"voices":[{"name":"mine","hasRefAudio":true}],"indexttsVoices":[{"id":"v1","durationSecs":2.0}]}"#,
+        )
+        .unwrap();
+        assert_eq!(voices.presets.len(), 1);
+        assert_eq!(voices.voices[0].name, "mine");
+        assert_eq!(voices.indextts_voices[0].id, "v1");
     }
 
     #[test]
