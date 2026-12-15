@@ -225,6 +225,9 @@ pub struct SpeechState {
     pub sentence: Option<String>,
     /// The name a cloned voice is saved under, as typed.
     pub save_name: String,
+    /// What the reference clip says, for a high-fidelity voice (the clip is
+    /// then also its prompt).
+    pub prompt_text: String,
     /// Whether the chunks of the text were previewed, and how they split.
     pub chunks: Vec<String>,
     /// Whether a synthesis runs.
@@ -267,6 +270,7 @@ impl Default for SpeechState {
             streaming: false,
             sentence: None,
             save_name: String::new(),
+            prompt_text: String::new(),
             chunks: Vec::new(),
             busy: false,
             error: None,
@@ -579,9 +583,10 @@ pub fn save_voice() -> bool {
             name.to_owned(),
             audio.base64.clone(),
             (!state.instruct.trim().is_empty()).then(|| state.instruct.trim().to_owned()),
+            (!state.prompt_text.trim().is_empty()).then(|| state.prompt_text.trim().to_owned()),
         ))
     });
-    let Some((name, base64, instruct)) = prepared else {
+    let Some((name, base64, instruct, prompt_text)) = prepared else {
         speech().update(|state| {
             state.error =
                 Some("Pick a reference clip and type a name to save the voice.".to_owned());
@@ -589,10 +594,19 @@ pub fn save_voice() -> bool {
         return false;
     };
     runner::root_spawn(async move {
-        match api::speech::save_voice(&name, None, instruct.as_deref(), &base64).await {
+        match api::speech::save_voice(
+            &name,
+            None,
+            instruct.as_deref(),
+            &base64,
+            prompt_text.as_deref(),
+        )
+        .await
+        {
             Ok(()) => {
                 speech().update(|state| {
                     state.save_name.clear();
+                    state.prompt_text.clear();
                     state.voice = VoiceChoice::Saved(name.clone());
                 });
                 load_voices().await;

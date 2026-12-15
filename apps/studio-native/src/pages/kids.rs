@@ -7,8 +7,11 @@ use nsh_core::prelude::*;
 use crate::{
     store::kids::{self, CATEGORIES, KidsState, SceneField, StoryboardView},
     ui::{
-        controls::{choice, choice_field, primary_button, secondary_button, toggle_field},
+        controls::{
+            choice, choice_field, ghost_icon_button, primary_button, secondary_button, toggle_field,
+        },
         form::bound_field,
+        icons::IconName,
         parts::job_progress,
     },
 };
@@ -220,6 +223,25 @@ fn storyboard_card() -> impl IntoElement {
             .text_xs()
             .text_color(move || theme().muted_foreground),
         )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    text(move || {
+                        kids::kids().with(|state| {
+                            format!(
+                                "{} scenes",
+                                state.view().map_or(0, |view| view.scenes.len())
+                            )
+                        })
+                    })
+                    .text_xs()
+                    .text_color(move || theme().muted_foreground),
+                )
+                .child(secondary_button("Add scene", kids::add_scene)),
+        )
         .child(view().flex_col().gap_3().child(each(
             || {
                 kids::kids().with(|state| {
@@ -244,14 +266,27 @@ fn scene_editor(index: ReadSignal<usize>) -> impl IntoElement {
         .border_1()
         .border_color(move || theme().border)
         .child(
-            text(move || format!("Scene {}", index.get() + 1))
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().muted_foreground),
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    text(move || format!("Scene {}", index.get() + 1))
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(ghost_icon_button(
+                    IconName::Trash,
+                    "Remove the scene",
+                    move || kids::remove_scene(index.get_untracked()),
+                )),
         )
         .child(scene_input(index, SceneField::Title, "Title"))
         .child(scene_input(index, SceneField::Narration, "Narration"))
         .child(scene_input(index, SceneField::VisualPrompt, "Shows"))
+        .child(scene_duration(index))
         .child(
             view()
                 .flex_row()
@@ -309,6 +344,54 @@ fn scene_editor(index: ReadSignal<usize>) -> impl IntoElement {
                         }
                     },
                 )),
+        )
+}
+
+/// How long a scene lasts, in seconds (`1..=60`).
+fn scene_duration(index: ReadSignal<usize>) -> impl IntoElement {
+    view()
+        .flex_col()
+        .gap_1()
+        .items_start()
+        .child(
+            text("Seconds")
+                .text_xs()
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(
+            input()
+                .multiline(false)
+                .value(move || {
+                    kids::kids().with(|state| {
+                        state
+                            .view()
+                            .and_then(|view| view.scenes.get(index.get()).cloned())
+                            .map_or_else(String::new, |scene| {
+                                if scene.duration_secs > 0.0 {
+                                    format!("{:.1}", scene.duration_secs)
+                                } else {
+                                    String::new()
+                                }
+                            })
+                    })
+                })
+                .on_change(move |text: &str| {
+                    if let Ok(secs) = text.trim().parse::<f64>() {
+                        kids::edit_scene_duration(index.get_untracked(), secs);
+                    }
+                })
+                .placeholder("Seconds")
+                .label("Seconds")
+                .h_8()
+                .px_2()
+                .text_xs()
+                .w(px(90.0))
+                .rounded(move || theme().radius)
+                .border_1()
+                .border_color(move || theme().input)
+                .bg(move || theme().background)
+                .text_color(move || theme().foreground)
+                .focus(|s| s.border_color(move || theme().ring)),
         )
 }
 

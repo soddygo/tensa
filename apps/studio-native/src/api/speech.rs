@@ -807,6 +807,7 @@ pub async fn save_voice(
     description: Option<&str>,
     instruct: Option<&str>,
     ref_audio_base64: &str,
+    prompt_text: Option<&str>,
 ) -> ApiResult<()> {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
@@ -817,13 +818,22 @@ pub async fn save_voice(
         #[serde(skip_serializing_if = "Option::is_none")]
         instruct: Option<&'a str>,
         ref_audio_base64: &'a str,
+        /// The same clip as a prompt for continuation, with what it says
+        /// ("Ultimate Cloning"): passed when `prompt_text` is.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        prompt_audio_base64: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        prompt_text: Option<&'a str>,
         trim_silence_vad: bool,
     }
+    let prompt_text = prompt_text.filter(|value| !value.trim().is_empty());
     let body = client::json(&SaveVoice {
         name,
         description: description.filter(|value| !value.trim().is_empty()),
         instruct: instruct.filter(|value| !value.trim().is_empty()),
         ref_audio_base64,
+        prompt_audio_base64: prompt_text.map(|_| ref_audio_base64),
+        prompt_text,
         trim_silence_vad: true,
     })?;
     client::send_ok("POST", "/v1/audio/voices", &body).await

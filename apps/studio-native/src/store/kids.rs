@@ -439,3 +439,62 @@ pub fn edit_scene(index: usize, field: SceneField, value: String) {
         }
     });
 }
+
+/// Adds a scene after the last: what the web Studio's Add Scene makes.
+pub fn add_scene() {
+    update(|state| {
+        let Some(scenes) = state
+            .storyboard
+            .as_mut()
+            .and_then(|value| value.get_mut("scenes"))
+            .and_then(serde_json::Value::as_array_mut)
+        else {
+            return;
+        };
+        let count = scenes.len();
+        scenes.push(serde_json::json!({
+            "sceneId": format!("scene_{:02}", count + 1),
+            "title": format!("Scene {}", count + 1),
+            "visualPrompt": "warm watercolor picture book scene",
+            "durationSecs": 4,
+            "motion": "zoomIn",
+            "renderMode": "kenBurns",
+            "narration": "",
+            "dialogues": [],
+        }));
+    });
+}
+
+/// Removes the scene at `index`: the last scene is never removed.
+pub fn remove_scene(index: usize) {
+    update(move |state| {
+        let Some(scenes) = state
+            .storyboard
+            .as_mut()
+            .and_then(|value| value.get_mut("scenes"))
+            .and_then(serde_json::Value::as_array_mut)
+        else {
+            return;
+        };
+        if scenes.len() > 1 && index < scenes.len() {
+            scenes.remove(index);
+        }
+    });
+}
+
+/// Sets a scene's length in seconds (`1..=60`).
+pub fn edit_scene_duration(index: usize, secs: f64) {
+    let secs = secs.clamp(1.0, 60.0);
+    update(move |state| {
+        let scene = state
+            .storyboard
+            .as_mut()
+            .and_then(|value| value.get_mut("scenes"))
+            .and_then(serde_json::Value::as_array_mut)
+            .and_then(|scenes| scenes.get_mut(index))
+            .and_then(serde_json::Value::as_object_mut);
+        if let Some(scene) = scene {
+            scene.insert("durationSecs".to_owned(), serde_json::json!(secs));
+        }
+    });
+}

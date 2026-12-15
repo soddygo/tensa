@@ -28,11 +28,12 @@ use crate::{
 pub fn chat_page() -> impl IntoElement {
     let settings_open = signal(false);
     let rename_target = signal(None::<String>);
+    let sidebar_open = signal(true);
     view()
         .flex_row()
         .flex_1()
         .min_h_0()
-        .child(sidebar(rename_target))
+        .child(when(sidebar_open, move || sidebar(rename_target)))
         .child(
             view()
                 .flex_1()
@@ -44,7 +45,7 @@ pub fn chat_page() -> impl IntoElement {
                 ))
                 .child(when(
                     move || chat().with(|chat| chat.active.is_some()),
-                    move || conversation(settings_open, rename_target),
+                    move || conversation(settings_open, rename_target, sidebar_open),
                 )),
         )
         .child(when(settings_open, move || settings_dialog(settings_open)))
@@ -265,6 +266,7 @@ fn rename_dialog(
 fn conversation(
     settings_open: Signal<bool>,
     rename_target: Signal<Option<String>>,
+    sidebar_open: Signal<bool>,
 ) -> impl IntoElement {
     let draft = signal(String::new());
     let scroller = element_ref();
@@ -283,7 +285,12 @@ fn conversation(
         .flex_1()
         .flex_col()
         .min_h_0()
-        .child(header_row(active, settings_open, rename_target))
+        .child(header_row(
+            active,
+            settings_open,
+            rename_target,
+            sidebar_open,
+        ))
         .child(
             scroll().element_ref(&scroller).flex_1().child(
                 view()
@@ -412,6 +419,7 @@ fn header_row(
     active: Memo<Option<dto::Conversation>>,
     settings_open: Signal<bool>,
     rename_target: Signal<Option<String>>,
+    sidebar_open: Signal<bool>,
 ) -> impl IntoElement {
     view()
         .flex_row()
@@ -421,6 +429,13 @@ fn header_row(
         .px_4()
         .border_b_1()
         .border_b_color(move || theme().border)
+        .child(ghost_icon_button(
+            IconName::Chat,
+            "Toggle the sidebar",
+            move || {
+                sidebar_open.update(|open| *open = !*open);
+            },
+        ))
         .child(
             view()
                 .flex_1()

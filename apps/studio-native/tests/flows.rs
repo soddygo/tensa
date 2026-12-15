@@ -874,3 +874,21 @@ fn the_runtime_page_lists_the_saved_states() {
     })
     .unwrap();
 }
+
+#[test]
+fn a_kids_scene_is_added_timed_and_removed() {
+    let mut app = start(vec![]);
+    app.press("role:button[Kids]").unwrap();
+    app.wait_for("text:Make a kids' episode").unwrap();
+    app.press("role:combobox[Or start from a preset]").unwrap();
+    app.wait_for("role:option[Nursery Rhyme]").unwrap();
+    app.press("role:option[Nursery Rhyme]").unwrap();
+    app.wait_for("text:2 scenes").unwrap();
+    app.press("role:button[Add scene]").unwrap();
+    app.wait_for("text:3 scenes").unwrap();
+    app.wait_for("text:Scene 3").unwrap();
+    app.clear("label:Seconds >> nth=2").unwrap();
+    app.type_text("label:Seconds >> nth=2", "6.5").unwrap();
+    app.press("role:button[Remove the scene] >> nth=2").unwrap();
+    app.wait_for("text:2 scenes").unwrap();
+}

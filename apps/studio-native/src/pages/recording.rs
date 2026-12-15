@@ -10,7 +10,7 @@ use crate::{
         controls::{choice_field, ghost_row_button, primary_button, secondary_button},
         form::{bound_area, bound_field},
         icons::IconName,
-        parts::{Tone, pill},
+        parts::{Tone, meter, pill},
     },
 };
 
@@ -186,6 +186,10 @@ fn clips() -> impl IntoElement {
                         .text_color(move || theme().muted_foreground)
                     },
                 ))
+                .child(when(
+                    move || recording::recording().with(|state| state.recording),
+                    recording_meter,
+                ))
                 .child(
                     scroll()
                         .flex_1()
@@ -214,6 +218,31 @@ fn clips() -> impl IntoElement {
                 .text_color(move || theme().destructive)
             },
         ))
+}
+
+/// What the microphone hears while a clip records: the time and the level.
+fn recording_meter() -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .child(
+            text(move || {
+                recording::recording().with(|state| {
+                    format!(
+                        "Recording… {}.{} s",
+                        state.elapsed_ms / 1000,
+                        (state.elapsed_ms % 1000) / 100
+                    )
+                })
+            })
+            .text_xs()
+            .tabular_nums()
+            .text_color(move || theme().destructive),
+        )
+        .child(meter(px(200.0), px(16.0), move || {
+            vec![recording::recording().with(|state| state.level)]
+        }))
 }
 
 fn clip_row(id: ReadSignal<String>) -> impl IntoElement {

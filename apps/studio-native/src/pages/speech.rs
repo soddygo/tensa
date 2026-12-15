@@ -551,6 +551,12 @@ fn save_voice_row() -> impl IntoElement {
                 })
             },
         ))
+        .child(view().flex_1().child(bound_field(
+            speech::speech,
+            "What the clip says (high fidelity)",
+            |state| state.prompt_text.clone(),
+            |state, value| state.prompt_text = value,
+        )))
 }
 
 /// Deletes the cloned voice chosen, when it is one the server keeps.
