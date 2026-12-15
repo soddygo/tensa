@@ -39,6 +39,18 @@ pub enum IconName {
     /// A plus.
     #[default]
     Plus,
+    /// A trash can.
+    Trash,
+    /// A pencil.
+    Pencil,
+    /// Three sliders.
+    Sliders,
+    /// Two sheets.
+    Copy,
+    /// A tick.
+    Check,
+    /// A branch forking.
+    Fork,
 }
 
 nsh_core::static_reactive!(IconName: IconName);
@@ -64,7 +76,8 @@ impl From<AdaptiveColor> for Tint {
 
 impl Tint {
     /// As the color the canvas draws with, following the appearance.
-    fn adaptive(self) -> AdaptiveColor {
+    #[must_use]
+    pub fn adaptive(self) -> AdaptiveColor {
         AdaptiveColor::new(self.light, self.dark)
     }
 }
@@ -207,6 +220,12 @@ impl IconName {
             | IconName::Film
             | IconName::Shapes
             | IconName::Sparkles => self.draw_media(painter),
+            IconName::Trash
+            | IconName::Pencil
+            | IconName::Sliders
+            | IconName::Copy
+            | IconName::Check
+            | IconName::Fork => self.draw_tools(painter),
         }
     }
 }
@@ -286,6 +305,71 @@ impl IconName {
                     ],
                 )
             }
+            _ => painter,
+        }
+    }
+}
+impl IconName {
+    /// The glyphs of actions: delete, edit, settings, copy, confirm, fork.
+    fn draw_tools(self, painter: Painter) -> Painter {
+        match self {
+            IconName::Trash => lines(
+                rect(painter, 5.0, 6.0, 14.0, 16.0, 2.0),
+                &[
+                    [3.0, 6.0, 21.0, 6.0],
+                    [8.0, 6.0, 8.0, 4.0],
+                    [8.0, 4.0, 10.0, 2.0],
+                    [10.0, 2.0, 14.0, 2.0],
+                    [14.0, 2.0, 16.0, 4.0],
+                    [16.0, 4.0, 16.0, 6.0],
+                    [10.0, 11.0, 10.0, 17.0],
+                    [14.0, 11.0, 14.0, 17.0],
+                ],
+            ),
+            IconName::Pencil => lines(
+                polygon(painter, &[4.0, 16.0, 14.0, 6.0, 18.0, 10.0, 8.0, 20.0]),
+                &[[15.0, 5.0, 19.0, 9.0], [3.0, 21.0, 6.5, 20.0]],
+            ),
+            IconName::Sliders => lines(
+                painter,
+                &[
+                    [21.0, 4.0, 14.0, 4.0],
+                    [10.0, 4.0, 3.0, 4.0],
+                    [21.0, 12.0, 12.0, 12.0],
+                    [8.0, 12.0, 3.0, 12.0],
+                    [21.0, 20.0, 16.0, 20.0],
+                    [12.0, 20.0, 3.0, 20.0],
+                    [14.0, 2.0, 14.0, 6.0],
+                    [8.0, 10.0, 8.0, 14.0],
+                    [16.0, 18.0, 16.0, 22.0],
+                ],
+            ),
+            IconName::Copy => line(
+                rect(painter, 8.0, 8.0, 14.0, 14.0, 2.0),
+                &[
+                    6.0, 16.0, 5.0, 16.0, 3.0, 14.0, 3.0, 5.0, 5.0, 3.0, 14.0, 3.0, 16.0, 5.0,
+                    16.0, 6.0,
+                ],
+            ),
+            IconName::Check => line(painter, &[20.0, 6.0, 9.0, 17.0, 4.0, 12.0]),
+            IconName::Fork => {
+                let painter = line(painter, &[6.0, 9.0, 6.0, 12.0, 18.0, 12.0, 18.0, 9.0]);
+                let painter = circle(painter, 6.0, 6.0, 3.0, false);
+                let painter = circle(painter, 18.0, 6.0, 3.0, false);
+                circle(
+                    line(painter, &[12.0, 12.0, 12.0, 15.0]),
+                    12.0,
+                    18.0,
+                    3.0,
+                    false,
+                )
+            }
+            IconName::AudioLines
+            | IconName::Mic
+            | IconName::Music
+            | IconName::Film
+            | IconName::Shapes
+            | IconName::Sparkles => self.draw_media(painter),
             _ => painter,
         }
     }

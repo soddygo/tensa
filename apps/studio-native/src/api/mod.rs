@@ -5,8 +5,11 @@
 pub mod anthropic;
 pub mod client;
 pub mod dto;
+pub mod openai;
+pub mod responses;
 pub mod sse;
 pub mod sse_reqwest;
+pub mod stream;
 
 use std::sync::Arc;
 

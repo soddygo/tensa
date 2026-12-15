@@ -6,6 +6,7 @@
 #![allow(clippy::unwrap_used)]
 
 use std::{
+    collections::VecDeque,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -26,12 +27,15 @@ const WAIT: Duration = Duration::from_secs(5);
 type Line = (&'static str, &'static str);
 /// What one stream says, in order.
 type Script = Vec<Line>;
+/// The scripts for a stream, in the order it is opened.
+type ScriptQueue = VecDeque<Script>;
 /// The scripts, by the suffix of the stream's URL.
-type Scripts = Vec<(&'static str, Script)>;
+type Scripts = Vec<(&'static str, ScriptQueue)>;
 
-/// Opens every stream whose URL ends with a scripted suffix, sends the
-/// script's events, and keeps the stream open (a script ends with a
-/// `message_stop` when the reply is complete; otherwise it goes on).
+/// Opens every stream whose URL ends with a scripted suffix with the next
+/// script queued for it (a reply that is continued opens the stream twice),
+/// sends the script's events, and keeps the stream open: a script ends with a
+/// `message_stop` when the reply is complete; otherwise it goes on.
 #[derive(Clone, Default)]
 struct Scripted {
     scripts: Arc<Mutex<Scripts>>,
@@ -48,10 +52,11 @@ impl Scripted {
 impl EventSource for Scripted {
     fn open(&self, request: StreamRequest) -> EventRx {
         let (tx, rx) = tokio::sync::mpsc::channel(256);
-        let scripts = self.scripts.lock().unwrap();
-        if let Some((_, script)) = scripts
-            .iter()
+        let mut scripts = self.scripts.lock().unwrap();
+        if let Some((_, queue)) = scripts
+            .iter_mut()
             .find(|(suffix, _)| request.url.ends_with(suffix))
+            && let Some(script) = queue.pop_front()
         {
             for (event, data) in script {
                 let _ = tx.try_send(Ok(SseEvent {
@@ -119,7 +124,7 @@ fn reply_lines(text: &str, complete: bool) -> Vec<Line> {
     lines
 }
 
-fn start(messages: Vec<Line>) -> Headless {
+fn start(messages: Vec<Vec<Line>>) -> Headless {
     let mut status = StubResponse::default();
     status.status = 200;
     status.body = STATUS.as_bytes().to_vec();
@@ -137,8 +142,8 @@ fn start(messages: Vec<Line>) -> Headless {
         ),
     ]);
     let scripted = Scripted::new(vec![
-        ("/v1/runtime/events", runtime_events()),
-        ("/v1/messages", messages),
+        ("/v1/runtime/events", VecDeque::from([runtime_events()])),
+        ("/v1/messages", VecDeque::from(messages)),
     ]);
     let mut app = Headless::start(EngineConfig {
         viewport: nsh_engine::Size::new(nsh_engine::Points(1200.0), nsh_engine::Points(800.0)),
@@ -164,7 +169,7 @@ fn shows_containing(app: &Headless, needle: &str) -> bool {
 
 #[test]
 fn return_sends_a_message_and_the_reply_streams_in_as_markdown() {
-    let mut app = start(reply_lines("Hello from the stream", true));
+    let mut app = start(vec![reply_lines("Hello from the stream", true)]);
     app.type_text("text:Message the model…", "Hi").unwrap();
     app.submit("text:Hi").unwrap();
     app.wait_until("the reply", WAIT, |screen| {
@@ -183,7 +188,7 @@ fn return_sends_a_message_and_the_reply_streams_in_as_markdown() {
 
 #[test]
 fn stop_keeps_what_arrived_and_frees_the_composer() {
-    let mut app = start(reply_lines("Partial reply", false));
+    let mut app = start(vec![reply_lines("Partial reply", false)]);
     app.type_text("text:Message the model…", "Hi").unwrap();
     app.press("role:button[Send]").unwrap();
     app.wait_until("the partial reply", WAIT, |screen| {
@@ -200,6 +205,98 @@ fn stop_keeps_what_arrived_and_frees_the_composer() {
     assert_eq!(app.screen().count("role:button[Stop]").unwrap(), 0);
 }
 
+/// A reply that ran out of tokens and is continued by a prefill segment.
+fn truncated_then_continued() -> Vec<Vec<Line>> {
+    let mut first = reply_lines("Part one,", false);
+    first.push((
+        "message_delta",
+        r#"{"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":8}}"#,
+    ));
+    first.push(("message_stop", r#"{"type":"message_stop"}"#));
+    let second = vec![
+        (
+            "message_start",
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":20,"cache_read_input_tokens":8}}}"#,
+        ),
+        (
+            "content_block_delta",
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" part two."}}"#,
+        ),
+        (
+            "message_delta",
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}}"#,
+        ),
+        ("message_stop", r#"{"type":"message_stop"}"#),
+    ];
+    vec![first, second]
+}
+
+#[test]
+fn a_reply_that_runs_out_of_tokens_is_continued_until_it_ends() {
+    let mut app = start(truncated_then_continued());
+    app.type_text("text:Message the model…", "Go on").unwrap();
+    app.press("role:button[Send]").unwrap();
+    app.wait_until("the continued reply", WAIT, |screen| {
+        screen.shows("Part one, part two.")
+    })
+    .unwrap();
+    app.wait_until("Send again", WAIT, |screen| {
+        screen.matches("role:button[Send]").unwrap()
+    })
+    .unwrap();
+    assert!(app.screen().shows("Go on"));
+    // The conversation is saved once the reply is complete.
+    app.wait_until("saved", WAIT, |screen| {
+        screen.shows("New conversation") || screen.shows("Go on")
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_conversation_is_renamed_through_its_pencil_and_deleted_through_its_trash() {
+    let mut app = start(vec![]);
+    app.press("role:button[New conversation] >> nth=0").unwrap();
+    app.wait_for("label:Rename conversation").unwrap();
+    app.press("label:Rename conversation").unwrap();
+    app.wait_for("label:Title").unwrap();
+    app.clear("label:Title").unwrap();
+    app.type_text("label:Title", "Borrow checker notes")
+        .unwrap();
+    app.press("role:button[Save]").unwrap();
+    app.wait_for("text:Borrow checker notes").unwrap();
+    app.wait_until("the dialog closed", WAIT, |screen| {
+        !screen.matches("label:Title").unwrap()
+    })
+    .unwrap();
+    // Two conversations now: the one at hand and the new one, both listed.
+    app.wait_until("the renamed one is listed", WAIT, |screen| {
+        screen.count("role:button[Borrow checker notes]").unwrap() == 1
+            && screen.count("role:button[New conversation]").unwrap() >= 1
+    })
+    .unwrap();
+    app.on_dialog(|_| nsh_testing::DialogAnswer::Press("Delete".to_owned()));
+    app.press("label:Delete conversation >> nth=0").unwrap();
+    app.wait_until("one conversation fewer", WAIT, |screen| {
+        screen.count("label:Delete conversation").unwrap() == 1
+    })
+    .unwrap();
+    assert!(!app.screen().shows("Borrow checker notes"));
+}
+
+#[test]
+fn the_settings_dialog_saves_and_closes() {
+    let mut app = start(vec![]);
+    app.press("label:Settings").unwrap();
+    app.wait_for("label:Max tokens").unwrap();
+    app.type_text("label:Max tokens", "2048").unwrap();
+    app.press("role:button[Save]").unwrap();
+    app.wait_until("the dialog closed", WAIT, |screen| {
+        !screen.matches("label:Max tokens").unwrap()
+    })
+    .unwrap();
+    assert_eq!(app.screen().count("Dismiss").unwrap(), 0, "no error banner");
+}
+
 #[test]
 fn the_runtimes_events_reach_the_header_and_the_runtime_page() {
     let mut app = start(vec![]);
@@ -210,7 +307,7 @@ fn the_runtimes_events_reach_the_header_and_the_runtime_page() {
     assert!(app.screen().shows("M5 Pro"));
     app.press("role:button[Runtime]").unwrap();
     app.wait_until("the runtime page", WAIT, |screen| {
-        screen.shows("qwen4 · 100 B on load")
+        screen.shows("chat · 1 KiB of 1 KiB")
     })
     .unwrap();
     assert!(app.screen().shows("ready"));

@@ -3,91 +3,28 @@
 
 use serde_json::{Value, json};
 
-use super::sse::{SseEvent, StreamRequest};
+use super::{
+    dto::{ChatMessage, Role},
+    sse::{SseEvent, StreamRequest},
+    stream::{RequestOptions, StreamEvent, frame, json_schema, kind, number, piece, text},
+};
 
-/// Who said a message.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Role {
-    /// The user.
-    User,
-    /// The model.
-    Assistant,
-}
-
-/// One message of the conversation, as the API takes it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Message {
-    /// Who said it.
-    pub role: Role,
-    /// The text.
-    pub content: String,
-    /// The model's reasoning before the text, when it thought aloud.
-    pub reasoning: Option<String>,
-}
-
-/// How much the model thinks before it answers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ReasoningEffort {
-    /// The alias decides.
-    #[default]
-    Auto,
-    /// No thinking.
-    Off,
-    /// A small budget.
-    Low,
-    /// A large budget.
-    High,
-    /// The largest budget.
-    Xhigh,
-}
-
-/// What a request asks for beyond the messages.
-#[derive(Debug, Clone, PartialEq)]
-pub struct RequestOptions {
-    /// The model alias.
-    pub model: String,
-    /// The most tokens the reply may hold.
-    pub max_tokens: u32,
-    /// The sampling temperature.
-    pub temperature: f32,
-    /// The nucleus sampling cutoff.
-    pub top_p: f32,
-    /// The system prompt, when the conversation starts.
-    pub system: Option<String>,
-    /// How much to think.
-    pub reasoning_effort: ReasoningEffort,
-}
-
-impl Default for RequestOptions {
-    fn default() -> Self {
-        Self {
-            model: "qwen4-instant".to_owned(),
-            max_tokens: 32_768,
-            temperature: 0.2,
-            top_p: 0.9,
-            system: None,
-            reasoning_effort: ReasoningEffort::Auto,
-        }
-    }
-}
-
-/// Makes the request for `messages`, as the web Studio's `streamInference`
-/// does: an assistant message that thought aloud or has text goes as content
-/// blocks; a user message as its text.
+/// Makes the request for `history`: an assistant message that thought aloud
+/// or has text goes as content blocks; a user message as its text.
 #[must_use]
 pub fn build_request(
     url: &str,
     headers: Vec<(String, String)>,
-    messages: &[Message],
+    history: &[ChatMessage],
     options: &RequestOptions,
 ) -> StreamRequest {
-    let blocks: Vec<Value> = messages
+    let messages: Vec<Value> = history
         .iter()
         .map(|message| match message.role {
             Role::Assistant => {
                 let mut blocks = Vec::new();
                 if let Some(reasoning) =
-                    message.reasoning.as_deref().filter(|text| !text.is_empty())
+                    (!message.reasoning.is_empty()).then_some(message.reasoning.as_str())
                 {
                     blocks.push(json!({ "type": "thinking", "thinking": reasoning }));
                 }
@@ -100,124 +37,79 @@ pub fn build_request(
         })
         .collect();
     let thinking = match options.reasoning_effort {
-        ReasoningEffort::Auto => None,
-        ReasoningEffort::Off => Some(json!({ "type": "disabled" })),
-        ReasoningEffort::Low => Some(json!({ "type": "enabled", "budget_tokens": 2048 })),
-        ReasoningEffort::High => Some(json!({ "type": "enabled", "budget_tokens": 8192 })),
-        ReasoningEffort::Xhigh => Some(json!({ "type": "enabled", "budget_tokens": 16384 })),
+        super::dto::ReasoningEffort::Auto => None,
+        super::dto::ReasoningEffort::Off => Some(json!({ "type": "disabled" })),
+        super::dto::ReasoningEffort::Low => {
+            Some(json!({ "type": "enabled", "budget_tokens": 2048 }))
+        }
+        super::dto::ReasoningEffort::High => {
+            Some(json!({ "type": "enabled", "budget_tokens": 8192 }))
+        }
+        super::dto::ReasoningEffort::Xhigh => {
+            Some(json!({ "type": "enabled", "budget_tokens": 16384 }))
+        }
     };
     let mut payload = json!({
         "model": options.model,
-        "messages": blocks,
+        "messages": messages,
         "max_tokens": options.max_tokens,
         "temperature": options.temperature,
         "top_p": options.top_p,
         "stream": true,
-        "save_state": false,
+        "save_state": options.save_state,
     });
-    if let Some(system) = options
-        .system
-        .as_deref()
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
+    if !options.prefill
+        && let Some(system) = options
+            .system
+            .as_deref()
+            .map(str::trim)
+            .filter(|system| !system.is_empty())
     {
         payload["system"] = json!(system);
     }
     if let Some(thinking) = thinking {
         payload["thinking"] = thinking;
     }
+    if let Some(schema) = json_schema(options) {
+        payload["output_config"] = json!({ "format": { "type": "json_schema", "schema": schema } });
+    }
+    if let Some(state_id) = options.base_state_id.as_deref() {
+        payload["state_id"] = json!(state_id);
+    }
     let mut headers = headers;
     headers.push(("anthropic-version".to_owned(), "2023-06-01".to_owned()));
     StreamRequest::post(url, headers, payload.to_string())
 }
 
-/// What one streamed event means for the reply.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StreamEvent {
-    /// `message_start`: the prompt's size.
-    Started {
-        /// The prompt's tokens.
-        input_tokens: u64,
-        /// The prompt tokens read from the cache.
-        cached_tokens: u64,
-    },
-    /// A piece of the model's reasoning.
-    Thinking(String),
-    /// A piece of the reply's text.
-    Text(String),
-    /// `message_delta`: the reply's size and why it ended.
-    Finished {
-        /// The reply's tokens.
-        output_tokens: u64,
-        /// Why the model stopped (`end_turn`, `max_tokens`).
-        stop_reason: Option<String>,
-        /// The saved state, when the server kept one.
-        state_id: Option<String>,
-    },
-    /// `message_stop`: the reply is complete.
-    Done,
-    /// The server reported an error.
-    Failed(String),
-}
-
-/// Reads one stream event: the JSON in `data`, by its `type` or else its
-/// `event` name. An event that means nothing here reads as nothing.
+/// Reads one stream event. Tool calls are left to a later phase.
 #[must_use]
 pub fn reduce(event: &SseEvent) -> Vec<StreamEvent> {
-    let frame: Value = match serde_json::from_str(&event.data) {
+    let parsed = frame(event);
+    let frame = match parsed {
         Ok(frame) => frame,
-        Err(error) => {
-            return vec![StreamEvent::Failed(format!(
-                "Malformed SSE JSON frame: {error}"
-            ))];
-        }
+        Err(event) => return vec![event],
     };
-    let kind = frame["type"]
-        .as_str()
-        .or(event.event.as_deref())
-        .unwrap_or_default();
-    let number = |path: &[&str]| {
-        path.iter()
-            .fold(&frame, |value, key| &value[*key])
-            .as_u64()
-            .unwrap_or_default()
-    };
-    match kind {
-        "error" => {
-            let message = frame["error"]["message"]
-                .as_str()
-                .unwrap_or("Anthropic stream error");
-            vec![StreamEvent::Failed(message.to_owned())]
-        }
+    let frame: Value = frame;
+    match kind(&frame, event) {
+        "error" => vec![StreamEvent::Failed(
+            text(&frame, &["error", "message"])
+                .unwrap_or("Anthropic stream error")
+                .to_owned(),
+        )],
         "message_start" => vec![StreamEvent::Started {
-            input_tokens: number(&["message", "usage", "input_tokens"]),
-            cached_tokens: number(&["message", "usage", "cache_read_input_tokens"]),
+            input_tokens: number(&frame, &["message", "usage", "input_tokens"]),
+            cached_tokens: number(&frame, &["message", "usage", "cache_read_input_tokens"]),
         }],
-        "content_block_delta" => match frame["delta"]["type"].as_str().unwrap_or_default() {
-            "thinking_delta" => frame["delta"]["thinking"]
-                .as_str()
-                .map_or_else(Vec::new, |text| {
-                    if text.is_empty() {
-                        Vec::new()
-                    } else {
-                        vec![StreamEvent::Thinking(text.to_owned())]
-                    }
-                }),
-            "text_delta" => frame["delta"]["text"]
-                .as_str()
-                .map_or_else(Vec::new, |text| {
-                    if text.is_empty() {
-                        Vec::new()
-                    } else {
-                        vec![StreamEvent::Text(text.to_owned())]
-                    }
-                }),
+        "content_block_delta" => match text(&frame, &["delta", "type"]).unwrap_or_default() {
+            "thinking_delta" => piece(true, text(&frame, &["delta", "thinking"])),
+            "text_delta" => piece(false, text(&frame, &["delta", "text"])),
             _ => Vec::new(),
         },
         "message_delta" => vec![StreamEvent::Finished {
-            output_tokens: number(&["usage", "output_tokens"]),
-            stop_reason: frame["delta"]["stop_reason"].as_str().map(str::to_owned),
-            state_id: frame["state_id"].as_str().map(str::to_owned),
+            output_tokens: number(&frame, &["usage", "output_tokens"]),
+            stop_reason: text(&frame, &["delta", "stop_reason"]).map(str::to_owned),
+            state_id: text(&frame, &["state_id"]).map(str::to_owned),
+            response_id: None,
         }],
         "message_stop" => vec![StreamEvent::Done],
         _ => Vec::new(),
@@ -228,7 +120,7 @@ pub fn reduce(event: &SseEvent) -> Vec<StreamEvent> {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use super::*;
+    use super::{super::dto::ReasoningEffort as Effort, *};
 
     fn sse(event: &str, data: &str) -> SseEvent {
         SseEvent {
@@ -281,34 +173,12 @@ mod tests {
                 StreamEvent::Finished {
                     output_tokens: 7,
                     stop_reason: Some("end_turn".to_owned()),
-                    state_id: Some("s1".to_owned())
+                    state_id: Some("s1".to_owned()),
+                    response_id: None,
                 },
                 StreamEvent::Done,
             ]
         );
-    }
-
-    #[test]
-    fn test_should_map_every_reasoning_effort_to_its_thinking_budget() {
-        let headers = Vec::new();
-        let messages = [];
-        let budget = |effort| {
-            let request = build_request(
-                "http://127.0.0.1:8420/v1/messages",
-                headers.clone(),
-                &messages,
-                &RequestOptions {
-                    reasoning_effort: effort,
-                    ..RequestOptions::default()
-                },
-            );
-            let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
-            body["thinking"].clone()
-        };
-        assert_eq!(budget(ReasoningEffort::Auto), Value::Null);
-        assert_eq!(budget(ReasoningEffort::Off), json!({ "type": "disabled" }));
-        assert_eq!(budget(ReasoningEffort::High)["budget_tokens"], 8192);
-        assert_eq!(budget(ReasoningEffort::Xhigh)["budget_tokens"], 16384);
     }
 
     #[test]
@@ -326,34 +196,43 @@ mod tests {
         ));
     }
 
+    fn options(effort: Effort) -> RequestOptions {
+        RequestOptions {
+            model: "qwen4-instant".to_owned(),
+            max_tokens: 4096,
+            temperature: 0.2,
+            top_p: 0.9,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            system: Some(" Be brief. ".to_owned()),
+            reasoning_effort: effort,
+            save_state: false,
+            json_schema: None,
+            base_state_id: Some("s0".to_owned()),
+            prefill: false,
+        }
+    }
+
     #[test]
-    fn test_should_build_the_request_with_blocks_headers_and_thinking() {
+    fn test_should_build_the_request_with_blocks_headers_thinking_and_state() {
         let request = build_request(
             "http://127.0.0.1:8420/v1/messages",
             vec![("Authorization".to_owned(), "Bearer k".to_owned())],
             &[
-                Message {
-                    role: Role::User,
-                    content: "Hi".to_owned(),
-                    reasoning: None,
-                },
-                Message {
-                    role: Role::Assistant,
-                    content: "Hello".to_owned(),
-                    reasoning: Some("thinking...".to_owned()),
+                ChatMessage::new("u".to_owned(), Role::User, "Hi"),
+                ChatMessage {
+                    reasoning: "thinking...".to_owned(),
+                    ..ChatMessage::new("a".to_owned(), Role::Assistant, "Hello")
                 },
             ],
-            &RequestOptions {
-                system: Some(" Be brief. ".to_owned()),
-                reasoning_effort: ReasoningEffort::Low,
-                ..RequestOptions::default()
-            },
+            &options(Effort::Low),
         );
         assert_eq!(request.method, "POST");
         let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
         assert_eq!(body["system"], "Be brief.");
         assert_eq!(body["stream"], true);
         assert_eq!(body["thinking"]["budget_tokens"], 2048);
+        assert_eq!(body["state_id"], "s0");
         assert_eq!(body["messages"][1]["content"][0]["type"], "thinking");
         assert_eq!(body["messages"][1]["content"][1]["text"], "Hello");
         assert!(
@@ -368,5 +247,25 @@ mod tests {
                 .iter()
                 .any(|(name, value)| name == "Authorization" && value == "Bearer k")
         );
+    }
+
+    #[test]
+    fn test_should_map_every_reasoning_effort_to_its_thinking_budget() {
+        let headers = Vec::new();
+        let messages = [];
+        let budget = |effort| {
+            let request = build_request(
+                "http://127.0.0.1:8420/v1/messages",
+                headers.clone(),
+                &messages,
+                &options(effort),
+            );
+            let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+            body["thinking"].clone()
+        };
+        assert_eq!(budget(Effort::Auto), Value::Null);
+        assert_eq!(budget(Effort::Off), json!({ "type": "disabled" }));
+        assert_eq!(budget(Effort::High)["budget_tokens"], 8192);
+        assert_eq!(budget(Effort::Xhigh)["budget_tokens"], 16384);
     }
 }

@@ -18,13 +18,13 @@ fn native(registry: &mut Registry) {
 }
 
 /// The application's root: the shell on the theme's background, the runner
-/// that streams replies, and the runtime's event stream followed for as long
-/// as the app runs.
+/// that streams replies, and the server's users, conversations, settings,
+/// jobs and runtime events kept current for as long as the app runs.
 #[component]
 pub fn App() -> impl IntoElement {
     // The handles are not kept: the tasks end with the root, which is what we want.
     drop(store::start_replies());
-    drop(store::watch_runtime());
+    store::start_background();
     let content = || {
         view()
             .flex_1()

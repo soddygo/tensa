@@ -1,17 +1,19 @@
-//! The shell: the rail of tabs on the left, the telemetry bar on top, and the
-//! selected page between them (the web Studio's `StudioShell`). A page, once
-//! opened, stays mounted and is only hidden, so a reply streaming in it is
-//! not cut by switching away.
+//! The shell: the rail of tabs on the left, the telemetry bar on top with the
+//! user, and the selected page between them (the web Studio's `StudioShell`).
+//! A page, once opened, stays mounted and is only hidden, so a reply
+//! streaming in it is not cut by switching away.
 
-use nsh_base::{button, theme};
+use nsh_base::{button, dialog, menu, menu_item, menu_separator, theme};
 use nsh_core::prelude::*;
 
 use crate::{
     api::dto::{ModelState, format_bytes},
     pages::{chat::chat_page, runtime::runtime_page},
-    store::{self, Tab},
+    store::{self, Tab, active_job_count, active_user},
     ui::{
-        controls::ghost_icon_button,
+        controls::{
+            avatar, avatar_tint, field, ghost_icon_button, menu_entry, menu_heading, primary_button,
+        },
         icons::{IconName, Tint, icon},
         parts::{Tone, pill},
     },
@@ -19,11 +21,22 @@ use crate::{
 
 /// The whole surface under the window's title bar.
 pub fn shell() -> impl IntoElement {
+    let new_user_open = signal(false);
+    let rename_open = signal(false);
     view()
         .flex_row()
         .flex_1()
         .child(rail())
-        .child(view().flex_1().flex_col().child(header()).child(pages()))
+        .child(
+            view()
+                .flex_1()
+                .flex_col()
+                .child(header(new_user_open, rename_open))
+                .child(notice_banner())
+                .child(pages()),
+        )
+        .child(when(new_user_open, move || new_user_dialog(new_user_open)))
+        .child(when(rename_open, move || rename_user_dialog(rename_open)))
 }
 
 fn rail() -> impl IntoElement {
@@ -112,7 +125,7 @@ fn icon_for(tab: Tab) -> IconName {
     }
 }
 
-fn header() -> impl IntoElement {
+fn header(new_user_open: Signal<bool>, rename_open: Signal<bool>) -> impl IntoElement {
     view()
         .flex_row()
         .items_center()
@@ -127,13 +140,20 @@ fn header() -> impl IntoElement {
                 .flex_row()
                 .items_center()
                 .gap_3()
-                .min_w_0()
                 .child(brand())
-                .child(device_pill())
+                .child(device_label())
                 .child(memory_pill())
-                .child(model_pills()),
+                .child(model_pills())
+                .child(jobs_pill()),
         )
-        .child(stream_pill())
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .child(stream_pill())
+                .child(user_menu(new_user_open, rename_open)),
+        )
 }
 
 fn brand() -> impl IntoElement {
@@ -154,20 +174,18 @@ fn brand() -> impl IntoElement {
         )
 }
 
-fn device_pill() -> impl IntoElement {
-    view().flex_row().items_center().gap_2().child(
-        text(move || {
-            store::runtime().with(|state| {
-                state.status.as_ref().map_or_else(
-                    || "no server".to_owned(),
-                    |status| status.device_name.clone(),
-                )
-            })
+fn device_label() -> impl IntoElement {
+    text(move || {
+        store::runtime().with(|state| {
+            state.status.as_ref().map_or_else(
+                || "no server".to_owned(),
+                |status| status.device_name.clone(),
+            )
         })
-        .text_xs()
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(move || theme().foreground),
-    )
+    })
+    .text_xs()
+    .font_weight(FontWeight::SEMIBOLD)
+    .text_color(move || theme().foreground)
 }
 
 fn memory_pill() -> impl IntoElement {
@@ -211,6 +229,23 @@ fn model_pills() -> impl IntoElement {
     ))
 }
 
+fn jobs_pill() -> impl IntoElement {
+    when(
+        move || store::jobs().with(|jobs| active_job_count(jobs)) > 0,
+        move || {
+            pill(
+                move || {
+                    format!(
+                        "{} jobs running",
+                        store::jobs().with(|jobs| active_job_count(jobs))
+                    )
+                },
+                || Tone::Neutral,
+            )
+        },
+    )
+}
+
 fn stream_pill() -> impl IntoElement {
     pill(
         move || {
@@ -222,6 +257,176 @@ fn stream_pill() -> impl IntoElement {
             store::StreamState::Live => Tone::Accent,
             store::StreamState::Failed => Tone::Danger,
             store::StreamState::Connecting | store::StreamState::Reconnecting => Tone::Neutral,
+        },
+    )
+}
+
+fn user_menu(new_user_open: Signal<bool>, rename_open: Signal<bool>) -> impl IntoElement {
+    let name = signal(active_user().map_or_else(|| "Studio".to_owned(), |user| user.name));
+    let color = active_user().map_or_else(
+        || theme().primary,
+        |user| AdaptiveColor::from(avatar_tint(&user.avatar_color).light),
+    );
+    menu()
+        .offset(px(4.0))
+        .popup_style(|s| {
+            s.p_1()
+                .rounded_lg()
+                .border_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().popover)
+                .shadow_md()
+        })
+        .trigger(
+            button()
+                .accessibility_label("Users")
+                .px_1p5()
+                .py_1()
+                .rounded(move || theme().radius)
+                .active(|s| s.bg(move || theme().accent))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(avatar(color, name)),
+                ),
+        )
+        .child(menu_heading("Switch user"))
+        .child(each(
+            || {
+                store::users()
+                    .with(|users| users.iter().map(|user| user.id.clone()).collect::<Vec<_>>())
+            },
+            Clone::clone,
+            |id, _| {
+                let user = move || {
+                    store::users()
+                        .with(|users| users.iter().find(|user| user.id == id.get()).cloned())
+                };
+                let dot = move || {
+                    user().map_or(AdaptiveColor::TRANSPARENT, |user| {
+                        AdaptiveColor::from(avatar_tint(&user.avatar_color).light)
+                    })
+                };
+                menu_item()
+                    .on_select(move || {
+                        if let Some(user) = user() {
+                            store::select_user(&user);
+                        }
+                    })
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .hover(|s| s.bg(move || theme().accent))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(view().size(px(10.0)).rounded(px(5.0)).bg(dot))
+                            .child(text(move || user().map_or_default(|user| user.name)).text_sm()),
+                    )
+            },
+        ))
+        .child(
+            menu_separator()
+                .h(px(1.0))
+                .my_1()
+                .bg(move || theme().border),
+        )
+        .child(menu_entry("New user…", move || new_user_open.set(true)))
+        .child(menu_entry("Rename user…", move || rename_open.set(true)))
+        .child(menu_entry("Delete user", || {
+            if let Some(user) = active_user() {
+                store::delete_user(&user.id);
+            }
+        }))
+}
+
+fn new_user_dialog(open: Signal<bool>) -> impl IntoElement {
+    let name = signal(String::new());
+    let create = move || {
+        if store::create_user(&name.get_untracked()) {
+            open.set(false);
+        }
+    };
+    dialog()
+        .presentation(ModalPresentation::FormSheet)
+        .on_cancel(move || open.set(false))
+        .w(px(400.0))
+        .p_6()
+        .gap_4()
+        .rounded(move || theme().radius)
+        .bg(move || theme().background)
+        .child(
+            text("New user")
+                .text_lg()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || theme().foreground),
+        )
+        .child(field("Name", name))
+        .child(
+            view()
+                .flex_row()
+                .gap_2()
+                .justify_end()
+                .child(primary_button("Create", create)),
+        )
+}
+
+fn rename_user_dialog(open: Signal<bool>) -> impl IntoElement {
+    let draft = signal(active_user().map_or_else(String::new, |user| user.name));
+    dialog()
+        .presentation(ModalPresentation::FormSheet)
+        .on_cancel(move || open.set(false))
+        .w(px(400.0))
+        .p_6()
+        .gap_4()
+        .rounded(move || theme().radius)
+        .bg(move || theme().background)
+        .child(
+            text("Rename user")
+                .text_lg()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || theme().foreground),
+        )
+        .child(field("Name", draft))
+        .child(
+            view()
+                .flex_row()
+                .gap_2()
+                .justify_end()
+                .child(primary_button("Save", move || {
+                    if let Some(user) = active_user() {
+                        store::rename_user(&user.id, &draft.get_untracked());
+                    }
+                    open.set(false);
+                })),
+        )
+}
+
+fn notice_banner() -> impl IntoElement {
+    when(
+        move || store::notice().with(Option::is_some),
+        move || {
+            let notice = store::notice();
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px_4()
+                .py_2()
+                .bg(move || theme().destructive.opacity(0.1))
+                .child(
+                    text(move || notice.with(|notice| notice.clone().unwrap_or_default()))
+                        .text_xs()
+                        .flex_1()
+                        .text_color(move || theme().destructive),
+                )
+                .child(ghost_icon_button(IconName::Square, "Dismiss", move || {
+                    store::notice().set(None);
+                }))
         },
     )
 }

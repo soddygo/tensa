@@ -47,6 +47,10 @@ tests/flows.rs   the user's flows, headless
 
 ## Status
 
-Phase 0 of `specs/native-studio-impl-plan.md`: the shell with the Tensa theme,
-the Chat page streaming `/v1/messages` replies as Markdown, and the Runtime
-page following `/v1/runtime/events`. The other tabs come next.
+Phases 0–1 of `specs/native-studio-impl-plan.md`: the shell with the Tensa
+theme; the Chat page with the conversation list (new, rename, delete; saved on
+the server), several users, the settings, a model alias and a protocol per
+conversation (Anthropic messages, OpenAI chat completions or OpenAI
+responses), replies streamed as Markdown with a thinking block, automatic
+continuation when a reply runs out of tokens, copy and fork; the Runtime page
+with load, unload, the jobs and the server's info. The other tabs come next.
