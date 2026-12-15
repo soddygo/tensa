@@ -74,16 +74,7 @@ fn form() -> impl IntoElement {
                     |state, value| state.age = value,
                 ))),
         )
-        .child(toggle_field(
-            "Render offline",
-            || kids::kids().with(|state| state.offline),
-            |on| kids::update(move |state| state.offline = on),
-        ))
-        .child(toggle_field(
-            "Burn in the narration",
-            || kids::kids().with(|state| state.burn_subtitles),
-            |on| kids::update(move |state| state.burn_subtitles = on),
-        ))
+        .child(extra_fields())
         .child(when(
             move || kids::kids().with(|state| state.error.is_some()),
             || {
@@ -125,6 +116,44 @@ fn form() -> impl IntoElement {
                     || secondary_button("Cancel", kids::cancel),
                 )),
         )
+}
+
+fn preset_choice() -> impl IntoElement {
+    choice_field(
+        "Or start from a preset",
+        move || None,
+        CATEGORIES
+            .iter()
+            .map(|(_, label)| (SharedString::from(*label), SharedString::from(*label)))
+            .collect(),
+        "a preset storyboard",
+        |picked: &SharedString| {
+            if let Some((id, _)) = CATEGORIES
+                .iter()
+                .find(|(_, label)| *label == picked.as_str())
+            {
+                kids::load_preset(id);
+            }
+        },
+    )
+}
+
+/// The switches and the preset storyboards the form ends with.
+fn extra_fields() -> impl IntoElement {
+    view()
+        .flex_col()
+        .gap_3()
+        .child(toggle_field(
+            "Render offline",
+            || kids::kids().with(|state| state.offline),
+            |on| kids::update(move |state| state.offline = on),
+        ))
+        .child(toggle_field(
+            "Burn in the narration",
+            || kids::kids().with(|state| state.burn_subtitles),
+            |on| kids::update(move |state| state.burn_subtitles = on),
+        ))
+        .child(preset_choice())
 }
 
 fn category_choice() -> impl IntoElement {

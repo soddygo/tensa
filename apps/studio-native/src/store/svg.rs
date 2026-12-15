@@ -123,32 +123,42 @@ pub fn pick_image() {
         else {
             return;
         };
-        let bytes = tokio::fs::read(&path).await.unwrap_or_default();
-        let name = path.file_name().map_or_else(
-            || "image".to_owned(),
-            |name| name.to_string_lossy().into_owned(),
-        );
-        let data_url = format!(
-            "data:{};base64,{}",
-            image_mime(&name),
-            api::speech::base64(&bytes)
-        );
-        let (width, height) = image_size(&bytes);
-        update(move |state| {
-            state.source = Some(SourceImage {
-                name,
-                data_url,
-                width,
-                height,
-            });
-            state.result = None;
-            state.text.clear();
-            state.vision = None;
-            state.tokens = 0;
-            state.tokens_per_sec = 0.0;
-            state.error = None;
-            "Ready".clone_into(&mut state.phase);
+        take_image(path).await;
+    });
+}
+
+/// Takes the image at `path` as the one to trace: picked in the file dialog,
+/// or dropped on the page.
+pub fn drop_image(path: std::path::PathBuf) {
+    runner::root_spawn(async move { take_image(path).await });
+}
+
+async fn take_image(path: std::path::PathBuf) {
+    let bytes = tokio::fs::read(&path).await.unwrap_or_default();
+    let name = path.file_name().map_or_else(
+        || "image".to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let data_url = format!(
+        "data:{};base64,{}",
+        image_mime(&name),
+        api::speech::base64(&bytes)
+    );
+    let (width, height) = image_size(&bytes);
+    update(move |state| {
+        state.source = Some(SourceImage {
+            name,
+            data_url,
+            width,
+            height,
         });
+        state.result = None;
+        state.text.clear();
+        state.vision = None;
+        state.tokens = 0;
+        state.tokens_per_sec = 0.0;
+        state.error = None;
+        "Ready".clone_into(&mut state.phase);
     });
 }
 

@@ -1,0 +1,128 @@
+{
+  "bedtimeStory": {
+    "title": "Little Bear's Starry Night",
+    "category": "bedtimeStory",
+    "language": "en",
+    "targetAge": "2-5",
+    "musicPrompt": "gentle music box lullaby, warm soft piano, calm 64 bpm",
+    "bpm": 64,
+    "characters": [
+      {
+        "name": "Narrator",
+        "ttsEngine": "voxCpm",
+        "voiceInstruct": "warm gentle bedtime storyteller, slow soothing pace"
+      }
+    ],
+    "scenes": [
+      {
+        "sceneId": "scene_01",
+        "title": "Silver Moonrise",
+        "visualPrompt": "watercolor children's picture book, cozy cabin window with glowing silver moon",
+        "durationSecs": 4,
+        "motion": "zoomIn",
+        "renderMode": "ltxI2vLoop",
+        "narration": "Goodnight little bear. The silver moon is smiling over the quiet pines.",
+        "dialogues": []
+      },
+      {
+        "sceneId": "scene_02",
+        "title": "Counting Fireflies",
+        "visualPrompt": "warm storybook illustration, sleepy baby bear watching golden fireflies drift slowly",
+        "durationSecs": 4,
+        "motion": "panRight",
+        "renderMode": "kenBurns",
+        "narration": "One, two, three sleepy stars twinkle softly in the dark blue sky.",
+        "dialogues": []
+      },
+      {
+        "sceneId": "scene_03",
+        "title": "Sweet Dreams",
+        "visualPrompt": "soft pastel watercolor, little bear curled under a patchwork quilt asleep",
+        "durationSecs": 4,
+        "motion": "static",
+        "renderMode": "ltxI2vLoop",
+        "narration": "Close your eyes, little bear. Sweet dreams until the morning sun.",
+        "dialogues": []
+      }
+    ]
+  },
+  "pictureBook": {
+    "title": "Pip the Fox Finds a Rainbow",
+    "category": "pictureBook",
+    "language": "en",
+    "targetAge": "3-6",
+    "musicPrompt": "playful acoustic ukulele, light glockenspiel, cheerful storybook 98 bpm",
+    "bpm": 98,
+    "characters": [
+      {
+        "name": "Narrator",
+        "ttsEngine": "voxCpm",
+        "voiceInstruct": "bright cheerful storybook narrator"
+      },
+      {
+        "name": "Pip",
+        "ttsEngine": "indexTts",
+        "voiceInstruct": "curious playful young fox"
+      }
+    ],
+    "scenes": [
+      {
+        "sceneId": "scene_01",
+        "title": "After the Rain",
+        "visualPrompt": "2D gouache picture book, cheerful orange fox cub stepping out after spring rain",
+        "durationSecs": 4,
+        "motion": "zoomOut",
+        "renderMode": "kenBurns",
+        "narration": "After the gentle rain stopped, Pip the little fox peeked outside.",
+        "dialogues": []
+      },
+      {
+        "sceneId": "scene_02",
+        "title": "Seven Bright Colors",
+        "visualPrompt": "2D picture book illustration, fox cub pointing happily at a bright rainbow over green hills",
+        "durationSecs": 4,
+        "motion": "panLeft",
+        "renderMode": "ltxI2v",
+        "narration": "Look up in the sky! Red, orange, yellow, green, and blue!",
+        "dialogues": []
+      }
+    ]
+  },
+  "nurseryRhyme": {
+    "title": "Twinkle Little Forest Star",
+    "category": "nurseryRhyme",
+    "language": "en",
+    "targetAge": "1-4",
+    "musicPrompt": "cheerful kids nursery rhyme, xylophone, ukulele, playful female vocal, 112 bpm",
+    "lyrics": "[verse]\nTwinkle twinkle forest star\nShining brightly where you are\n[chorus]\nClap your hands and count to three\nDance beneath the willow tree",
+    "bpm": 112,
+    "characters": [
+      {
+        "name": "Singer",
+        "ttsEngine": "voxCpm"
+      }
+    ],
+    "scenes": [
+      {
+        "sceneId": "scene_01",
+        "title": "Twinkle Verse",
+        "visualPrompt": "colorful flat 2D children's animation, smiling cartoon star dancing above woodland animals",
+        "durationSecs": 4,
+        "motion": "zoomIn",
+        "renderMode": "ltxI2vLoop",
+        "narration": "Twinkle twinkle forest star, shining brightly where you are!",
+        "dialogues": []
+      },
+      {
+        "sceneId": "scene_02",
+        "title": "Clap Chorus",
+        "visualPrompt": "2D vector kids cartoon, bunny and bear clapping hands happily under a willow tree",
+        "durationSecs": 4,
+        "motion": "panRight",
+        "renderMode": "ltxI2vLoop",
+        "narration": "Clap your hands and count to three, dance beneath the willow tree!",
+        "dialogues": []
+      }
+    ]
+  }
+}

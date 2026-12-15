@@ -84,7 +84,9 @@
 | 5.7 | SVG 对齐 web | 状态行显示 vision / prefill / preprocess 耗时（metrics）。 |
 | 5.8 | 录音真机验证 | `tests/microphone.rs`（ignored，本机运行，实录音频 1.00 s @ 48 kHz 单声道）+ `Microphone.test.tsx`（macOS host：Record → Stop → 进入转写）。Record 按钮的 accessibility label 现随状态变化。 |
 
-测试：`cargo nextest run` 75 passed（1 ignored 为真机录音用例）。
+测试：`cargo nextest run` 82 passed（1 skipped 为真机录音用例）。
+
+补充（对齐 web 的收尾）：真实服务联调修复（语音请求头、artifact 下载后播放）；Speech 流式合成播放（cpal 输出）、声音克隆保存/删除、chunk 预览；语音**录制工作室**（datasets 列表/创建/删除，clips 添加/录音/删除，导出训练集）；Transcribe 音频播放与按词定位；Music 分类筛选/Library 搜索/复制 CLI 命令；Video Stage-1 尺寸与帧数预设；SVG 示例图与源码视图；Kids 可编辑分镜与三套预设故事板；Transcribe 与 SVG 支持把文件拖进窗口。
 
 ## 暂不纳入
 

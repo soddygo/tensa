@@ -818,3 +818,18 @@ fn the_recording_studio_opens_a_dataset_and_adds_clips() {
     })
     .unwrap();
 }
+
+#[test]
+fn a_kids_preset_storyboard_loads_and_is_editable() {
+    let mut app = start(vec![]);
+    app.press("role:button[Kids]").unwrap();
+    app.wait_for("text:Make a kids' episode").unwrap();
+    app.press("role:combobox[Or start from a preset]").unwrap();
+    app.wait_for("role:option[Nursery Rhyme]").unwrap();
+    app.press("role:option[Nursery Rhyme]").unwrap();
+    app.wait_for("text:Twinkle Little Forest Star").unwrap();
+    app.wait_for("text:Twinkle Verse").unwrap();
+    // Its scenes come editable like a written one.
+    app.type_text("label:Shows >> nth=0", "a smiling star over the forest")
+        .unwrap();
+}

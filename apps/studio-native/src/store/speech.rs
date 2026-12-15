@@ -352,6 +352,21 @@ pub async fn load_clips() {
     }
 }
 
+/// Asks the model to annotate the text as a director's script for `IndexTTS`
+/// (emotions, pacing), and puts what it wrote in place of the text.
+pub fn annotate() {
+    let text = speech().with(|state| state.text.trim().to_owned());
+    if text.is_empty() {
+        return;
+    }
+    runner::root_spawn(async move {
+        match api::speech::annotate(&text).await {
+            Ok(script) => update(move |state| state.text = script),
+            Err(error) => update(move |state| state.error = Some(error.to_string())),
+        }
+    });
+}
+
 /// Picks a reference clip for zero-shot cloning.
 pub fn pick_reference_audio() {
     runner::root_spawn(async move {

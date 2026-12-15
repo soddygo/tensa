@@ -27,6 +27,15 @@ pub fn asr_page() -> impl IntoElement {
         .min_h_0()
         .gap_4()
         .p_5()
+        .on_file_drop(|event: &FileDropEvent| {
+            if let Some(path) = event
+                .uris
+                .first()
+                .and_then(|uri| nsh_core::access::file_url_path(uri))
+            {
+                asr::drop_audio(path);
+            }
+        })
         .child(controls())
         .child(view().flex_1().flex_col().min_h_0().child(results()))
 }

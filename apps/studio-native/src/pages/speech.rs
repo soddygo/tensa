@@ -136,6 +136,12 @@ fn form() -> impl IntoElement {
                         .items_center()
                         .gap_2()
                         .child(secondary_button("Preview chunks", speech::preview_chunks))
+                        .child(when(
+                            move || {
+                                speech::speech().with(|state| state.engine == TtsEngine::IndexTts)
+                            },
+                            || secondary_button("Annotate the script", speech::annotate),
+                        ))
                         .child(view().flex_1().child(chunk_line())),
                 )
                 .child(reference_audio())

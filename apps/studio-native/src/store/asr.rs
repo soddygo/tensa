@@ -185,15 +185,25 @@ pub fn pick_audio() {
         else {
             return;
         };
-        let name = path.file_name().map_or_else(
-            || "audio.wav".to_owned(),
-            |name| name.to_string_lossy().into_owned(),
-        );
-        let bytes = read(path).await;
-        asr().update(|state| {
-            state.audio = Some(PickedAudio { name, bytes });
-            clear_results(state);
-        });
+        take_audio(path).await;
+    });
+}
+
+/// Takes the audio file at `path` as the one to transcribe: picked in the
+/// file dialog, or dropped on the page.
+pub fn drop_audio(path: std::path::PathBuf) {
+    runner::root_spawn(async move { take_audio(path).await });
+}
+
+async fn take_audio(path: std::path::PathBuf) {
+    let name = path.file_name().map_or_else(
+        || "audio.wav".to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let bytes = read(path).await;
+    asr().update(|state| {
+        state.audio = Some(PickedAudio { name, bytes });
+        clear_results(state);
     });
 }
 

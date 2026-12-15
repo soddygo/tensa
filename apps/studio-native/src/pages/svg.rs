@@ -22,6 +22,15 @@ pub fn svg_page() -> impl IntoElement {
         .min_h_0()
         .gap_4()
         .p_5()
+        .on_file_drop(|event: &FileDropEvent| {
+            if let Some(path) = event
+                .uris
+                .first()
+                .and_then(|uri| nsh_core::access::file_url_path(uri))
+            {
+                svg::drop_image(path);
+            }
+        })
         .child(form())
         .child(result())
 }

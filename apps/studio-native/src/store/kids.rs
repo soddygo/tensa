@@ -14,6 +14,32 @@ use crate::{
     store::media as runner,
 };
 
+/// The preset storyboards the Studio starts from (`assets/kids-presets.json`),
+/// one per category.
+const PRESETS_JSON: &str = include_str!("../../assets/kids-presets.json");
+
+/// The preset storyboard of `category`, when there is one.
+#[must_use]
+pub fn preset(category: &str) -> Option<serde_json::Value> {
+    let mut presets: serde_json::Value = serde_json::from_str(PRESETS_JSON).ok()?;
+    presets.get_mut(category).map(serde_json::Value::take)
+}
+
+/// Loads the preset storyboard of `category` as the one to render or edit.
+pub fn load_preset(category: &str) {
+    let Some(storyboard) = preset(category) else {
+        return;
+    };
+    let category = category.to_owned();
+    update(move |state| {
+        state.storyboard = Some(storyboard.clone());
+        state.category.clone_from(&category);
+        state.latest = None;
+        state.job = None;
+        state.error = None;
+    });
+}
+
 /// The categories a storyboard may be of.
 pub const CATEGORIES: [(&str, &str); 3] = [
     ("bedtimeStory", "Bedtime Story"),
