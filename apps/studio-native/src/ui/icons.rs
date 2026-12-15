@@ -61,6 +61,8 @@ pub enum IconName {
     Upload,
     /// Circular arrows: retry.
     Refresh,
+    /// A power symbol: a circle open at the top and a stroke through it.
+    Power,
 }
 
 nsh_core::static_reactive!(IconName: IconName);
@@ -250,7 +252,8 @@ impl IconName {
             | IconName::Pause
             | IconName::Download
             | IconName::Upload
-            | IconName::Refresh => self.draw_tools(painter),
+            | IconName::Refresh
+            | IconName::Power => self.draw_tools(painter),
         }
     }
 }
@@ -408,6 +411,13 @@ impl IconName {
                     .arc(12.0, 12.0, 8.0, -0.7, 4.3)
                     .stroke();
                 line(painter, &[20.0, 3.5, 20.0, 8.0, 15.5, 8.0])
+            }
+            IconName::Power => {
+                let painter = painter
+                    .begin_path()
+                    .arc(12.0, 12.0, 9.0, -0.7, 3.84)
+                    .stroke();
+                line(painter, &[12.0, 2.0, 12.0, 12.0])
             }
             IconName::AudioLines
             | IconName::Mic

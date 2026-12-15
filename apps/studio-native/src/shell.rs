@@ -15,7 +15,8 @@ use crate::{
     store::{self, Tab, active_job_count, active_user},
     ui::{
         controls::{
-            avatar, avatar_tint, field, ghost_icon_button, menu_entry, menu_heading, primary_button,
+            avatar, avatar_tint, field, ghost_icon_button, ghost_row_button, menu_entry,
+            menu_heading, primary_button,
         },
         icons::{IconName, Tint, icon},
         parts::{Tone, pill},
@@ -214,20 +215,44 @@ fn model_pills() -> impl IntoElement {
             store::runtime().with(|state| {
                 store::resident_models(state)
                     .into_iter()
-                    .map(|model| (model.descriptor.id.clone(), model.state))
+                    .map(|model| {
+                        (
+                            model.descriptor.id.clone(),
+                            model.state,
+                            model.pinned,
+                        )
+                    })
                     .collect::<Vec<_>>()
             })
         },
-        |(id, _)| id.clone(),
+        |(id, _, _)| id.clone(),
         |model, _| {
-            let tone = move || match model.with(|(_, state)| *state) {
+            let tone = move || match model.with(|(_, state, _)| *state) {
                 ModelState::Ready => Tone::Accent,
                 _ => Tone::Neutral,
             };
-            pill(
-                move || model.with(|(id, state)| format!("{id} · {}", state.label())),
-                tone,
-            )
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .child(pill(
+                    move || {
+                        model.with(|(id, state, pinned)| {
+                            let pins = if *pinned { " · pin" } else { "" };
+                            format!("{id} · {}{pins}", state.label())
+                        })
+                    },
+                    tone,
+                ))
+                .child(when(
+                    move || model.with(|(_, state, _)| *state == ModelState::Ready),
+                    move || {
+                        let id = model.with(|(id, _, _)| id.clone());
+                        ghost_row_button(IconName::Power, "Unload the model", move || {
+                            store::unload_model(Some(&id));
+                        })
+                    },
+                ))
         },
     ))
 }
