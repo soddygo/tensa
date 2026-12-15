@@ -16,14 +16,17 @@ default-target = "aarch64-apple-darwin"
 targets = ["aarch64-apple-darwin"]
 
 [features]
-default = []
+default = ["download"]
+# Hugging Face Hub download (`resolve_model_files` on a repo ID / `from_pretrained`). Disable for
+# embedded use that only resolves local model directories (drops hf-hub + its HTTP stack).
+download = ["dep:hf-hub"]
 cuda = ["dep:tensa-cuda", "voxcpm-metal-runtime/cuda"]
 
 [dependencies]
 dirs.workspace = true
 getrandom.workspace = true
 half.workspace = true
-hf-hub.workspace = true
+hf-hub = { workspace = true, optional = true }
 hound.workspace = true
 rubato.workspace = true
 serde.workspace = true

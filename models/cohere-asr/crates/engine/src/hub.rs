@@ -3,16 +3,19 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use std::{
-    collections::BTreeSet,
-    io::Write as _,
     path::{Path, PathBuf},
-    time::Duration,
 };
 
+#[cfg(feature = "download")]
+use std::{collections::BTreeSet, io::Write as _, time::Duration};
+
+#[cfg(feature = "download")]
 use futures_util::StreamExt as _;
+#[cfg(feature = "download")]
 use indicatif::{ProgressBar, ProgressStyle};
 use serde::Deserialize;
 
+#[cfg(feature = "download")]
 use crate::EngineError;
 
 const BASE_FILES: [&str; 4] = [
@@ -93,6 +96,7 @@ fn is_complete_snapshot(dir: &Path) -> bool {
 ///
 /// # Errors
 /// Returns [`EngineError::Hub`] on network or filesystem failure.
+#[cfg(feature = "download")]
 pub async fn ensure_model(model_id: &str, show_progress: bool) -> Result<PathBuf, EngineError> {
     if let Some(dir) = find_local_snapshot(model_id) {
         return Ok(dir);
@@ -186,6 +190,7 @@ pub async fn ensure_model(model_id: &str, show_progress: bool) -> Result<PathBuf
     Ok(target_dir)
 }
 
+#[cfg(feature = "download")]
 async fn download_file(
     client: &reqwest::Client,
     endpoint: &str,
