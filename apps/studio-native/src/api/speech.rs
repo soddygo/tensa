@@ -850,3 +850,242 @@ pub async fn chunk_preview(text: &str, chunk_max_units: Option<usize>) -> ApiRes
         .await
         .map(|chunks| chunks.chunks)
 }
+
+// --- The voice-recording studio (LoRA dataset) --------------------------------
+
+/// A dataset the recording studio keeps (`GET /v1/audio/datasets`).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DatasetSummary {
+    /// Its name.
+    pub name: String,
+    /// What it is for.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// How many clips it holds.
+    #[serde(default)]
+    pub total_clips: usize,
+    /// How many of them are recorded.
+    #[serde(default)]
+    pub recorded_clips: usize,
+    /// How long the recorded clips are, in seconds.
+    #[serde(default)]
+    pub recorded_duration_secs: f64,
+}
+
+/// What a recorded clip measured.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ClipAudioMetrics {
+    /// How long the recording is.
+    pub duration_secs: f64,
+    /// Its sample rate.
+    pub sample_rate: u32,
+    /// Its loudest point, in dBFS.
+    pub peak_dbfs: f32,
+    /// Its average loudness, in dBFS.
+    pub rms_dbfs: f32,
+}
+
+/// One clip of a dataset: what to say, and whether it is recorded.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DatasetClip {
+    /// Its id.
+    pub id: String,
+    /// The delivery it is said in (`natural`, `podcast`, `energetic`, `calm`).
+    pub style: String,
+    /// What it says.
+    pub text: String,
+    /// Whether its audio is recorded.
+    pub recorded: bool,
+    /// What the audio measured, once recorded.
+    pub metrics: Option<ClipAudioMetrics>,
+}
+
+/// A dataset with its clips (`GET /v1/audio/datasets/{name}`).
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DatasetRecord {
+    /// Its name.
+    pub name: String,
+    /// What it is for.
+    pub description: Option<String>,
+    /// Its clips, in order.
+    pub clips: Vec<DatasetClip>,
+}
+
+/// What exporting a dataset gave (`POST /v1/audio/datasets/{name}/export`).
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DatasetExport {
+    /// Where the exported files went.
+    pub export_dir: String,
+    /// How many clips were exported.
+    pub total_exported: usize,
+    /// How many went to the training list.
+    pub train_clips: usize,
+    /// How many went to the validation list.
+    pub val_clips: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct DatasetsResponse {
+    #[serde(default)]
+    datasets: Vec<DatasetSummary>,
+}
+
+/// The datasets the recording studio keeps.
+///
+/// # Errors
+///
+/// As [`synthesize`].
+pub async fn datasets() -> ApiResult<Vec<DatasetSummary>> {
+    decode::<DatasetsResponse>(&send(client::request("GET", "/v1/audio/datasets")).await?)
+        .map(|response| response.datasets)
+}
+
+/// Creates a dataset named `name` with the default prompt clips seeded.
+///
+/// # Errors
+///
+/// As [`synthesize`], and [`ApiError::Decode`] when the server refuses the name.
+pub async fn create_dataset(name: &str, description: Option<&str>) -> ApiResult<()> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Create<'a> {
+        name: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        description: Option<&'a str>,
+        seed_default_prompts: bool,
+    }
+    let body = client::json(&Create {
+        name,
+        description: description.filter(|value| !value.trim().is_empty()),
+        seed_default_prompts: true,
+    })?;
+    client::write::<serde_json::Value>("POST", "/v1/audio/datasets", &body)
+        .await
+        .map(|_| ())
+}
+
+/// Deletes a dataset.
+///
+/// # Errors
+///
+/// As [`synthesize`]; a `404` counts as done.
+pub async fn delete_dataset(name: &str) -> ApiResult<()> {
+    let path = format!("/v1/audio/datasets/{}", encode_path(name));
+    let request = client::request("DELETE", &path);
+    match fetch(request).await.map_err(ApiError::Network) {
+        Ok(response) if response.ok() || response.status() == 404 => Ok(()),
+        Ok(response) => Err(ApiError::Http {
+            status: response.status(),
+            body: response.text().chars().take(500).collect(),
+        }),
+        Err(error) => Err(error),
+    }
+}
+
+/// A dataset with its clips.
+///
+/// # Errors
+///
+/// As [`synthesize`].
+pub async fn dataset(name: &str) -> ApiResult<DatasetRecord> {
+    let path = format!("/v1/audio/datasets/{}", encode_path(name));
+    decode(&send(client::request("GET", &path)).await?)
+}
+
+/// Adds prompt clips to a dataset: `text` in the delivery `style`.
+///
+/// # Errors
+///
+/// As [`synthesize`].
+pub async fn add_dataset_clips(name: &str, style: &str, text: &str) -> ApiResult<()> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Add<'a> {
+        style: &'a str,
+        text: &'a str,
+        auto_split: bool,
+    }
+    let body = client::json(&Add {
+        style,
+        text,
+        auto_split: true,
+    })?;
+    let path = format!("/v1/audio/datasets/{}/clips", encode_path(name));
+    client::send_ok("POST", &path, &body).await
+}
+
+/// Saves a recording as a clip's audio, as base64 WAV.
+///
+/// # Errors
+///
+/// As [`synthesize`].
+pub async fn save_clip_audio(name: &str, clip_id: &str, wav_base64: &str) -> ApiResult<()> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Save<'a> {
+        audio_wav_base64: &'a str,
+    }
+    let body = client::json(&Save {
+        audio_wav_base64: wav_base64,
+    })?;
+    let path = format!(
+        "/v1/audio/datasets/{}/clips/{}/audio",
+        encode_path(name),
+        encode_path(clip_id)
+    );
+    client::write::<serde_json::Value>("POST", &path, &body)
+        .await
+        .map(|_| ())
+}
+
+/// Deletes a clip from a dataset.
+///
+/// # Errors
+///
+/// As [`synthesize`].
+pub async fn delete_dataset_clip(name: &str, clip_id: &str) -> ApiResult<()> {
+    let path = format!(
+        "/v1/audio/datasets/{}/clips/{}",
+        encode_path(name),
+        encode_path(clip_id)
+    );
+    client::send_ok("DELETE", &path, "").await
+}
+
+/// Exports a dataset for training: the clip files and their lists.
+///
+/// # Errors
+///
+/// As [`synthesize`], and [`ApiError::Decode`] when the export is refused.
+pub async fn export_dataset(name: &str) -> ApiResult<DatasetExport> {
+    let path = format!("/v1/audio/datasets/{}/export", encode_path(name));
+    client::write::<DatasetExport>("POST", &path, "").await
+}
+
+/// Asks the model to annotate `input` as a director's script (emotions,
+/// pacing) for `IndexTTS` (`POST /v1/audio/annotate`).
+///
+/// # Errors
+///
+/// As [`synthesize`], and [`ApiError::Decode`] when the model writes nothing.
+pub async fn annotate(input: &str) -> ApiResult<String> {
+    #[derive(Serialize)]
+    struct Request<'a> {
+        input: &'a str,
+    }
+    #[derive(Deserialize)]
+    struct Script {
+        #[serde(default)]
+        script: Option<String>,
+    }
+    let body = client::json(&Request { input })?;
+    let script: Script = client::write("POST", "/v1/audio/annotate", &body).await?;
+    script
+        .script
+        .ok_or_else(|| ApiError::Decode("the model wrote no script".to_owned()))
+}

@@ -772,3 +772,49 @@ fn a_starter_prompt_sends_and_the_last_reply_is_retried() {
     .unwrap();
     assert!(!app.screen().shows("First answer"));
 }
+
+#[test]
+fn the_recording_studio_opens_a_dataset_and_adds_clips() {
+    let datasets = ok(
+        r#"{"datasets":[{"name":"my-voice","totalClips":2,"recordedClips":0,"recordedDurationSecs":0.0}]}"#,
+    );
+    let record = ok(
+        r#"{"name":"my-voice","clips":[{"id":"c1","style":"natural","text":"Hello there.","recorded":false}]}"#,
+    );
+    let export = ok(
+        r#"{"datasetName":"my-voice","exportDir":"/tmp/voice-export","totalExported":2,"trainClips":2,"valClips":0}"#,
+    );
+    let mut app = start_with(
+        vec![],
+        vec![
+            ("GET http://127.0.0.1:8420/v1/audio/datasets", datasets),
+            (
+                "GET http://127.0.0.1:8420/v1/audio/datasets/my-voice",
+                record,
+            ),
+            (
+                "POST http://127.0.0.1:8420/v1/audio/datasets/my-voice/clips",
+                ok("{}"),
+            ),
+            (
+                "POST http://127.0.0.1:8420/v1/audio/datasets/my-voice/export",
+                export,
+            ),
+        ],
+    );
+    app.press("role:button[Speech]").unwrap();
+    app.wait_for("role:button[Recording studio]").unwrap();
+    app.press("role:button[Recording studio]").unwrap();
+    app.wait_for("text:Datasets").unwrap();
+    app.wait_for("text:my-voice").unwrap();
+    app.press("label:my-voice").unwrap();
+    app.wait_for("text:Hello there.").unwrap();
+    app.type_text("text:Text to add as clips", "Another line.")
+        .unwrap();
+    app.press("role:button[Add clips]").unwrap();
+    app.press("role:button[Export for training]").unwrap();
+    app.wait_until("the export", WAIT, |screen| {
+        shows_containing_screen(screen, "Exported 2 clips")
+    })
+    .unwrap();
+}

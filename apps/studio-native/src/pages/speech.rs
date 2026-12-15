@@ -16,24 +16,81 @@ use crate::{
     },
 };
 
-/// The page.
+/// The page: the voice studio, or the recording studio that trains a voice.
 pub fn speech_page() -> impl IntoElement {
     speech::load();
+    let studio = signal(false);
     view()
         .flex_1()
-        .flex_row()
+        .flex_col()
         .min_h_0()
-        .gap_4()
-        .p_5()
-        .child(form())
         .child(
             view()
-                .flex_1()
-                .flex_col()
-                .gap_4()
-                .min_h_0()
-                .child(latest())
-                .child(clips()),
+                .flex_row()
+                .gap_2()
+                .px_5()
+                .pt_4()
+                .child(stage_button("Voice studio", studio, false))
+                .child(stage_button("Recording studio", studio, true)),
+        )
+        .child(
+            when(
+                move || studio.get(),
+                || {
+                    view()
+                        .flex_1()
+                        .flex_col()
+                        .min_h_0()
+                        .p_5()
+                        .child(crate::pages::recording::recording_studio())
+                        .into_element()
+                },
+            )
+            .otherwise(|| {
+                view()
+                    .flex_1()
+                    .flex_row()
+                    .min_h_0()
+                    .gap_4()
+                    .p_5()
+                    .child(form())
+                    .child(
+                        view()
+                            .flex_1()
+                            .flex_col()
+                            .gap_4()
+                            .min_h_0()
+                            .child(latest())
+                            .child(clips()),
+                    )
+                    .into_element()
+            }),
+        )
+}
+
+/// A stage of the page: pressed to show it; the one shown is filled.
+fn stage_button(label: &'static str, studio: Signal<bool>, to_studio: bool) -> impl IntoElement {
+    button()
+        .on_press(move || studio.set(to_studio))
+        .accessibility_label(label)
+        .px_3()
+        .py_1p5()
+        .rounded(move || theme().radius)
+        .style_when(
+            move || studio.get() == to_studio,
+            |s| s.bg(theme().primary.opacity(0.15)),
+        )
+        .child(
+            text(label)
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || {
+                    if studio.get() == to_studio {
+                        theme().primary
+                    } else {
+                        theme().muted_foreground
+                    }
+                }),
         )
 }
 

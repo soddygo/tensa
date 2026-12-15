@@ -9,6 +9,7 @@ pub mod asr;
 pub mod kids;
 pub mod media;
 pub mod music;
+pub mod recording;
 pub mod speech;
 pub mod svg;
 pub mod video;
