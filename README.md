@@ -192,6 +192,7 @@ All CLI snippets in `README.md`, `README.zh-CN.md`, and `docs/index.html` are au
 ```bash
 # Server & GPU lifecycle
 tensa serve --open                         # Start unified HTTP/SSE API (127.0.0.1:8420) + open Studio UI
+tensa studio                               # Open the native Tensa Studio desktop client (tensa-studio)
 tensa hardware                             # Show GPU backend (Metal 4 NAX / CUDA SM), VRAM, capabilities
 tensa --verbose hardware                   # Enable INFO-level diagnostic logging on any CLI command
 tensa models                               # List all registered models & loaded/unloaded state
@@ -303,7 +304,8 @@ FORK_ID=$(curl -s -X POST http://127.0.0.1:8420/v1/state/fork \
 
 ```sh
 tensa serve                                        # in another terminal, on 127.0.0.1:8420
-cd apps/studio-native && cargo run                 # the window; --server/--api-key for another server
+tensa studio                                       # the native window (finds tensa-studio beside tensa or on PATH)
+cd apps/studio-native && cargo run                 # or from the source tree; --server/--api-key for another server
 nsh package --target macos                         # .nsh/out/Tensa Studio.app
 ```
 

@@ -10,8 +10,14 @@ and the `tensa` binary gains no dependency from it.
 
 ```sh
 tensa serve                       # in another terminal, on 127.0.0.1:8420
-make studio-native-run            # = cd apps/studio-native && cargo run
+tensa studio                      # opens tensa-studio, found beside `tensa` or on PATH
+make studio-native-run            # or from the source tree: cd apps/studio-native && cargo run
 ```
+
+`tensa studio` (in `apps/cli`) only finds and starts the client: it passes
+`--server <url>` (the CLI's `--url`) and `--api-key` when given. A missing
+client names the build command; `--bin` or `TENSA_STUDIO_BIN` points at one
+elsewhere.
 
 | Option | Default | |
 |---|---|---|

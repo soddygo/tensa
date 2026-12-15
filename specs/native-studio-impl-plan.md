@@ -59,7 +59,7 @@
 
 ## Phase 4 — 打包与上游 PR
 
-状态：**进行中**（2026-12-15）。4.1 CI job（`.github/workflows/build.yml` 的 `studio-native`：nightly fmt check、clippy pedantic、nextest、doc tests，macOS runner，独立 workspace 缓存）；4.2 `nsh package --target macos` 验证通过，产物 `.nsh/out/Tensa Studio.app`，`nsh.json` 的 `macos.infoPlist` 带上麦克风用途与 ATS 例外；4.3 根 README 增补 “Native Tensa Studio” 小节，`apps/studio-native/README.md` 更新布局/打包/状态。4.4 `tensa studio` 子命令暂不做（见 “待确认事项”）；4.5 rebase 与 PR 等用户本地验收后决定。
+状态：**进行中**（2026-12-15）。4.1 CI job（`.github/workflows/build.yml` 的 `studio-native`：nightly fmt check、clippy pedantic、nextest、doc tests，macOS runner，独立 workspace 缓存）；4.2 `nsh package --target macos` 验证通过，产物 `.nsh/out/Tensa Studio.app`，`nsh.json` 的 `macos.infoPlist` 带上麦克风用途与 ATS 例外；4.3 根 README 增补 “Native Tensa Studio” 小节，`apps/studio-native/README.md` 更新布局/打包/状态。4.4 `tensa studio` 子命令已加入 `apps/cli`：定位 `tensa-studio`（`--bin` / `TENSA_STUDIO_BIN` / 与 `tensa` 同目录 / `PATH`），以 `--server <url>`、`--api-key` 拉起，缺失时给出构建提示；README / README.zh-CN 的 CLI 参考已同步（文档命令解析测试覆盖）；4.5 rebase 与 PR 等用户本地验收后决定。
 
 | # | 任务 | 完成标准 |
 |---|---|---|
