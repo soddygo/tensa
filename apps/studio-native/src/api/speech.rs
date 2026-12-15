@@ -114,6 +114,18 @@ pub struct SpeechRequest {
     /// The top-k of the language model, for `IndexTTS`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub top_k: Option<u32>,
+    /// The pause between paragraphs, in milliseconds, for `IndexTTS`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paragraph_pause_ms: Option<u32>,
+    /// The sample rate (`22050` or `48000`), for `IndexTTS`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sample_rate: Option<u32>,
+    /// Whether the voice carries over between sentences, for `IndexTTS`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub continuity: Option<bool>,
+    /// Whether the language model samples greedily, for `IndexTTS`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub greedy: Option<bool>,
     /// A seed for a reproducible clip.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seed: Option<u64>,
@@ -617,6 +629,10 @@ mod tests {
             emo: None,
             emo_alpha: None,
             top_k: None,
+            paragraph_pause_ms: None,
+            sample_rate: None,
+            continuity: None,
+            greedy: None,
             seed: None,
             save_artifact: true,
         };

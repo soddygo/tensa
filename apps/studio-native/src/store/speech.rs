@@ -215,6 +215,14 @@ pub struct SpeechState {
     pub emo_alpha: String,
     /// The language model's top-k, for `IndexTTS`.
     pub top_k: String,
+    /// The pause between paragraphs, in milliseconds, for `IndexTTS`.
+    pub paragraph_pause_ms: String,
+    /// Whether the voice carries over between sentences, for `IndexTTS`.
+    pub continuity: bool,
+    /// Whether the language model samples greedily, for `IndexTTS`.
+    pub greedy: bool,
+    /// Whether `IndexTTS` renders at 48 kHz instead of 22.05 kHz.
+    pub hifi: bool,
     /// Whether the advanced fields show.
     pub advanced: bool,
     /// Whether a synthesis streams its audio while it is made.
@@ -265,6 +273,10 @@ impl Default for SpeechState {
             emo: String::new(),
             emo_alpha: "1.0".to_owned(),
             top_k: "3".to_owned(),
+            paragraph_pause_ms: "600".to_owned(),
+            continuity: false,
+            greedy: false,
+            hifi: false,
             advanced: false,
             stream: false,
             streaming: false,
@@ -443,6 +455,14 @@ pub fn generate() -> bool {
             emo: (!state.emo.trim().is_empty()).then(|| state.emo.trim().to_owned()),
             emo_alpha: number::<f32>(&state.emo_alpha),
             top_k: number::<u32>(&state.top_k),
+            paragraph_pause_ms: number::<u32>(&state.paragraph_pause_ms),
+            sample_rate: (state.engine == TtsEngine::IndexTts).then_some(if state.hifi {
+                48_000
+            } else {
+                22_050
+            }),
+            continuity: Some(state.continuity),
+            greedy: Some(state.greedy),
             seed: number::<u64>(&state.seed),
             save_artifact: true,
         })

@@ -492,6 +492,27 @@ fn advanced_indextts() -> impl IntoElement {
                 |state, value| state.top_k = value,
             ),
         ))
+        .child(bound_field(
+            speech::speech,
+            "Paragraph pause (ms)",
+            |state| state.paragraph_pause_ms.clone(),
+            |state, value| state.paragraph_pause_ms = value,
+        ))
+        .child(toggle_field(
+            "48 kHz (high fidelity)",
+            || speech::speech().with(|state| state.hifi),
+            |on| speech::update(move |state| state.hifi = on),
+        ))
+        .child(toggle_field(
+            "Carry the voice over sentences",
+            || speech::speech().with(|state| state.continuity),
+            |on| speech::update(move |state| state.continuity = on),
+        ))
+        .child(toggle_field(
+            "Sample greedily",
+            || speech::speech().with(|state| state.greedy),
+            |on| speech::update(move |state| state.greedy = on),
+        ))
 }
 
 fn reference_audio() -> impl IntoElement {
