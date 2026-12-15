@@ -79,19 +79,10 @@ fn form() -> impl IntoElement {
                         .text_color(move || theme().destructive)
                     },
                 ))
+                // The stages and the progress show on the stage, over the clip.
                 .child(when(
                     move || video::video().with(VideoState::busy),
-                    || {
-                        view()
-                            .flex_col()
-                            .gap_2()
-                            .child(stage_strip())
-                            .child(job_progress(
-                                move || video::video().with(|state| state.job.clone()),
-                                300.0,
-                            ))
-                            .child(secondary_button("Cancel", video::cancel))
-                    },
+                    || secondary_button("Cancel", video::cancel),
                 ))
                 .child(when(
                     move || !video::video().with(VideoState::busy),
