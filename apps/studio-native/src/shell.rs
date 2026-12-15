@@ -8,7 +8,10 @@ use nsh_core::prelude::*;
 
 use crate::{
     api::dto::{ModelState, format_bytes},
-    pages::{asr::asr_page, chat::chat_page, runtime::runtime_page, speech::speech_page},
+    pages::{
+        asr::asr_page, chat::chat_page, kids::kids_page, music::music_page, runtime::runtime_page,
+        speech::speech_page, svg::svg_page, video::video_page,
+    },
     store::{self, Tab, active_job_count, active_user},
     ui::{
         controls::{
@@ -447,6 +450,22 @@ fn pages() -> impl IntoElement {
         .child(when(
             move || store::mounted().with(|mounted| mounted.has(Tab::Transcribe)),
             || page(Tab::Transcribe, asr_page()),
+        ))
+        .child(when(
+            move || store::mounted().with(|mounted| mounted.has(Tab::Music)),
+            || page(Tab::Music, music_page()),
+        ))
+        .child(when(
+            move || store::mounted().with(|mounted| mounted.has(Tab::Video)),
+            || page(Tab::Video, video_page()),
+        ))
+        .child(when(
+            move || store::mounted().with(|mounted| mounted.has(Tab::Svg)),
+            || page(Tab::Svg, svg_page()),
+        ))
+        .child(when(
+            move || store::mounted().with(|mounted| mounted.has(Tab::Kids)),
+            || page(Tab::Kids, kids_page()),
         ))
         .child(when(
             move || store::mounted().with(|mounted| mounted.has(Tab::Runtime)),

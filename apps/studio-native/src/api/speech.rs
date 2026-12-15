@@ -2,14 +2,13 @@
 //! `/v1/audio/transcriptions` with `/v1/audio/transcribe/dual` (Cohere
 //! Transcribe), plus the history of what they made.
 
-use std::fmt::Write as _;
-
 use base64::Engine;
 use nsh_core::prelude::{HttpRequest, HttpResponse, fetch};
 use serde::{Deserialize, Serialize};
 
 use super::{
     client::{ApiError, ApiResult},
+    encode_path,
     multipart::{Multipart, audio_content_type},
 };
 use crate::store;
@@ -338,22 +337,6 @@ pub fn base64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
-/// A path segment that keeps its characters, as a URL wants them.
-fn encode_path(part: &str) -> String {
-    let mut out = String::with_capacity(part.len());
-    for byte in part.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(char::from(byte));
-            }
-            _ => {
-                let _ = write!(out, "%{byte:02X}");
-            }
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -390,11 +373,5 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(wrapped).unwrap();
         let result: DualTranscript = serde_json::from_value(value["result"].clone()).unwrap();
         assert_eq!(result.verbatim, "um hi");
-    }
-
-    #[test]
-    fn test_should_encode_an_artifact_id_for_a_url() {
-        assert_eq!(encode_path("art-12_ab.png"), "art-12_ab.png");
-        assert_eq!(encode_path("a b/c"), "a%20b%2Fc");
     }
 }

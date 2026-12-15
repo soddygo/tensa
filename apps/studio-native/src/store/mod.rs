@@ -6,7 +6,12 @@
 //! it when a user is chosen and writes it back after each change.
 
 pub mod asr;
+pub mod kids;
+pub mod media;
+pub mod music;
 pub mod speech;
+pub mod svg;
+pub mod video;
 
 /// Runs `f` on the runtime's blocking threads and gives its answer; a task
 /// that ended without one is an error.
@@ -219,7 +224,14 @@ impl Tab {
     pub fn available(self) -> bool {
         matches!(
             self,
-            Tab::Chat | Tab::Speech | Tab::Transcribe | Tab::Runtime
+            Tab::Chat
+                | Tab::Speech
+                | Tab::Transcribe
+                | Tab::Music
+                | Tab::Video
+                | Tab::Svg
+                | Tab::Kids
+                | Tab::Runtime
         )
     }
 }
@@ -736,7 +748,7 @@ async fn refresh_snapshot() {
     }
 }
 
-fn stream_headers() -> Vec<(String, String)> {
+pub(crate) fn stream_headers() -> Vec<(String, String)> {
     let mut headers = auth_headers();
     headers.push(("Accept".to_owned(), "text/event-stream".to_owned()));
     headers
@@ -787,7 +799,7 @@ fn watch_info() -> Spawned<()> {
 /// How long to wait before opening the stream again: 1 s, 2 s, 5 s, then
 /// 30 s.
 #[derive(Debug, Clone, Copy)]
-struct Pause {
+pub(crate) struct Pause {
     delay: Duration,
 }
 
@@ -800,7 +812,7 @@ impl Default for Pause {
 }
 
 impl Pause {
-    fn next(&mut self) -> Duration {
+    pub(crate) fn next(&mut self) -> Duration {
         let delay = self.delay;
         self.delay = match delay.as_secs() {
             1 => Duration::from_secs(2),
@@ -1531,7 +1543,7 @@ mod tests {
         assert!(mounted.has(Tab::Chat));
         assert!(mounted.has(Tab::Runtime));
         assert!(!mounted.has(Tab::Svg));
-        assert!(!Tab::Svg.available());
+        assert!(Tab::ALL.into_iter().all(Tab::available));
     }
 
     #[test]

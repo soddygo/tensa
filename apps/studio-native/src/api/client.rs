@@ -40,7 +40,7 @@ pub enum ApiError {
 /// The result of a call.
 pub type ApiResult<T> = Result<T, ApiError>;
 
-fn request(method: &str, path: &str) -> HttpRequest {
+pub(crate) fn request(method: &str, path: &str) -> HttpRequest {
     let mut request = HttpRequest::new(method, store::url(path));
     for (name, value) in store::auth_headers() {
         request = request.header(name, value);
@@ -48,7 +48,7 @@ fn request(method: &str, path: &str) -> HttpRequest {
     request
 }
 
-async fn send(request: HttpRequest) -> ApiResult<HttpResponse> {
+pub(crate) async fn send(request: HttpRequest) -> ApiResult<HttpResponse> {
     let response = fetch(request).await.map_err(ApiError::Network)?;
     if response.ok() {
         return Ok(response);
@@ -60,15 +60,19 @@ async fn send(request: HttpRequest) -> ApiResult<HttpResponse> {
     })
 }
 
-fn decode<T: DeserializeOwned>(response: &HttpResponse) -> ApiResult<T> {
+pub(crate) fn decode<T: DeserializeOwned>(response: &HttpResponse) -> ApiResult<T> {
     serde_json::from_slice(&response.body).map_err(|error| ApiError::Decode(error.to_string()))
 }
 
-async fn get<T: DeserializeOwned>(path: &str) -> ApiResult<T> {
+pub(crate) async fn get<T: DeserializeOwned>(path: &str) -> ApiResult<T> {
     decode(&send(request("GET", path)).await?)
 }
 
-async fn write<T: DeserializeOwned>(method: &str, path: &str, body: &str) -> ApiResult<T> {
+pub(crate) async fn write<T: DeserializeOwned>(
+    method: &str,
+    path: &str,
+    body: &str,
+) -> ApiResult<T> {
     decode(&send(request(method, path).body(body)).await?)
 }
 
@@ -78,7 +82,7 @@ async fn write_ok(method: &str, path: &str, body: &str) -> ApiResult<()> {
         .map(|_| ())
 }
 
-fn json<T: Serialize>(body: &T) -> ApiResult<String> {
+pub(crate) fn json<T: Serialize>(body: &T) -> ApiResult<String> {
     serde_json::to_string(body).map_err(|error| ApiError::Encode(error.to_string()))
 }
 
@@ -210,6 +214,25 @@ pub async fn jobs() -> ApiResult<Vec<JobRecord>> {
     get::<JobsResponse>("/v1/jobs")
         .await
         .map(|response| response.jobs)
+}
+
+/// A call whose answer is only its status (`204 No Content`, or a body the
+/// caller does not read).
+///
+/// # Errors
+///
+/// As [`health`].
+pub(crate) async fn send_ok(method: &str, path: &str, body: &str) -> ApiResult<()> {
+    send(request(method, path).body(body)).await.map(|_| ())
+}
+
+/// `GET /v1/jobs/{id}`: one job, as it stands.
+///
+/// # Errors
+///
+/// As [`health`].
+pub async fn job(id: &str) -> ApiResult<JobRecord> {
+    get(&format!("/v1/jobs/{}", super::encode_path(id))).await
 }
 
 /// `POST /v1/jobs/{id}/cancel`.

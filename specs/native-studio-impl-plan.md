@@ -47,6 +47,8 @@
 
 ## Phase 3 — Media
 
+状态：**已完成**（2026-12-15）。Music（presets / 歌词 / 时长 / 模式，`/v1/music/generations` job 经 `/v1/jobs/{id}/events` 跟随，生成完自动播放、保存到 library、删除）；Video（quality / frames / fps / seed / two-stage / sound，首尾帧 I2V 文件选择，`video` 元素播放与保存）；SVG（`/v1/svg/trace/stream` 流式 token，`svg` 元素渲染，复制与保存）；Kids（`/v1/kids/schema` + `/v1/chat/completions` 写 storyboard，`/v1/kids/render` 渲染并播放）；Chat 回复里的 HTML/SVG 代码块可用 `WebView` / `svg` 元素预览。通用：`store::media`（root 任务运行器 + job 事件跟随）、`ui::form`（双向绑定表单字段）、`ui::playback`（播放按钮与进度）。66 个测试全绿；macOS 真机截图覆盖 Music / Video / SVG / Kids 页面。
+
 | # | 任务 | 完成标准 |
 |---|---|---|
 | 3.1 | Music 页：presets（`/v1/music/presets`）、歌词、时长、异步 job 进度（`/v1/jobs/{id}/events`）、`audio_player` 播放 | 生成 10 s 片段可播放 |

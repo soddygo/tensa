@@ -130,6 +130,15 @@ fn start(messages: Vec<Vec<Line>>) -> Headless {
 
 /// `start` with more routes answered.
 fn start_with(messages: Vec<Vec<Line>>, routes: Vec<(&str, StubResponse)>) -> Headless {
+    start_full(messages, routes, Vec::new())
+}
+
+/// `start_with` with more stream scripts (a job's events, the SVG trace).
+fn start_full(
+    messages: Vec<Vec<Line>>,
+    routes: Vec<(&str, StubResponse)>,
+    scripts: Scripts,
+) -> Headless {
     let mut status = StubResponse::default();
     status.status = 200;
     status.body = STATUS.as_bytes().to_vec();
@@ -151,10 +160,12 @@ fn start_with(messages: Vec<Vec<Line>>, routes: Vec<(&str, StubResponse)>) -> He
         ),
     ]);
     let network = StubNetwork::new(routes);
-    let scripted = Scripted::new(vec![
+    let mut all_scripts = vec![
         ("/v1/runtime/events", VecDeque::from([runtime_events()])),
         ("/v1/messages", VecDeque::from(messages)),
-    ]);
+    ];
+    all_scripts.extend(scripts);
+    let scripted = Scripted::new(all_scripts);
     let mut app = Headless::start(EngineConfig {
         viewport: nsh_engine::Size::new(nsh_engine::Points(1200.0), nsh_engine::Points(800.0)),
         network: Some(Arc::new(network)),
@@ -419,4 +430,185 @@ fn the_runtimes_events_reach_the_header_and_the_runtime_page() {
         screen.matches("text:Message the model…").unwrap()
     })
     .unwrap();
+}
+
+/// A `200` response whose body is `body`.
+fn ok(body: &str) -> StubResponse {
+    let mut response = StubResponse::default();
+    response.status = 200;
+    response.body = body.as_bytes().to_vec();
+    response
+}
+
+fn job_event(state: &str, progress: &str, artifact: Option<&str>) -> Line {
+    let artifact = artifact.map_or_else(
+        || r#""artifactId":null"#.to_owned(),
+        |artifact| format!(r#""artifactId":"{artifact}""#),
+    );
+    (
+        "job",
+        leak(format!(
+            r#"{{"id":"job-media","capability":"media","modelId":"model","state":"{state}","progress":{progress},"stage":"",{artifact}}}"#
+        )),
+    )
+}
+
+#[test]
+fn making_music_follows_its_job_and_plays_the_song() {
+    let created = {
+        let mut response = ok(
+            r#"{"id":"job-media","capability":"music","modelId":"ace-music","state":"running","progress":0.1,"stage":"loading model"}"#,
+        );
+        response.status = 202;
+        response
+    };
+    let library = ok(
+        r#"{"songs":[{"id":"s-1","title":"Rain","caption":"lofi","mode":"streamed","durationSecs":30.0,"wavBytes":100,"createdAtUnix":1797300000}]}"#,
+    );
+    let mut app = start_full(
+        vec![],
+        vec![
+            ("POST http://127.0.0.1:8420/v1/music/generations", created),
+            (
+                "GET http://127.0.0.1:8420/v1/music/presets",
+                ok(r#"{"presets":[]}"#),
+            ),
+            ("GET http://127.0.0.1:8420/v1/music/library", library),
+        ],
+        vec![(
+            "/v1/jobs/job-media/events",
+            VecDeque::from([vec![
+                job_event("running", "0.4", None),
+                job_event("completed", "1.0", Some("art-m1")),
+            ]]),
+        )],
+    );
+    app.press("role:button[Music]").unwrap();
+    app.wait_for("text:Make music").unwrap();
+    app.wait_for("text:Rain").unwrap();
+    app.type_text("text:What it is about", "rainy lofi")
+        .unwrap();
+    app.press("role:button[Generate]").unwrap();
+    app.wait_until("the song", WAIT, |screen| screen.shows("rainy lofi"))
+        .unwrap();
+    let calls = app.audio_calls();
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.command == "open" && call.src.ends_with("/v1/artifacts/art-m1")),
+        "the song opens in the player: {calls:?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|call| matches!(call.command, "play" | "resume")),
+        "and plays: {calls:?}"
+    );
+}
+
+#[test]
+#[allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "a test writes its fixture before the engine, which the async file system needs"
+)]
+fn tracing_an_image_streams_the_markup_and_ends_done() {
+    let file = std::env::temp_dir().join("tensa-studio-flow-image.png");
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.extend_from_slice(&13u32.to_be_bytes());
+    png.extend_from_slice(b"IHDR");
+    png.extend_from_slice(&320u32.to_be_bytes());
+    png.extend_from_slice(&200u32.to_be_bytes());
+    let mut written = std::fs::File::create(&file).unwrap();
+    std::io::Write::write_all(&mut written, &png).unwrap();
+    drop(written);
+    let script: Script = vec![
+        (
+            "status",
+            r#"{"stage":"loading","message":"Loading the model…"}"#,
+        ),
+        (
+            "token",
+            r#"{"text":"<svg","tokensGenerated":1,"tokensPerSec":50.0}"#,
+        ),
+        (
+            "done",
+            r#"{"svg":"<svg xmlns=\"http://www.w3.org/2000/svg\"><circle cx=\"5\" cy=\"5\" r=\"4\"/></svg>","rawText":"<svg/>","width":320,"height":200,"artifactId":"art-s1"}"#,
+        ),
+    ];
+    let mut app = start_full(
+        vec![],
+        vec![],
+        vec![("/v1/svg/trace/stream", VecDeque::from([script]))],
+    );
+    app.on_pick_paths(vec![file]).unwrap();
+    app.press("role:button[SVG]").unwrap();
+    app.wait_for("text:Trace to SVG").unwrap();
+    app.press("role:button[Choose an image]").unwrap();
+    app.wait_for("text:tensa-studio-flow-image.png").unwrap();
+    app.wait_for("text:320 × 200 px").unwrap();
+    app.press("role:button[Vectorize]").unwrap();
+    app.wait_until("the trace done", WAIT, |screen| screen.shows("Done"))
+        .unwrap();
+    app.wait_for("text:320 × 200").unwrap();
+}
+
+#[test]
+fn making_a_video_follows_its_job_to_the_clip() {
+    let created = ok(
+        r#"{"id":"job-media","capability":"video","modelId":"ltx","state":"running","progress":0.05,"stage":"queued"}"#,
+    );
+    let mut app = start_full(
+        vec![],
+        vec![("POST http://127.0.0.1:8420/v1/videos/generations", created)],
+        vec![(
+            "/v1/jobs/job-media/events",
+            VecDeque::from([vec![
+                job_event("running", "0.5", None),
+                job_event("completed", "1.0", Some("art-v1")),
+            ]]),
+        )],
+    );
+    app.press("role:button[Video]").unwrap();
+    app.wait_for("text:Make a video").unwrap();
+    app.type_text("text:What it shows", "a bear on a beach")
+        .unwrap();
+    app.press("role:button[Generate]").unwrap();
+    app.wait_until("the clip", WAIT, |screen| screen.shows("a bear on a beach"))
+        .unwrap();
+}
+
+#[test]
+fn writing_a_storyboard_and_rendering_an_episode() {
+    let schema = ok(r#"{"type":"object","properties":{}}"#);
+    let completion = ok(
+        r#"{"choices":[{"message":{"role":"assistant","content":"{\"title\":\"Little Bear\",\"category\":\"bedtimeStory\",\"language\":\"en\",\"targetAge\":\"2-5\",\"scenes\":[{\"sceneId\":\"scene_01\",\"title\":\"Moonrise\",\"narration\":\"Goodnight little bear.\",\"durationSecs\":4.0}]}"}}]}"#,
+    );
+    let render = ok(
+        r#"{"id":"job-media","capability":"kids","modelId":"kids","state":"queued","progress":0.0,"stage":""}"#,
+    );
+    let mut app = start_full(
+        vec![],
+        vec![
+            ("GET http://127.0.0.1:8420/v1/kids/schema", schema),
+            ("POST http://127.0.0.1:8420/v1/chat/completions", completion),
+            ("POST http://127.0.0.1:8420/v1/kids/render", render),
+        ],
+        vec![(
+            "/v1/jobs/job-media/events",
+            VecDeque::from([vec![job_event("completed", "1.0", Some("art-k1"))]]),
+        )],
+    );
+    app.press("role:button[Kids]").unwrap();
+    app.wait_for("text:Make a kids' episode").unwrap();
+    app.type_text("text:What it is about", "a sleepy bear")
+        .unwrap();
+    app.press("role:button[Write storyboard]").unwrap();
+    app.wait_for("text:Little Bear").unwrap();
+    app.wait_for("text:Goodnight little bear.").unwrap();
+    app.press("role:button[Render episode]").unwrap();
+    app.wait_until("the episode", WAIT, |screen| screen.shows("Little Bear"))
+        .unwrap();
+    // The rendered episode is the latest: the page offers to save it.
+    app.wait_for("role:button[Save]").unwrap();
 }

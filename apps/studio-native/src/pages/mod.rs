@@ -2,5 +2,9 @@
 
 pub mod asr;
 pub mod chat;
+pub mod kids;
+pub mod music;
 pub mod runtime;
 pub mod speech;
+pub mod svg;
+pub mod video;

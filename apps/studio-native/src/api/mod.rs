@@ -5,6 +5,7 @@
 pub mod anthropic;
 pub mod client;
 pub mod dto;
+pub mod media;
 pub mod multipart;
 pub mod openai;
 pub mod responses;
@@ -13,7 +14,7 @@ pub mod sse;
 pub mod sse_reqwest;
 pub mod stream;
 
-use std::sync::Arc;
+use std::{fmt::Write as _, sync::Arc};
 
 use nsh_core::element::engine_context;
 
@@ -38,4 +39,21 @@ pub fn event_source() -> SharedEventSource {
         || Arc::new(sse_reqwest::ReqwestSource::default()) as SharedEventSource,
         |streams| streams.0.clone(),
     )
+}
+
+/// A path segment that keeps its characters, as a URL wants them.
+#[must_use]
+pub fn encode_path(part: &str) -> String {
+    let mut out = String::with_capacity(part.len());
+    for byte in part.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(char::from(byte));
+            }
+            _ => {
+                let _ = write!(out, "%{byte:02X}");
+            }
+        }
+    }
+    out
 }

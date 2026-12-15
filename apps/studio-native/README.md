@@ -47,10 +47,33 @@ tests/flows.rs   the user's flows, headless
 
 ## Status
 
-Phases 0–1 of `specs/native-studio-impl-plan.md`: the shell with the Tensa
-theme; the Chat page with the conversation list (new, rename, delete; saved on
-the server), several users, the settings, a model alias and a protocol per
-conversation (Anthropic messages, OpenAI chat completions or OpenAI
-responses), replies streamed as Markdown with a thinking block, automatic
-continuation when a reply runs out of tokens, copy and fork; the Runtime page
-with load, unload, the jobs and the server's info. The other tabs come next.
+Phases 0–3 of `specs/native-studio-impl-plan.md`:
+
+- **Shell**: the rail of tabs, the telemetry bar (device, memory, models,
+  jobs, stream state) and the user menu; light and dark.
+- **Chat**: conversations kept on the server (new, rename, delete), several
+  users, the settings, a model alias and a protocol per conversation
+  (Anthropic messages, OpenAI chat completions or OpenAI responses), replies
+  streamed as Markdown with a thinking block, automatic continuation, copy
+  and fork; an HTML or SVG block in a reply can be previewed (a web view for
+  HTML, the SVG engine for drawings).
+- **Speech**: VoxCPM or IndexTTS, a voice, how to say it, a reference clip,
+  the clip played by NSH's `AudioPlayer` as the server streams it, saved as a
+  WAV, and the server's history.
+- **Transcribe**: an audio file picked or the microphone recorded here
+  (`cpal`, a WAV written by hand), what was said with the words' times and
+  the cost, or both as said and as written.
+- **Music**: presets, lyrics, length, tempo, seed, mode; the job followed
+  through `/v1/jobs/{id}/events`; the song played, saved to the library and
+  deleted from it.
+- **Video**: quality presets, frames, rate, seed, two stages, sound and
+  first/last frames (image-to-video) picked as files; the MP4 played by the
+  `video` element and saved.
+- **SVG**: an image traced to markup as the model streams it, drawn by the
+  SVG engine, copied or saved.
+- **Kids**: a storyboard written by the model (JSON schema), its scenes
+  shown, the episode rendered and played.
+- **Runtime**: load, unload, the jobs and the server's info.
+
+Not yet: the macOS CI job, packaging (`nsh package`), and the upstream PR
+(Phase 4).

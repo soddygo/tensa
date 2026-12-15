@@ -8,7 +8,7 @@ use nsh_base::{
     MarkdownOptions, TextViewCodeAction, alert_dialog, button, dialog, text_view, theme,
 };
 use nsh_core::{
-    element::{SubmitBehavior, input},
+    element::{ImageSrc, SubmitBehavior, input},
     prelude::*,
 };
 
@@ -577,6 +577,18 @@ fn message_row(
         .child(when(
             move || {
                 message.with(|message| {
+                    message.as_ref().is_some_and(|message| {
+                        message.role == Role::Assistant
+                            && !streaming()
+                            && artifact_of(&message.content).is_some()
+                    })
+                })
+            },
+            move || artifact_preview(message),
+        ))
+        .child(when(
+            move || {
+                message.with(|message| {
                     message
                         .as_ref()
                         .is_some_and(|message| message.error.is_some())
@@ -594,6 +606,122 @@ fn message_row(
             },
             move || actions(message, streaming),
         ))
+}
+
+/// What a reply's code holds that the app can show: a page or a drawing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Artifact {
+    /// HTML, shown in a web view.
+    Html(String),
+    /// SVG markup, drawn as the Studio's icon engine draws it.
+    Svg(String),
+}
+
+impl Artifact {
+    /// The word its button names it by.
+    fn label(&self) -> &'static str {
+        match self {
+            Artifact::Html(_) => "HTML",
+            Artifact::Svg(_) => "SVG",
+        }
+    }
+}
+
+/// The first complete fenced `html` or `svg` block of `content`, when the
+/// reply has one.
+fn artifact_of(content: &str) -> Option<Artifact> {
+    let mut lines = content.lines();
+    while let Some(line) = lines.next() {
+        let Some(info) = line.strip_prefix("```") else {
+            continue;
+        };
+        let language = info.trim().to_ascii_lowercase();
+        let mut body = String::new();
+        let mut closed = false;
+        for inner in lines.by_ref() {
+            if inner.trim() == "```" {
+                closed = true;
+                break;
+            }
+            body.push_str(inner);
+            body.push('\n');
+        }
+        if !closed {
+            return None;
+        }
+        match language.as_str() {
+            "html" | "htm" => return Some(Artifact::Html(body)),
+            "svg" => return Some(Artifact::Svg(body)),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The preview of the page or drawing a reply wrote, shown on request: the
+/// web Studio opens an iframe; here a web view for HTML and the SVG engine
+/// for drawings.
+fn artifact_preview(message: Memo<Option<ChatMessage>>) -> impl IntoElement {
+    let open = signal(false);
+    let artifact = computed(move || {
+        message.with(|message| {
+            message
+                .as_ref()
+                .and_then(|message| artifact_of(&message.content))
+        })
+    });
+    view()
+        .flex_col()
+        .items_start()
+        .gap_2()
+        .max_w(px(760.0))
+        .child(
+            button()
+                .on_press(move || open.update(|value| *value = !*value))
+                .px_3()
+                .py_1p5()
+                .rounded(px(10.0))
+                .bg(move || theme().muted)
+                .accessibility_label("Toggle the artifact preview")
+                .child(
+                    text(move || {
+                        let what = artifact.with(|artifact| {
+                            artifact
+                                .as_ref()
+                                .map_or_else(String::new, |a| a.label().to_owned())
+                        });
+                        if open.get() {
+                            format!("Hide the {what} preview")
+                        } else {
+                            format!("Preview the {what}")
+                        }
+                    })
+                    .text_xs()
+                    .text_color(move || theme().muted_foreground),
+                ),
+        )
+        .child(when(open, move || {
+            dynamic(move || match artifact.get() {
+                Some(Artifact::Html(html)) => view()
+                    .w_full()
+                    .rounded(move || theme().radius)
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(move || theme().border)
+                    .child(web_view_html(html, None).w_full().h(px(360.0)))
+                    .into_element(),
+                Some(Artifact::Svg(markup)) => view()
+                    .w_full()
+                    .rounded(move || theme().radius)
+                    .border_1()
+                    .border_color(move || theme().border)
+                    .p_3()
+                    .bg(move || theme().card)
+                    .child(svg(ImageSrc::svg_markup(&markup)).w_full().h(px(360.0)))
+                    .into_element(),
+                None => view().into_element(),
+            })
+        }))
 }
 
 fn user_bubble(message: Memo<Option<ChatMessage>>) -> impl IntoElement {
@@ -1006,6 +1134,26 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn test_should_find_the_first_previewable_block_of_a_reply() {
+        let html = "Here it is:\n\n```html\n<h1>Hi</h1>\n```\n\nAnd more.";
+        assert_eq!(
+            artifact_of(html),
+            Some(Artifact::Html("<h1>Hi</h1>\n".to_owned()))
+        );
+        let svg = "```svg\n<svg><circle r=\"1\"/></svg>\n```";
+        assert_eq!(
+            artifact_of(svg),
+            Some(Artifact::Svg("<svg><circle r=\"1\"/></svg>\n".to_owned()))
+        );
+        let rust = "```rust\nfn main() {}\n```";
+        assert_eq!(artifact_of(rust), None);
+        // An unclosed block is still being written: nothing to show yet.
+        let unclosed = "```html\n<div>";
+        assert_eq!(artifact_of(unclosed), None);
+        assert_eq!(artifact_of("plain words, no code"), None);
+    }
 
     #[test]
     fn test_should_describe_what_a_reply_cost() {

@@ -27,6 +27,7 @@ fn native(registry: &mut Registry) {
 pub fn App() -> impl IntoElement {
     // The handles are not kept: the tasks end with the root, which is what we want.
     drop(store::start_replies());
+    drop(store::media::start());
     // The player's signals and tasks belong to the root, not to the first page
     // or task that uses them.
     let _ = playback::view();

@@ -258,7 +258,7 @@ pub fn save_latest() {
     let Some(clip) = speech().with(|state| state.latest.clone()) else {
         return;
     };
-    let file_name = format!("{}.wav", sanitize(&clip.title));
+    let file_name = format!("{}.wav", crate::store::media::sanitize(&clip.title));
     drop(spawn(async move {
         let dialog = SaveDialog::new()
             .file_name(file_name)
@@ -300,21 +300,6 @@ async fn write_bytes(path: std::path::PathBuf, bytes: Vec<u8>) -> Result<(), Str
         .map_err(|error| error.to_string())
 }
 
-/// A file name's worth of a title: letters and digits, everything else a
-/// dash, runs of dashes one, none at the ends.
-#[must_use]
-pub fn sanitize(title: &str) -> String {
-    let mut name = String::new();
-    for c in title.chars().take(40) {
-        if c.is_ascii_alphanumeric() {
-            name.push(c);
-        } else if !name.ends_with('-') {
-            name.push('-');
-        }
-    }
-    name.trim_matches('-').to_owned()
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -338,12 +323,5 @@ mod tests {
         // what a test can see.
         assert_eq!(clip.artifact_id(), Some("art-1"));
         assert_eq!(clip.source, ClipSource::Artifact("art-1".to_owned()));
-    }
-
-    #[test]
-    fn test_should_name_a_clip_file_after_its_title() {
-        assert_eq!(sanitize("Hello, world! (v2)"), "Hello-world-v2");
-        assert_eq!(sanitize("   "), "");
-        assert_eq!(sanitize("--already--dashed--"), "already-dashed");
     }
 }

@@ -5,6 +5,8 @@ use std::rc::Rc;
 use nsh_base::theme;
 use nsh_core::prelude::*;
 
+use crate::api::dto::JobRecord;
+
 /// What a pill says about its subject.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
@@ -106,4 +108,77 @@ pub fn meter(
             })
             .size_full(),
         )
+}
+
+/// How a job is going: what it is doing, in words and a bar `width` points
+/// wide; nothing while there is no job.
+pub fn job_progress(job: impl Fn() -> Option<JobRecord> + 'static, width: f32) -> impl IntoElement {
+    let job = Rc::new(job);
+    let shown = job.clone();
+    let label = job.clone();
+    let shown_again = job.clone();
+    let bar_job = job;
+    view()
+        .flex_col()
+        .gap_1()
+        .items_start()
+        .w_full()
+        .child(when(
+            move || shown().is_some(),
+            move || {
+                let label = label.clone();
+                text(move || {
+                    label().map_or_default(|job| {
+                        let percent = (job.progress.clamp(0.0, 1.0) * 100.0).round();
+                        if job.stage.is_empty() {
+                            format!("{} · {percent:.0}%", job.state.label())
+                        } else {
+                            format!("{} · {} · {percent:.0}%", job.state.label(), job.stage)
+                        }
+                    })
+                })
+                .text_xs()
+                .text_color(move || theme().muted_foreground)
+            },
+        ))
+        .child(when(
+            move || shown_again().is_some(),
+            move || {
+                let bar_job = bar_job.clone();
+                bar(width, move || {
+                    #[allow(clippy::cast_possible_truncation)] // a 0..1 fraction
+                    {
+                        bar_job().map_or(0.0, |job| job.progress.clamp(0.0, 1.0)) as f32
+                    }
+                })
+            },
+        ))
+}
+
+/// `m:ss` of a duration in milliseconds.
+#[must_use]
+pub fn clock(millis: u64) -> String {
+    let seconds = millis / 1000;
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+/// How long ago `unix_seconds` was, in words (`3m ago`).
+#[must_use]
+pub fn time_ago(unix_seconds: u64) -> String {
+    crate::api::dto::format_time_ago(
+        (unix_seconds * 1000).cast_signed(),
+        crate::api::dto::unix_millis().cast_signed(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_should_clock_a_duration() {
+        assert_eq!(clock(0), "0:00");
+        assert_eq!(clock(61_500), "1:01");
+        assert_eq!(clock(600_000), "10:00");
+    }
 }
