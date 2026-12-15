@@ -36,7 +36,14 @@ make studio-native-test           # cargo nextest run, then the doc tests
 
 The tests run the real engine headless (`nsh-testing`): the network is a stub
 and the streams are scripts, so no server is needed. The `nsh` CLI (0.9) is
-only needed for `nsh test --target macos` (screenshots) and `nsh package`.
+only needed for the macOS tests and `nsh package`.
+
+Two tests want a microphone, so they do not run by default: `cargo nextest run
+--test microphone --run-ignored only` records a second on the default input and
+checks the clip, and `nsh test --target macos Microphone.test.tsx` presses
+Record and Stop on the Transcribe page against a running server
+(`TENSA_SERVER_URL`). macOS asks for the microphone's permission the first
+time.
 
 ## Package
 

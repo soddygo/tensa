@@ -160,10 +160,12 @@ fn recorder() -> impl IntoElement {
                                 asr::start_recording();
                             }
                         })
-                        .accessibility_label(if recording() {
-                            "Stop recording"
-                        } else {
-                            "Record"
+                        .accessibility_label(move || {
+                            SharedString::from(if recording() {
+                                "Stop recording"
+                            } else {
+                                "Record"
+                            })
                         })
                         .px_3()
                         .py_2()
