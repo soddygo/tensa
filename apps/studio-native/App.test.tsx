@@ -42,7 +42,7 @@ test("the pages on macOS", async () => {
   await app.screenshot("target/music-light.png");
   await app.press("role:button[Video]");
   await app.waitFor("text:Make a video");
-  await app.type("text:What it shows", "A little bear walking on a sunny beach at dusk.");
+  // The page opens with the first scene preset in the box, as the web Studio does.
   await app.press("role:button[Generate]");
   await app.waitFor("label:Save the clip as a file", { timeout: 60_000 });
   await app.wait(600);

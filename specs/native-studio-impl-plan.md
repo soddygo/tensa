@@ -107,6 +107,16 @@
 
 上游修复：`tensa serve` 不加参数时只探测默认 `oq4e-mtp`，拉了 `4bit` 不注册 chat；现改为按预设依次离线探测（`4bit` → `oq4e-mtp` → `oq6e-mtp`），`apps/cli/src/plugins.rs` 附单测。Video（`ltx` ~40 GB）未拉取，Video 页仍只经替身服务验证。
 
+Video 页代码审计（无法真机验证 LTX，逐字段对照 `apps/studio/src/pages/VideoPage.tsx` → 原生 store/page → 服务端 `VideoGenerationApiRequest`）后补齐的差异：
+- 默认 prompt 为第一条预设（web 一致），5 条预设文案改为 web 原文；Quality 预设联动 Stage-1 尺寸 / twoStage / fastStage2 / textContextLen（Draft 384×256 单阶段、Balanced 768×512 两步快、Cinema 1536×1024 三步 + ctx 1024）。
+- Text Context 改为 256/512/1024 下拉（服务端要求 128 的倍数，原为自由输入可能 400）；Seed 随机骰子；Fast 2-Step 在关闭 Two-Stage 时禁用（新增 `toggle_field_enabled`）。
+- 摘要 pill：`{最终尺寸} · {帧数}f ({时长}s) · {1-stage|2-step S2|3-step S2} · ctx N`。
+- 三阶段进度条（Stage A · Gemma 4 12B / Stage B · 22B DiT / Stage C · VAE & MP4），由服务端 `stageKey`（`stage_a_*` / `stage_b_*` / `stage_c_*` / `decode` / `mux`）判定，已完成打勾。
+- Gallery（`/v1/history?capability=video&limit=40`，解析 `metadata`）：每条显示 尺寸 · 帧数 · 生成秒数 / prompt / seed · AV|Video · 时间；点击切换、删除（`DELETE /v1/artifacts/{id}`）、刷新；完成后用 `GET /v1/artifacts/{id}/meta` 取服务端条目替换本地临时条目。
+- 元信息栏：`尺寸 · 帧数 @ fps · seed · 生成秒数 · 48kHz Stereo|Silent · Metal 4 NAX`；Reuse Seed 把 prompt/seed/帧数/声音/阶段/ctx 填回表单；播放器 `repeat` + 自动播放（web 的 `loop` + `autoPlay`）。
+- 新增 3 条 flows 测试：请求体逐字段断言（`quality/stage1Width/Height/numFrames/frameRate/seed/twoStage/fastStage2/textContextLen/enableAudio`，未选的 `image/lastImage/loopImage` 不发送）、Gallery/Reuse Seed/Delete、三阶段进度条；`StubNetwork` 请求记录通过 `network_requests` / `last_request_body` 暴露给测试。
+- 仍为原生超集（web 没有、服务端支持）：首帧/尾帧 I2V 选择、Loop first frame。未移植：Cmd/Ctrl+Enter 生成、进度条里的 GPU GiB 读数。
+
 ## 暂不纳入
 
 - iOS / Android / Web 目标；Windows/Linux 的视觉打磨；自动更新（`nsh/updater`）；i18n。

@@ -1,19 +1,22 @@
 //! Video: the words and the quality of a clip, a first (or last) frame to
-//! steer it, the job that renders it, and the MP4 it gives.
+//! steer it, the job that renders it, and the clips the server kept, to
+//! play, save and start another from.
 
 use nsh_core::{
     file_dialog::{FileFilter, OpenDialog},
     prelude::*,
 };
+use serde::Deserialize;
 
 use crate::{
     api::{
         self,
-        dto::{JobRecord, JobState},
+        dto::{JobRecord, JobState, unix_millis},
         media::{self, VideoQuality, VideoRequest},
-        speech::{artifact_url, base64},
+        speech::{HistoryEntry, artifact_url, base64},
     },
     store::media as runner,
+    ui::parts::time_ago,
 };
 
 /// The frame counts the Studio offers: a clip of `frames` at 24 fps.
@@ -33,6 +36,16 @@ pub const SIZE_PRESETS: [(&str, usize, usize); 4] = [
     ("512×512 (Square)", 512, 512),
 ];
 
+/// How much of the prompt the text encoder reads, in tokens.
+pub const CTX_PRESETS: [usize; 3] = [256, 512, 1024];
+
+/// The three stages a render goes through, as the progress strip names them.
+pub const STAGES: [&str; 3] = [
+    "Stage A · Gemma 4 12B",
+    "Stage B · 22B DiT",
+    "Stage C · VAE & MP4",
+];
+
 /// The prompts the Studio offers to start a clip from, as `(label, prompt)`.
 pub const PROMPT_PRESETS: [(&str, &str); 5] = [
     (
@@ -43,20 +56,27 @@ pub const PROMPT_PRESETS: [(&str, &str); 5] = [
     ),
     (
         "Macro Espresso",
-        "Macro shot of espresso pouring into a ceramic cup, crema swirling in golden light, soft \
-         steam rising.",
+        "Cinematic macro close-up of rich golden espresso pouring into a warmed ceramic cup, \
+         thick tiger-striped crema swirling in slow motion, soft morning window light and rising \
+         steam.",
     ),
     (
         "Stormy Lighthouse",
-        "Stormy sea at dusk with a lighthouse beam sweeping over crashing waves, dramatic clouds.",
+        "Dramatic aerial push-in toward a solitary stone lighthouse perched on jagged coastal \
+         cliffs as towering ocean waves crash in mist, rotating warm beacon cutting through the \
+         storm at golden hour.",
     ),
     (
         "Morning Bamboo",
-        "Morning light filtering through a bamboo forest, a gentle breeze moving the leaves.",
+        "Serene tracking shot gliding through a sunlit Kyoto bamboo forest at dawn, golden shafts \
+         of light filtering through swaying green stalks, rustling leaves and soft drifting \
+         pollen.",
     ),
     (
         "Orbital Sunrise",
-        "Sunrise over the curve of the Earth seen from low orbit, thin blue atmosphere glowing.",
+        "Cinematic wide shot from low Earth orbit looking over the curved horizon as a brilliant \
+         blue-gold sunrise illuminates thin cloud bands and glowing city lights below, slow \
+         weightless camera drift.",
     ),
 ];
 
@@ -69,20 +89,115 @@ pub struct PickedFrame {
     pub data_url: String,
 }
 
-/// A clip the server rendered and kept as an artifact.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MadeVideo {
-    /// The artifact's id.
-    pub artifact_id: String,
-    /// What the clip shows (the prompt's start).
-    pub title: String,
+/// What the server wrote down with a clip, as the web Studio reads it back.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct VideoMeta {
+    /// What it shows.
+    pub prompt: Option<String>,
+    /// Its width, once made.
+    pub width: Option<usize>,
+    /// Its height, once made.
+    pub height: Option<usize>,
+    /// How many frames it has.
+    pub num_frames: Option<usize>,
+    /// Its frame rate.
+    pub frame_rate: Option<f32>,
+    /// Its seed.
+    pub seed: Option<u64>,
+    /// Whether its second stage ran.
+    pub two_stage: Option<bool>,
+    /// Whether its second stage was the fast one.
+    pub fast_stage2: Option<bool>,
+    /// How much of the prompt was read.
+    pub text_context_len: Option<usize>,
+    /// Whether it carries sound.
+    pub enable_audio: Option<bool>,
+    /// How long it took, in seconds.
+    pub generation_secs: Option<f64>,
+    /// The device that made it.
+    pub device_name: Option<String>,
+    /// Whether Metal 4 NAX was used.
+    pub metal4_nax: Option<bool>,
 }
 
-impl MadeVideo {
+impl VideoMeta {
+    /// The metadata as written, with what is missing left out.
+    fn of(metadata: &serde_json::Value) -> Self {
+        serde_json::from_value(metadata.clone()).unwrap_or_default()
+    }
+
+    /// `{width}×{height}`, once the clip was made at a size.
+    #[must_use]
+    pub fn size(&self) -> Option<String> {
+        self.width
+            .zip(self.height)
+            .map(|(width, height)| format!("{width}×{height}"))
+    }
+}
+
+/// A clip the server rendered and kept, with what it noted of it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VideoEntry {
+    /// The history line.
+    pub entry: HistoryEntry,
+    /// What the server wrote down with it.
+    pub meta: VideoMeta,
+    /// Written from what was asked before the server listed it: replaced by
+    /// the server's own line, kept while the server has none.
+    pub provisional: bool,
+}
+
+impl VideoEntry {
+    /// The entry, with its metadata read.
+    #[must_use]
+    pub fn new(entry: HistoryEntry) -> Self {
+        Self {
+            meta: VideoMeta::of(&entry.metadata),
+            entry,
+            provisional: false,
+        }
+    }
+
+    /// A clip the server just made, known from what was asked of it until
+    /// the server lists it.
+    #[must_use]
+    pub fn pending(entry: HistoryEntry) -> Self {
+        Self {
+            provisional: true,
+            ..Self::new(entry)
+        }
+    }
+
+    /// The artifact's id.
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.entry.id
+    }
+
     /// The URL the player takes.
     #[must_use]
     pub fn url(&self) -> String {
-        artifact_url(&self.artifact_id)
+        artifact_url(&self.entry.id)
+    }
+
+    /// What it shows: its prompt, else its title.
+    #[must_use]
+    pub fn shows(&self) -> &str {
+        self.meta.prompt.as_deref().unwrap_or(&self.entry.title)
+    }
+
+    /// The file name it is saved under (the web Studio's).
+    #[must_use]
+    pub fn file_name(&self) -> String {
+        let start = self.entry.id.get(..8).unwrap_or(&self.entry.id);
+        format!("ltx-{start}.mp4")
+    }
+
+    /// How long ago it was made.
+    #[must_use]
+    pub fn age(&self) -> String {
+        time_ago(self.entry.created_at_unix_s)
     }
 }
 
@@ -106,7 +221,7 @@ pub struct VideoState {
     pub two_stage: bool,
     /// Whether the second stage uses fewer steps.
     pub fast_stage2: bool,
-    /// How many characters of the prompt the model reads, as typed.
+    /// How many tokens of the prompt the model reads, as typed.
     pub text_context_len: String,
     /// Whether the clip carries sound.
     pub enable_audio: bool,
@@ -120,14 +235,16 @@ pub struct VideoState {
     pub job: Option<JobRecord>,
     /// Why the last attempt failed.
     pub error: Option<String>,
-    /// The clip made last.
-    pub latest: Option<MadeVideo>,
+    /// The clips the server kept, newest first.
+    pub history: Vec<VideoEntry>,
+    /// The clip shown, by artifact id: the newest when none was chosen.
+    pub selected: Option<String>,
 }
 
 impl Default for VideoState {
     fn default() -> Self {
         Self {
-            prompt: String::new(),
+            prompt: PROMPT_PRESETS[0].1.to_owned(),
             quality: VideoQuality::default(),
             size: 0,
             num_frames: "49".to_owned(),
@@ -142,7 +259,8 @@ impl Default for VideoState {
             loop_image: false,
             job: None,
             error: None,
-            latest: None,
+            history: Vec::new(),
+            selected: None,
         }
     }
 }
@@ -155,6 +273,72 @@ impl VideoState {
             .as_ref()
             .is_some_and(|job| !job.state.is_terminal())
     }
+
+    /// The Stage-1 size chosen, as `(width, height)`.
+    #[must_use]
+    pub fn stage1_size(&self) -> (usize, usize) {
+        SIZE_PRESETS
+            .get(self.size)
+            .map_or((384, 256), |(_, width, height)| (*width, *height))
+    }
+
+    /// The frame size the clip ends at: twice each way with the second stage.
+    #[must_use]
+    pub fn final_size(&self) -> (usize, usize) {
+        let (width, height) = self.stage1_size();
+        if self.two_stage {
+            (width * 2, height * 2)
+        } else {
+            (width, height)
+        }
+    }
+
+    /// The frames a clip is made of, as typed (49 when not a number).
+    #[must_use]
+    pub fn frames(&self) -> usize {
+        self.num_frames.trim().parse().unwrap_or(49)
+    }
+
+    /// The clip's frame rate, as typed (24 when not a number or not positive).
+    #[must_use]
+    pub fn fps(&self) -> f32 {
+        self.frame_rate
+            .trim()
+            .parse()
+            .ok()
+            .filter(|rate: &f32| rate.is_finite() && *rate > 0.0)
+            .unwrap_or(24.0)
+    }
+
+    /// The clip shown: the one chosen, else the newest.
+    #[must_use]
+    pub fn shown(&self) -> Option<&VideoEntry> {
+        self.selected
+            .as_deref()
+            .and_then(|id| self.history.iter().find(|entry| entry.id() == id))
+            .or_else(|| self.history.first())
+    }
+
+    /// The summary under the knobs: the final size, the frames and their
+    /// duration, the stages and the context, as the web Studio's pill.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        let (width, height) = self.final_size();
+        let frames = self.frames();
+        let stage = if !self.two_stage {
+            "1-stage"
+        } else if self.fast_stage2 {
+            "2-step S2"
+        } else {
+            "3-step S2"
+        };
+        #[allow(clippy::cast_precision_loss)] // a frame count of a short clip
+        let seconds = frames as f32 / self.fps();
+        format!(
+            "{width}×{height} · {frames}f ({seconds:.1}s) · {stage} · ctx {}",
+            self.text_context_len.trim()
+        )
+    }
 }
 
 /// The Video page's state.
@@ -166,6 +350,59 @@ pub fn video() -> Signal<VideoState> {
 /// Changes the state with `change`.
 pub fn update(change: impl FnOnce(&mut VideoState) + 'static) {
     video().update(|state| change(state));
+}
+
+/// Reads the clips the server kept, when the page opens.
+pub fn load() {
+    runner::root_spawn(load_history());
+}
+
+/// Picks a quality: its Stage-1 size, stages and context come with it, as
+/// the web Studio's presets do.
+pub fn pick_quality(quality: VideoQuality) {
+    update(move |state| {
+        state.quality = quality;
+        let (size, two_stage, fast_stage2, context) = match quality {
+            VideoQuality::Draft => (0, false, true, 256),
+            VideoQuality::Balanced => (0, true, true, 256),
+            VideoQuality::Cinema => (1, true, false, 1024),
+        };
+        state.size = size;
+        state.two_stage = two_stage;
+        state.fast_stage2 = fast_stage2;
+        state.text_context_len = context.to_string();
+    });
+}
+
+/// Picks another seed out of the clock, as the web Studio's die does.
+pub fn randomize_seed() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.subsec_nanos());
+    update(move |state| state.seed = (nanos % 1_000_000).to_string());
+}
+
+/// Which of the [`STAGES`] a job is on (`0..=2`), `3` once it is done, from
+/// the stage key the server words it with.
+#[must_use]
+pub fn stage_phase(job: &JobRecord) -> usize {
+    let stage = job.stage.to_ascii_lowercase();
+    if job.state == JobState::Completed || stage.contains("done") || stage == "completed" {
+        return 3;
+    }
+    if ["stage_c", "decode", "mux", "vae"]
+        .iter()
+        .any(|key| stage.contains(key))
+    {
+        return 2;
+    }
+    if ["stage_b", "dit", "upscale"]
+        .iter()
+        .any(|key| stage.contains(key))
+    {
+        return 1;
+    }
+    0
 }
 
 /// Picks the first frame of the clip, or of its loop.
@@ -239,17 +476,18 @@ pub fn generate() -> bool {
         if prompt.is_empty() {
             return None;
         }
+        let (width, height) = state.stage1_size();
         Some(VideoRequest {
             prompt: prompt.to_owned(),
             quality: state.quality,
-            stage1_width: SIZE_PRESETS.get(state.size).map(|(_, width, _)| *width),
-            stage1_height: SIZE_PRESETS.get(state.size).map(|(_, _, height)| *height),
-            num_frames: state.num_frames.trim().parse::<usize>().unwrap_or(49),
-            frame_rate: state.frame_rate.trim().parse::<f32>().unwrap_or(24.0),
-            seed: state.seed.trim().parse::<u64>().unwrap_or(10),
+            stage1_width: Some(width),
+            stage1_height: Some(height),
+            num_frames: state.frames(),
+            frame_rate: state.fps(),
+            seed: state.seed.trim().parse().unwrap_or(10),
             two_stage: Some(state.two_stage),
             fast_stage2: Some(state.fast_stage2),
-            text_context_len: state.text_context_len.trim().parse::<usize>().ok(),
+            text_context_len: state.text_context_len.trim().parse().ok(),
             enable_audio: state.enable_audio,
             image: state
                 .first_frame
@@ -265,7 +503,29 @@ pub fn generate() -> bool {
     let Some(request) = request else {
         return false;
     };
-    let title: String = request.prompt.chars().take(40).collect();
+    let (width, height) = video().with(VideoState::final_size);
+    // What the clip will have been, for its line in the gallery until the
+    // server's own entry arrives.
+    let made = VideoEntry::pending(HistoryEntry {
+        id: String::new(),
+        capability: "video".to_owned(),
+        model_id: String::new(),
+        mime_type: "video/mp4".to_owned(),
+        extension: "mp4".to_owned(),
+        size_bytes: 0,
+        title: request.prompt.chars().take(40).collect(),
+        created_at_unix_s: unix_millis() / 1000,
+        metadata: serde_json::json!({
+            "prompt": request.prompt,
+            "numFrames": request.num_frames,
+            "frameRate": request.frame_rate,
+            "seed": request.seed,
+            "twoStage": request.two_stage,
+            "fastStage2": request.fast_stage2,
+            "textContextLen": request.text_context_len,
+            "enableAudio": request.enable_audio,
+        }),
+    });
     update(|state| {
         state.error = None;
         state.job = None;
@@ -275,7 +535,10 @@ pub fn generate() -> bool {
             Ok(job) => {
                 let id = job.id.clone();
                 update(move |state| state.job = Some(job));
-                runner::follow(&id, move |job| handle_job(&title, job));
+                let made = std::rc::Rc::new(made);
+                runner::follow(&id, move |job| {
+                    handle_job(&made, width, height, job);
+                });
             }
             Err(error) => update(move |state| state.error = Some(error.to_string())),
         }
@@ -283,23 +546,44 @@ pub fn generate() -> bool {
     true
 }
 
-fn handle_job(title: &str, job: JobRecord) {
+fn handle_job(made: &VideoEntry, width: usize, height: usize, job: JobRecord) {
     if job.state == JobState::Completed
         && let Some(artifact_id) = job.artifact_id.clone()
     {
-        let fresh = video().with(|state| {
-            state
-                .latest
-                .as_ref()
-                .is_none_or(|latest| latest.artifact_id != artifact_id)
-        });
+        let fresh =
+            video().with(|state| state.history.iter().all(|entry| entry.id() != artifact_id));
         if fresh {
-            let title = title.to_owned();
+            // Shown at once from what was asked; the server's entry replaces it.
+            let chosen = artifact_id.clone();
+            let mut entry = made.clone();
+            entry.entry.id.clone_from(&chosen);
+            entry.entry.model_id.clone_from(&job.model_id);
+            entry.meta.width = Some(width);
+            entry.meta.height = Some(height);
             update(move |state| {
-                state.latest = Some(MadeVideo { artifact_id, title });
+                state.history.insert(0, entry);
+                state.selected = Some(chosen);
+                state.error = None;
+            });
+        } else {
+            let chosen = artifact_id.clone();
+            update(move |state| {
+                state.selected = Some(chosen);
                 state.error = None;
             });
         }
+        runner::root_spawn(async move {
+            // The server's own line, with all it noted, in place of ours.
+            if let Ok(entry) = api::speech::artifact_meta(&artifact_id).await {
+                let entry = VideoEntry::new(entry);
+                update(move |state| {
+                    state.history.retain(|kept| kept.id() != entry.id());
+                    state.history.insert(0, entry);
+                });
+            }
+            load_history().await;
+            update(move |state| state.selected = Some(artifact_id));
+        });
     }
     let error = job.error.clone();
     if job.state == JobState::Failed || job.state == JobState::Cancelled {
@@ -308,13 +592,102 @@ fn handle_job(title: &str, job: JobRecord) {
     update(move |state| state.job = Some(job));
 }
 
-/// Saves the latest clip where the user chooses.
-pub fn save_latest() {
-    let Some(clip) = video().with(|state| state.latest.clone()) else {
+/// Reads the clips the server kept, newest first; a chosen clip that is
+/// gone is unchosen.
+pub async fn load_history() {
+    match api::speech::history("video", 40).await {
+        Ok(entries) => update(move |state| {
+            let mut history: Vec<VideoEntry> = entries.into_iter().map(VideoEntry::new).collect();
+            // A clip made just now stays shown until the server lists it.
+            let pending: Vec<VideoEntry> = state
+                .history
+                .drain(..)
+                .filter(|entry| entry.provisional)
+                .filter(|entry| !history.iter().any(|kept| kept.id() == entry.id()))
+                .collect();
+            history.extend(pending);
+            state.history = history;
+            if let Some(id) = &state.selected
+                && !state.history.iter().any(|entry| entry.id() == id)
+            {
+                state.selected = None;
+            }
+        }),
+        Err(error) => log::debug!("video history: {error}"),
+    }
+}
+
+/// Reads the clips again (the gallery's Refresh).
+pub fn refresh_history() {
+    runner::root_spawn(load_history());
+}
+
+/// Shows a clip of the gallery.
+pub fn select_entry(id: &str) {
+    let id = id.to_owned();
+    update(move |state| state.selected = Some(id));
+}
+
+/// Deletes a clip of the gallery from the server, and reads them again.
+pub fn delete_entry(id: &str) {
+    let id = id.to_owned();
+    runner::root_spawn(async move {
+        match api::speech::delete_artifact(&id).await {
+            Ok(()) => {
+                update(move |state| {
+                    state.history.retain(|entry| entry.id() != id);
+                    if state.selected.as_deref() == Some(id.as_str()) {
+                        state.selected = None;
+                    }
+                });
+                load_history().await;
+            }
+            Err(error) => update(move |state| state.error = Some(error.to_string())),
+        }
+    });
+}
+
+/// Puts a clip's prompt, seed, frames, sound, stages and context back into
+/// the form, to make it again (the web Studio's Reuse Seed).
+pub fn reuse_entry(id: &str) {
+    let Some(entry) =
+        video().with(|state| state.history.iter().find(|entry| entry.id() == id).cloned())
+    else {
         return;
     };
-    let file_name = format!("{}.mp4", runner::sanitize(&clip.title));
-    runner::save_artifact(&clip.artifact_id, &file_name, "MP4", "mp4", |error| {
+    update(move |state| {
+        if let Some(prompt) = entry.meta.prompt.clone() {
+            state.prompt = prompt;
+        } else if !entry.entry.title.is_empty() {
+            state.prompt.clone_from(&entry.entry.title);
+        }
+        if let Some(seed) = entry.meta.seed {
+            state.seed = seed.to_string();
+        }
+        if let Some(frames) = entry.meta.num_frames {
+            state.num_frames = frames.to_string();
+        }
+        if let Some(audio) = entry.meta.enable_audio {
+            state.enable_audio = audio;
+        }
+        if let Some(two_stage) = entry.meta.two_stage {
+            state.two_stage = two_stage;
+        }
+        if let Some(fast_stage2) = entry.meta.fast_stage2 {
+            state.fast_stage2 = fast_stage2;
+        }
+        if let Some(context) = entry.meta.text_context_len {
+            state.text_context_len = context.to_string();
+        }
+    });
+}
+
+/// Saves the clip shown where the user chooses.
+pub fn save_shown() {
+    let Some(clip) = video().with(|state| state.shown().cloned()) else {
+        return;
+    };
+    runner::save_artifact(clip.id(), &clip.file_name(), "MP4", "mp4", |error| {
         update(move |state| state.error = Some(error));
     });
 }
@@ -340,7 +713,16 @@ pub fn cancel() {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
+
+    fn running_job(stage: &str) -> JobRecord {
+        serde_json::from_str(&format!(
+            r#"{{"id":"j","capability":"video","modelId":"ltx-2.5","state":"running","progress":0.1,"stage":"{stage}"}}"#
+        ))
+        .unwrap()
+    }
 
     #[test]
     fn test_should_read_the_type_of_a_picked_frame() {
@@ -355,8 +737,102 @@ mod tests {
         let state = VideoState::default();
         assert_eq!(state.quality, VideoQuality::Balanced);
         assert_eq!(state.num_frames, "49");
+        assert_eq!(state.seed, "10");
         assert!(state.two_stage);
+        assert!(state.fast_stage2);
         assert!(state.enable_audio);
+        // The web Studio opens with the first prompt preset in the box.
+        assert_eq!(state.prompt, PROMPT_PRESETS[0].1);
+        assert_eq!(
+            state.summary(),
+            "768×512 · 49f (2.0s) · 2-step S2 · ctx 256"
+        );
         assert!(!state.busy());
+    }
+
+    #[test]
+    fn test_should_summarize_the_final_clip_from_the_stages() {
+        let one_stage = VideoState {
+            two_stage: false,
+            ..VideoState::default()
+        };
+        assert_eq!(
+            one_stage.summary(),
+            "384×256 · 49f (2.0s) · 1-stage · ctx 256"
+        );
+        let mut state = VideoState {
+            size: 1,
+            fast_stage2: false,
+            num_frames: "121".to_owned(),
+            text_context_len: "1024".to_owned(),
+            ..VideoState::default()
+        };
+        assert_eq!(
+            state.summary(),
+            "1536×1024 · 121f (5.0s) · 3-step S2 · ctx 1024"
+        );
+        state.frame_rate = "nonsense".to_owned();
+        assert!(
+            state.summary().contains("121f (5.0s)"),
+            "24 fps when not a number"
+        );
+    }
+
+    #[test]
+    fn test_should_place_a_job_on_its_stage_from_the_stage_key() {
+        assert_eq!(stage_phase(&running_job("loading ltx")), 0);
+        assert_eq!(stage_phase(&running_job("stage_a_gemma")), 0);
+        assert_eq!(stage_phase(&running_job("stage_b_upscale")), 1);
+        assert_eq!(stage_phase(&running_job("stage_c_decode")), 2);
+        assert_eq!(stage_phase(&running_job("stage_c_mux")), 2);
+        let mut done = running_job("completed");
+        done.state = JobState::Completed;
+        assert_eq!(stage_phase(&done), 3);
+    }
+
+    #[test]
+    fn test_should_read_a_kept_clip_from_its_history_line() {
+        let entry = HistoryEntry {
+            id: "bc00b32f-017a".to_owned(),
+            capability: "video".to_owned(),
+            model_id: "ltx-2.5".to_owned(),
+            mime_type: "video/mp4".to_owned(),
+            extension: "mp4".to_owned(),
+            size_bytes: 2_000_000,
+            title: "Neon Rain Alley…".to_owned(),
+            created_at_unix_s: 1_000,
+            metadata: serde_json::json!({
+                "prompt": "Slow dolly shot",
+                "width": 768,
+                "height": 512,
+                "numFrames": 49,
+                "frameRate": 24.0,
+                "seed": 10,
+                "twoStage": true,
+                "fastStage2": true,
+                "textContextLen": 256,
+                "enableAudio": false,
+                "generationSecs": 31.4,
+                "metal4Nax": true
+            }),
+        };
+        let clip = VideoEntry::new(entry);
+        assert_eq!(clip.id(), "bc00b32f-017a");
+        // `url` reads the server address off the engine, which a unit test
+        // has none of; the flows cover it.
+        assert_eq!(clip.file_name(), "ltx-bc00b32f.mp4");
+        assert_eq!(clip.shows(), "Slow dolly shot");
+        assert_eq!(clip.meta.size().as_deref(), Some("768×512"));
+        assert_eq!(clip.meta.seed, Some(10));
+        assert_eq!(clip.meta.enable_audio, Some(false));
+        assert_eq!(clip.meta.metal4_nax, Some(true));
+        assert_eq!(clip.age(), time_ago(1_000));
+        // A line without metadata is still a clip.
+        let bare = VideoEntry::new(HistoryEntry {
+            metadata: serde_json::Value::Null,
+            ..clip.entry.clone()
+        });
+        assert_eq!(bare.shows(), "Neon Rain Alley…");
+        assert_eq!(bare.meta.size(), None);
     }
 }

@@ -159,7 +159,8 @@ fn start_full(
             models,
         ),
     ]);
-    let network = StubNetwork::new(routes);
+    let network = Arc::new(StubNetwork::new(routes));
+    LAST_NETWORK.with(|slot| *slot.borrow_mut() = Some(Arc::clone(&network)));
     let mut all_scripts = vec![
         ("/v1/runtime/events", VecDeque::from([runtime_events()])),
         ("/v1/messages", VecDeque::from(messages)),
@@ -168,7 +169,7 @@ fn start_full(
     let scripted = Scripted::new(all_scripts);
     let mut app = Headless::start(EngineConfig {
         viewport: nsh_engine::Size::new(nsh_engine::Points(1200.0), nsh_engine::Points(800.0)),
-        network: Some(Arc::new(network)),
+        network: Some(network),
         context: EngineContext::default().with(Streams(Arc::new(scripted))),
         ..EngineConfig::new(Root::of::<tensa_studio_native::App>())
     })
@@ -177,6 +178,61 @@ fn start_full(
     // not for its first layout.
     app.wait_for("text:Message the model…").unwrap();
     app
+}
+
+thread_local! {
+    /// The network of the app started last, to read what it asked for.
+    static LAST_NETWORK: std::cell::RefCell<Option<Arc<StubNetwork>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// `METHOD URL` for every request the app started last made, in order.
+fn network_requests(app: &mut Headless) -> Vec<String> {
+    app.wait(Duration::from_millis(50)).unwrap();
+    LAST_NETWORK.with(|slot| {
+        slot.borrow().as_ref().map_or_else(Vec::new, |network| {
+            network
+                .requests()
+                .iter()
+                .map(|request| format!("{} {}", request.method, request.url))
+                .collect()
+        })
+    })
+}
+
+/// The body of the last request the app started last made to `path`.
+fn last_request_body(app: &mut Headless, path: &str) -> Option<String> {
+    app.wait(Duration::from_millis(50)).unwrap();
+    LAST_NETWORK.with(|slot| {
+        slot.borrow().as_ref().and_then(|network| {
+            network
+                .requests()
+                .iter()
+                .rev()
+                .find(|request| request.url.contains(path))
+                .and_then(|request| match &request.body {
+                    nsh_core::platform::HttpBody::Bytes(bytes) => {
+                        Some(String::from_utf8_lossy(bytes).into_owned())
+                    }
+                    _ => None,
+                })
+        })
+    })
+}
+
+/// Waits until the app made a request `matches`, and returns them all.
+fn wait_for_request(app: &mut Headless, what: &str, matches: impl Fn(&str) -> bool) -> Vec<String> {
+    let deadline = std::time::Instant::now() + WAIT;
+    loop {
+        let requests = network_requests(app);
+        if requests.iter().any(|request| matches(request)) {
+            return requests;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{what} never went out: {requests:?}"
+        );
+    }
 }
 
 /// Whether the texts on screen contain `needle`.
@@ -596,7 +652,13 @@ fn making_a_video_follows_its_job_to_the_clip() {
     );
     let mut app = start_full(
         vec![],
-        vec![("POST http://127.0.0.1:8420/v1/videos/generations", created)],
+        vec![
+            ("POST http://127.0.0.1:8420/v1/videos/generations", created),
+            (
+                "GET http://127.0.0.1:8420/v1/history?capability=video&limit=40",
+                ok(r#"{"items":[]}"#),
+            ),
+        ],
         vec![(
             "/v1/jobs/job-media/events",
             VecDeque::from([vec![
@@ -607,13 +669,21 @@ fn making_a_video_follows_its_job_to_the_clip() {
     );
     app.press("role:button[Video]").unwrap();
     app.wait_for("text:Make a video").unwrap();
+    // The summary pill says what the defaults make.
+    app.wait_for("text:768×512 · 49f (2.0s) · 2-step S2 · ctx 256")
+        .unwrap();
     // A prompt preset fills the prompt to generate from.
     app.press("role:combobox[Preset]").unwrap();
     app.wait_for("role:option[Morning Bamboo]").unwrap();
     app.press("role:option[Morning Bamboo]").unwrap();
     app.press("role:button[Generate]").unwrap();
     app.wait_until("the clip", WAIT, |screen| {
-        shows_containing_screen(screen, "Morning light filtering")
+        shows_containing_screen(screen, "Serene tracking shot")
+    })
+    .unwrap();
+    // Its line says what was asked of it, and the gallery counted it.
+    app.wait_until("the gallery", WAIT, |screen| {
+        shows_containing_screen(screen, "Gallery (1)")
     })
     .unwrap();
 }
@@ -891,4 +961,150 @@ fn a_kids_scene_is_added_timed_and_removed() {
     app.type_text("label:Seconds >> nth=2", "6.5").unwrap();
     app.press("role:button[Remove the scene] >> nth=2").unwrap();
     app.wait_for("text:2 scenes").unwrap();
+}
+
+/// A job event with a stage key, as the LTX pipeline words it.
+fn staged_event(state: &str, progress: &str, key: &str) -> Line {
+    (
+        "job",
+        leak(format!(
+            r#"{{"id":"job-media","capability":"video","modelId":"ltx","state":"{state}","progress":{progress},"stage":"{key}","artifactId":null}}"#
+        )),
+    )
+}
+
+#[test]
+fn a_video_request_carries_what_the_web_studio_sends() {
+    let created = ok(
+        r#"{"id":"job-media","capability":"video","modelId":"ltx","state":"queued","progress":0.0,"stage":"queued"}"#,
+    );
+    let mut app = start_full(
+        vec![],
+        vec![
+            ("POST http://127.0.0.1:8420/v1/videos/generations", created),
+            (
+                "GET http://127.0.0.1:8420/v1/history?capability=video&limit=40",
+                ok(r#"{"items":[]}"#),
+            ),
+        ],
+        vec![],
+    );
+    app.press("role:button[Video]").unwrap();
+    app.wait_for("text:Make a video").unwrap();
+    // Cinema brings its size, both stages, the slow second one and a long context.
+    app.press("role:combobox[Quality]").unwrap();
+    app.wait_for("role:option[Cinema · 1536×1024 · Full]")
+        .unwrap();
+    app.press("role:option[Cinema · 1536×1024 · Full]").unwrap();
+    app.wait_for("text:1536×1024 · 49f (2.0s) · 3-step S2 · ctx 1024")
+        .unwrap();
+    app.press("role:combobox[Frames]").unwrap();
+    app.wait_for("role:option[121 (5.0 s)]").unwrap();
+    app.press("role:option[121 (5.0 s)]").unwrap();
+    app.press("role:combobox[Preset]").unwrap();
+    app.wait_for("role:option[Orbital Sunrise]").unwrap();
+    app.press("role:option[Orbital Sunrise]").unwrap();
+    app.press("role:button[Generate]").unwrap();
+    wait_for_request(&mut app, "the video request", |request| {
+        request.contains("/v1/videos/generations")
+    });
+    let body: serde_json::Value =
+        serde_json::from_str(&last_request_body(&mut app, "/v1/videos/generations").unwrap())
+            .unwrap();
+    assert_eq!(body["quality"], "cinema");
+    assert_eq!(body["stage1Width"], 768);
+    assert_eq!(body["stage1Height"], 512);
+    assert_eq!(body["numFrames"], 121);
+    assert_eq!(body["frameRate"], 24.0);
+    assert_eq!(body["seed"], 10);
+    assert_eq!(body["twoStage"], true);
+    assert_eq!(body["fastStage2"], false);
+    assert_eq!(body["textContextLen"], 1024);
+    assert_eq!(body["enableAudio"], true);
+    assert!(
+        body["prompt"]
+            .as_str()
+            .unwrap()
+            .starts_with("Cinematic wide shot from low Earth orbit"),
+        "the preset's prompt: {}",
+        body["prompt"]
+    );
+    // Nothing was picked or switched on: the keys are left out, as the web Studio does.
+    for absent in ["image", "lastImage", "loopImage", "model"] {
+        assert!(body.get(absent).is_none(), "{absent} sent unasked: {body}");
+    }
+    // Draft is one stage at the small size, with the fast second stage kept on.
+    app.press("role:combobox[Quality]").unwrap();
+    app.wait_for("role:option[Draft · 384×256 · 1-Stage]")
+        .unwrap();
+    app.press("role:option[Draft · 384×256 · 1-Stage]").unwrap();
+    app.wait_for("text:384×256 · 121f (5.0s) · 1-stage · ctx 256")
+        .unwrap();
+}
+
+#[test]
+fn the_video_gallery_lists_kept_clips_and_one_starts_another() {
+    let history = ok(
+        r#"{"items":[{"id":"art-old","capability":"video","modelId":"ltx-2.5","mimeType":"video/mp4","extension":"mp4","sizeBytes":2000000,"title":"Slow dolly shot…","createdAtUnixS":1797330000,"metadata":{"prompt":"Slow dolly shot through the alley","width":768,"height":512,"numFrames":97,"frameRate":24.0,"seed":77,"twoStage":true,"fastStage2":false,"textContextLen":512,"enableAudio":false,"generationSecs":31.4,"metal4Nax":true}}]}"#,
+    );
+    let mut app = start_full(
+        vec![],
+        vec![(
+            "GET http://127.0.0.1:8420/v1/history?capability=video&limit=40",
+            history,
+        )],
+        vec![],
+    );
+    app.press("role:button[Video]").unwrap();
+    app.wait_for("text:Make a video").unwrap();
+    app.wait_until("the gallery", WAIT, |screen| {
+        shows_containing_screen(screen, "Gallery (1)")
+    })
+    .unwrap();
+    // Shown at once, with what the server noted of it.
+    assert!(shows_containing(
+        &app,
+        "768×512 · 97f @ 24fps · seed 77 · 31.4s · Silent · Metal 4 NAX"
+    ));
+    assert!(shows_containing(&app, "768×512 · 97f · 31.4s"));
+    assert!(shows_containing(&app, "seed 77 · Video ·"));
+    // Reuse Seed puts the clip's frames, stages and context back into the form.
+    app.press("role:button[Reuse Seed]").unwrap();
+    app.wait_for("text:768×512 · 97f (4.0s) · 3-step S2 · ctx 512")
+        .unwrap();
+    // Delete asks the server, and the line goes.
+    app.press("role:button[Delete the clip]").unwrap();
+    wait_for_request(&mut app, "the delete", |request| {
+        request == "DELETE http://127.0.0.1:8420/v1/artifacts/art-old"
+    });
+}
+
+#[test]
+fn a_videos_progress_names_the_stage_it_is_on() {
+    let created = ok(
+        r#"{"id":"job-media","capability":"video","modelId":"ltx","state":"running","progress":0.1,"stage":"stage_a_gemma"}"#,
+    );
+    let mut app = start_full(
+        vec![],
+        vec![
+            ("POST http://127.0.0.1:8420/v1/videos/generations", created),
+            (
+                "GET http://127.0.0.1:8420/v1/history?capability=video&limit=40",
+                ok(r#"{"items":[]}"#),
+            ),
+        ],
+        vec![(
+            "/v1/jobs/job-media/events",
+            VecDeque::from([vec![staged_event("running", "0.5", "stage_b_upscale")]]),
+        )],
+    );
+    app.press("role:button[Video]").unwrap();
+    app.wait_for("text:Make a video").unwrap();
+    app.press("role:button[Generate]").unwrap();
+    app.wait_for("text:Cancel").unwrap();
+    // Stage A is ticked, Stage B is the one on, Stage C still to come.
+    app.wait_for("text:✓ Stage A · Gemma 4 12B").unwrap();
+    assert!(app.screen().count("text:Stage B · 22B DiT").unwrap() >= 1);
+    assert_eq!(app.screen().count("text:✓ Stage B · 22B DiT").unwrap(), 0);
+    assert_eq!(app.screen().count("text:✓ Stage C · VAE & MP4").unwrap(), 0);
 }

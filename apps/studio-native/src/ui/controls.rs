@@ -150,16 +150,31 @@ pub fn toggle_field(
     on: impl Fn() -> bool + 'static,
     set: impl Fn(bool) + 'static,
 ) -> impl IntoElement {
+    toggle_field_enabled(label, on, set, || true)
+}
+
+/// [`toggle_field`] that goes dim and inert while `enabled` is false (a
+/// switch that only means something with another one on).
+pub fn toggle_field_enabled(
+    label: &'static str,
+    on: impl Fn() -> bool + 'static,
+    set: impl Fn(bool) + 'static,
+    enabled: impl Fn() -> bool + 'static,
+) -> impl IntoElement {
+    let dim = Rc::new(enabled);
+    let inert = dim.clone();
     view()
         .flex_row()
         .items_center()
         .justify_between()
         .gap_3()
         .w_full()
+        .opacity(move || if dim() { 1.0_f32 } else { 0.5_f32 })
         .child(text(label).text_sm().text_color(move || theme().foreground))
         .child(
             switch()
                 .checked(on)
+                .disabled(move || !inert())
                 .on_change(move |next: &bool| set(*next))
                 .accessibility_label(label)
                 .track_style(|s| {

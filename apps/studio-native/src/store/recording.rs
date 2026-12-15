@@ -21,7 +21,10 @@ pub const STYLES: [(&str, &str); 4] = [
 
 /// A word on what each delivery sounds like, as the web Studio's tip says.
 pub const STYLE_TIPS: [(&str, &str); 4] = [
-    ("natural", "Speak naturally at your everyday conversational pace and volume."),
+    (
+        "natural",
+        "Speak naturally at your everyday conversational pace and volume.",
+    ),
     (
         "podcast",
         "Relaxed, clear tech-podcast delivery with natural emphasis on key terms.",
@@ -30,7 +33,10 @@ pub const STYLE_TIPS: [(&str, &str); 4] = [
         "energetic",
         "Upbeat, expressive demo narration with slightly brighter energy.",
     ),
-    ("calm", "Unhurried, gentle storytelling tone with soft phrasing."),
+    (
+        "calm",
+        "Unhurried, gentle storytelling tone with soft phrasing.",
+    ),
 ];
 
 /// The tip for `style`, and the natural one when it has none of its own.

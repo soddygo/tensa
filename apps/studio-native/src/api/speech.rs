@@ -396,6 +396,9 @@ pub struct HistoryEntry {
     /// When it was made, in Unix seconds.
     #[serde(default)]
     pub created_at_unix_s: u64,
+    /// What the model wrote down about it (a video's size, seed and stages).
+    #[serde(default)]
+    pub metadata: serde_json::Value,
 }
 
 #[derive(Debug, Deserialize)]
@@ -548,6 +551,15 @@ pub async fn history(capability: &str, limit: usize) -> ApiResult<Vec<HistoryEnt
 pub async fn artifact(id: &str) -> ApiResult<Vec<u8>> {
     let path = format!("/v1/artifacts/{}", encode_path(id));
     Ok(send(client::request("GET", &path)).await?.body)
+}
+
+/// `GET /v1/artifacts/{id}/meta`: what the server wrote down with one artifact.
+///
+/// # Errors
+///
+/// As [`health`].
+pub async fn artifact_meta(id: &str) -> ApiResult<HistoryEntry> {
+    client::get(&format!("/v1/artifacts/{}/meta", encode_path(id))).await
 }
 
 /// Deletes an artifact (and its history entry).

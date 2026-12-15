@@ -215,13 +215,7 @@ fn model_pills() -> impl IntoElement {
             store::runtime().with(|state| {
                 store::resident_models(state)
                     .into_iter()
-                    .map(|model| {
-                        (
-                            model.descriptor.id.clone(),
-                            model.state,
-                            model.pinned,
-                        )
-                    })
+                    .map(|model| (model.descriptor.id.clone(), model.state, model.pinned))
                     .collect::<Vec<_>>()
             })
         },

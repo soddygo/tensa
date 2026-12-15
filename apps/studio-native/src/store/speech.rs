@@ -877,6 +877,7 @@ mod tests {
             size_bytes: 10,
             title: "Hello".to_owned(),
             created_at_unix_s: 5,
+            metadata: serde_json::Value::Null,
         }
         .into();
         // The URL is read off the engine (it names the server); the source is
