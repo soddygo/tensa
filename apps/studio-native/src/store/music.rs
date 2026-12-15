@@ -175,6 +175,14 @@ pub fn pick_preset(id: &str) {
     });
 }
 
+/// Picks a seed out of the clock, as the web Studio's die does.
+pub fn randomize_seed() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.subsec_nanos());
+    update(move |state| state.seed = (nanos % 1_000_000).to_string());
+}
+
 /// Starts a song; the job says how it goes. `false` when there is nothing to
 /// make it from, or one is being made already.
 #[must_use]

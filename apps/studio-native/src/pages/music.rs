@@ -9,7 +9,8 @@ use crate::{
     store::music::{self, MusicState},
     ui::{
         controls::{
-            choice_field, ghost_row_button, primary_button, secondary_button, toggle_field,
+            choice_field, ghost_icon_button, ghost_row_button, primary_button, secondary_button,
+            toggle_field,
         },
         form::{bound_area, bound_field},
         icons::IconName,
@@ -149,6 +150,11 @@ fn settings_row() -> impl IntoElement {
             "Seed",
             |state| state.seed.clone(),
             |state, value| state.seed = value,
+        )))
+        .child(view().pt(px(20.0)).child(ghost_icon_button(
+            IconName::Refresh,
+            "Pick another seed",
+            music::randomize_seed,
         )))
 }
 

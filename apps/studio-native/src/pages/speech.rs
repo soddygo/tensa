@@ -130,6 +130,7 @@ fn form() -> impl IntoElement {
                     |state| state.text.clone(),
                     |state, value| state.text = value,
                 ))
+                .child(sample_texts())
                 .child(chunk_actions())
                 .child(reference_audio())
                 .child(save_voice_row())
@@ -603,6 +604,11 @@ fn save_voice_row() -> impl IntoElement {
             |state| state.prompt_text.clone(),
             |state, value| state.prompt_text = value,
         )))
+        .child(ghost_icon_button(
+            IconName::Copy,
+            "Use the sample prompt",
+            speech::fill_sample_prompt,
+        ))
 }
 
 /// Deletes the cloned voice chosen, when it is one the server keeps.
@@ -625,6 +631,37 @@ fn delete_voice_button() -> impl IntoElement {
             })
         },
     )
+}
+
+/// The two sample texts the web Studio offers, as buttons.
+fn sample_texts() -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .child(
+            text("Samples")
+                .text_xs()
+                .text_color(move || theme().muted_foreground),
+        )
+        .children(speech::SAMPLE_TEXTS.iter().map(|(label, sample_text)| {
+            let sample = *sample_text;
+            button()
+                .on_press(move || speech::fill_text(sample))
+                .accessibility_label(format!("Use the sample text: {label}"))
+                .text_xs()
+                .px_2()
+                .py_1()
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(move || theme().border)
+                .active(|s| s.bg(move || theme().accent))
+                .child(
+                    text(*label)
+                        .text_xs()
+                        .text_color(move || theme().muted_foreground),
+                )
+        }))
 }
 
 /// The chunk preview, and `IndexTTS`'s script annotation with its key.

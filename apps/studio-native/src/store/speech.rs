@@ -15,6 +15,35 @@ use crate::{
     store::media as runner,
 };
 
+/// Two sample texts to start from, as the web Studio offers.
+pub const SAMPLE_TEXTS: [(&str, &str); 2] = [
+    (
+        "Tech Podcast",
+        "Welcome back to Tensa Local Audio. Today we are running VoxCPM2 completely locally on \
+         GPU with real-time 48 kHz streaming synthesis and zero cloud latency.",
+    ),
+    (
+        "中英混读示例",
+        "大家好，欢迎来到 Tensa Studio 本地语音工作台。今天我们直接在本地 GPU 上运行 \
+         VoxCPM2，实现 48 kHz 高清流式语音合成与零样本声音克隆。",
+    ),
+];
+
+/// What the web Studio's clone wizard says to record, used when asked.
+pub const CLONE_SAMPLE_PROMPT: &str =
+    "Hello everyone, this is my natural voice recorded quietly for voice cloning. \
+     大家好，这是我在安静环境下录制的一段自然人声，用于生成清晰稳定的克隆音色。";
+
+/// Fills the text with one of [`SAMPLE_TEXTS`].
+pub fn fill_text(sample: &'static str) {
+    update(move |state| sample.clone_into(&mut state.text));
+}
+
+/// Fills the high-fidelity prompt with the web Studio's sample.
+pub fn fill_sample_prompt() {
+    update(|state| CLONE_SAMPLE_PROMPT.clone_into(&mut state.prompt_text));
+}
+
 /// The tone presets the Studio offers, as `(id, label, instruction)`.
 pub const TONE_PRESETS: [(&str, &str, &str); 11] = [
     ("", "Natural Default", ""),
