@@ -99,7 +99,13 @@
 - 录制工作室：录音时显示计时与电平条；Delivery 说明文案；已录 clip 回放（复用播放器，下载到本地文件）。
 - 上游修复：`tensa pull indextts` 现在按精确文件清单下载（含 `spk_proj.npz`、`tiktoken` 与 `raw/*`），之前 `FullModel` 过滤会漏掉这些文件导致模型注册失败（`apps/cli/src/hub.rs` 的 `INDEXTTS_REQUIRED_FILES` + 单测）。
 
-真实服务联调：本机 `./target/debug/tensa serve`（worktree 构建）注册了 `cohere-transcribe-nano`、`voxcpm2-8bit`、`indextts-2.5`（经代理拉取 yunfengwang/IndexTTS-2.5-mlx）、`unlimited-svg`（baidu/Unlimited-SVG）。已验证真实服务：Speech 非流式与 IndexTTS NDJSON 流式、Transcribe（单声道与 dual/align）、Kids 离线渲染（经 native 客户端点选预设→Render episode）、SVG `/v1/svg/vectorize` 与 `/v1/svg/trace/stream`（SSE status/vision_complete/token/done，8.5 s）。
+真实服务联调：权重迁到外接盘 `/Volumes/zhitai/hf-home/huggingface`（`~/.cache/huggingface` 为符号链接；`HF_HOME` 对 hub.rs / index-tts / cohere-asr / unlimited-svg 均生效，ace-music / ltx 另有 `ACEMUSIC_MODELS_DIR` / `LTX_MODELS_DIR`）。本机 `./target/debug/tensa serve`（worktree 构建）注册了 `cohere-transcribe-nano`、`voxcpm2-8bit`、`indextts-2.5`、`unlimited-svg`、`ace-music-v1-flash`、`qwen4-35b-a3b`（`4bit` 预设，29 GB）。
+
+已验证真实服务（curl）：Speech 非流式与 IndexTTS NDJSON 流式、Transcribe（单声道与 dual/align）、SVG `/v1/svg/vectorize` 与 `/v1/svg/trace/stream`（SSE 8.5 s）、Music `/v1/music/generations`（8 s 48 kHz 立体声 24-bit WAV，模型首次加载 ~2 min）、Chat `/v1/messages` 流式（热态首事件 0.3 s；外接盘冷加载 ~7 min）、Kids `/v1/chat/completions` + `json_schema`（5 s）与 `/v1/kids/render` 离线渲染。
+
+已验证原生客户端（`nsh test --target macos`，真机 + 真实服务）：Chat 发送并收到回复（`37 tok/s · end_turn`）、Music 选预设生成并出现在 Latest、Kids 预设→Render episode。Kids 的 Write storyboard 在真机上因 `nsh test` 定位不到 `bound_field` 输入框未能自动化（headless flows 可覆盖；服务端端点已单独验证）。
+
+上游修复：`tensa serve` 不加参数时只探测默认 `oq4e-mtp`，拉了 `4bit` 不注册 chat；现改为按预设依次离线探测（`4bit` → `oq4e-mtp` → `oq6e-mtp`），`apps/cli/src/plugins.rs` 附单测。Video（`ltx` ~40 GB）未拉取，Video 页仍只经替身服务验证。
 
 ## 暂不纳入
 
