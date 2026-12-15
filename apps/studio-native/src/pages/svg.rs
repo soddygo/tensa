@@ -330,7 +330,40 @@ fn result_actions(source: Signal<bool>) -> impl IntoElement {
         ))
         .child(when(
             move || svg::svg().with(|state| state.result.is_some()),
-            || ghost_icon_button(IconName::Copy, "Copy the markup", svg::copy),
+            || {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(ghost_icon_button(
+                        IconName::Upload,
+                        "Smaller",
+                        svg::zoom_out,
+                    ))
+                    .child(
+                        text(move || {
+                            let zoom = svg::svg().with(|state| state.zoom);
+                            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                            // a percentage of a small number
+                            {
+                                format!("{}%", (zoom * 100.0).round() as u32)
+                            }
+                        })
+                        .text_xs()
+                        .tabular_nums()
+                        .text_color(move || theme().muted_foreground),
+                    )
+                    .child(ghost_icon_button(
+                        IconName::Download,
+                        "Larger",
+                        svg::zoom_in,
+                    ))
+                    .child(ghost_icon_button(
+                        IconName::Copy,
+                        "Copy the markup",
+                        svg::copy,
+                    ))
+            },
         ))
         .child(when(
             move || svg::svg().with(|state| state.copied),
@@ -379,7 +412,12 @@ fn result_body(source: Signal<bool>) -> impl IntoElement {
                             .items_center()
                             .justify_center()
                             .p_4()
-                            .child(svg(ImageSrc::svg_markup(&markup)).w_full().h(px(480.0))),
+                            .child({
+                                let zoom = svg::svg().with(|state| state.zoom);
+                                svg(ImageSrc::svg_markup(&markup))
+                                    .w(px(720.0 * zoom))
+                                    .h(px(480.0 * zoom))
+                            }),
                     ),
                 )
                 .into_element();

@@ -73,6 +73,8 @@ pub struct SvgState {
     pub generation: u64,
     /// Whether the markup was copied just now.
     pub copied: bool,
+    /// How much the drawing is shown enlarged (1: fit).
+    pub zoom: f32,
 }
 
 impl Default for SvgState {
@@ -94,6 +96,7 @@ impl Default for SvgState {
             error: None,
             generation: 0,
             copied: false,
+            zoom: 1.0,
         }
     }
 }
@@ -498,6 +501,16 @@ pub fn load_sample(file: &str) {
             Err(error) => update(move |state| state.error = Some(error.to_string())),
         }
     });
+}
+
+/// Enlarges the drawing a step, within 50% to 300%.
+pub fn zoom_in() {
+    update(|state| state.zoom = (state.zoom + 0.25).min(3.0));
+}
+
+/// Shrinks the drawing a step, within 50% to 300%.
+pub fn zoom_out() {
+    update(|state| state.zoom = (state.zoom - 0.25).max(0.5));
 }
 
 #[cfg(test)]
