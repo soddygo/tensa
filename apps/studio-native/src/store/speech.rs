@@ -185,6 +185,8 @@ pub struct SpeechState {
     pub preserve_pitch: bool,
     /// The language (`en`, `zh`), for `IndexTTS`.
     pub language: String,
+    /// The `DeepSeek` API key for annotating a script, when the server has none.
+    pub deepseek_key: String,
     /// What to say.
     pub text: String,
     /// A clip to clone the voice from.
@@ -258,6 +260,7 @@ impl Default for SpeechState {
             pitch: 0.0,
             preserve_pitch: true,
             language: "en".to_owned(),
+            deepseek_key: String::new(),
             text: String::new(),
             ref_audio: None,
             cfg: "2.0".to_owned(),
@@ -317,6 +320,16 @@ pub fn load() {
     });
 }
 
+/// Plays or stops a saved voice's reference clip.
+pub fn preview_voice(name: &str) {
+    api::speech::preview_voice(name);
+}
+
+/// Reads the voices again (the Refresh button).
+pub fn reload_voices() {
+    runner::root_spawn(async move { load_voices().await });
+}
+
 /// Reads the voices the server has.
 pub async fn load_voices() {
     match api::speech::voices().await {
@@ -374,12 +387,17 @@ pub async fn load_clips() {
 /// Asks the model to annotate the text as a director's script for `IndexTTS`
 /// (emotions, pacing), and puts what it wrote in place of the text.
 pub fn annotate() {
-    let text = speech().with(|state| state.text.trim().to_owned());
+    let (text, key) = speech().with(|state| {
+        (
+            state.text.trim().to_owned(),
+            (!state.deepseek_key.trim().is_empty()).then(|| state.deepseek_key.trim().to_owned()),
+        )
+    });
     if text.is_empty() {
         return;
     }
     runner::root_spawn(async move {
-        match api::speech::annotate(&text).await {
+        match api::speech::annotate(&text, key.as_deref()).await {
             Ok(script) => update(move |state| state.text = script),
             Err(error) => update(move |state| state.error = Some(error.to_string())),
         }

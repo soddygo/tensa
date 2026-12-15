@@ -1122,7 +1122,7 @@ pub async fn export_dataset(name: &str) -> ApiResult<DatasetExport> {
 /// # Errors
 ///
 /// As [`synthesize`], and [`ApiError::Decode`] when the model writes nothing.
-pub async fn annotate(input: &str) -> ApiResult<String> {
+pub async fn annotate(input: &str, api_key: Option<&str>) -> ApiResult<String> {
     #[derive(Serialize)]
     struct Request<'a> {
         input: &'a str,
@@ -1133,10 +1133,21 @@ pub async fn annotate(input: &str) -> ApiResult<String> {
         script: Option<String>,
     }
     let body = client::json(&Request { input })?;
-    let script: Script = client::write("POST", "/v1/audio/annotate", &body).await?;
+    let mut request = client::request("POST", "/v1/audio/annotate").body(body);
+    if let Some(key) = api_key.filter(|key| !key.trim().is_empty()) {
+        request = request.header("x-deepseek-api-key", key.trim());
+    }
+    let response = client::send(request).await?;
+    let script: Script = client::decode(&response)?;
     script
         .script
         .ok_or_else(|| ApiError::Decode("the model wrote no script".to_owned()))
+}
+
+/// Plays (or stops) a saved voice's reference clip (`/v1/audio/voices/{name}/audio/ref`).
+pub fn preview_voice(name: &str) {
+    let url = store::url(&format!("/v1/audio/voices/{}/audio/ref", encode_path(name)));
+    crate::audio::playback::toggle(&format!("voice-ref-{name}"), &url);
 }
 
 /// Says `request` with the server's `IndexTTS` streaming endpoint

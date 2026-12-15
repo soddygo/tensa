@@ -130,20 +130,7 @@ fn form() -> impl IntoElement {
                     |state| state.text.clone(),
                     |state, value| state.text = value,
                 ))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(secondary_button("Preview chunks", speech::preview_chunks))
-                        .child(when(
-                            move || {
-                                speech::speech().with(|state| state.engine == TtsEngine::IndexTts)
-                            },
-                            || secondary_button("Annotate the script", speech::annotate),
-                        ))
-                        .child(view().flex_1().child(chunk_line())),
-                )
+                .child(chunk_actions())
                 .child(reference_audio())
                 .child(save_voice_row())
                 .child(toggle_field(
@@ -225,6 +212,20 @@ fn engine_choice() -> impl IntoElement {
     )
 }
 
+/// The saved cloned voice chosen, when it is one the server keeps.
+fn previewed_voice_name() -> Option<String> {
+    speech::speech().with(|state| match &state.voice {
+        VoiceChoice::Saved(name) => speech::voices()
+            .with(|voices| voices.voices.iter().any(|voice| &voice.name == name))
+            .then(|| name.clone()),
+        VoiceChoice::Default | VoiceChoice::Preset(_) => None,
+    })
+}
+
+fn voice_previewable() -> bool {
+    previewed_voice_name().is_some()
+}
+
 /// The voices a choice lists for `engine`: the default, then the ones the
 /// server has for it.
 fn voice_items(engine: TtsEngine, voices: &Voices) -> Vec<(SharedString, SharedString)> {
@@ -284,6 +285,18 @@ fn voice_choice() -> impl IntoElement {
                 |picked: &SharedString| speech::pick_voice(picked.as_str()),
             )))
             .child(delete_voice_button())
+            .child(when(voice_previewable, || {
+                ghost_icon_button(IconName::Play, "Preview the voice's clip", || {
+                    if let Some(name) = previewed_voice_name() {
+                        speech::preview_voice(&name);
+                    }
+                })
+            }))
+            .child(ghost_icon_button(
+                IconName::Refresh,
+                "Refresh the voices",
+                speech::reload_voices,
+            ))
             .into_element()
     })
 }
@@ -600,6 +613,32 @@ fn delete_voice_button() -> impl IntoElement {
             })
         },
     )
+}
+
+/// The chunk preview, and `IndexTTS`'s script annotation with its key.
+fn chunk_actions() -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .child(secondary_button("Preview chunks", speech::preview_chunks))
+        .child(when(
+            move || speech::speech().with(|state| state.engine == TtsEngine::IndexTts),
+            || {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(secondary_button("Annotate the script", speech::annotate))
+                    .child(view().w(px(150.0)).child(bound_field(
+                        speech::speech,
+                        "DeepSeek key (optional)",
+                        |state| state.deepseek_key.clone(),
+                        |state, value| state.deepseek_key = value,
+                    )))
+            },
+        ))
+        .child(view().flex_1().child(chunk_line()))
 }
 
 /// The chunks the text would be made in, when previewed.
