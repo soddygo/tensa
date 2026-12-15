@@ -526,24 +526,40 @@ fn advanced_indextts() -> impl IntoElement {
             || speech::speech().with(|state| state.greedy),
             |on| speech::update(move |state| state.greedy = on),
         ))
+        .child(clip_picker(
+            "Emotion clip",
+            |state| state.emo_audio.clone(),
+            speech::pick_emo_audio,
+            speech::drop_emo_audio,
+        ))
 }
 
 fn reference_audio() -> impl IntoElement {
+    clip_picker(
+        "Reference clip",
+        |state| state.ref_audio.clone(),
+        speech::pick_reference_audio,
+        speech::drop_reference_audio,
+    )
+}
+
+/// A clip of the page's state: a button that picks one, its name, and a way
+/// to drop it.
+fn clip_picker(
+    label: &'static str,
+    get: impl Fn(&speech::SpeechState) -> Option<speech::ReferenceAudio> + Copy + 'static,
+    pick: fn(),
+    drop: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
     view()
         .flex_row()
         .items_center()
         .gap_2()
-        .child(secondary_button(
-            "Reference clip",
-            speech::pick_reference_audio,
-        ))
+        .child(secondary_button(label, pick))
         .child(
             text(move || {
                 speech::speech().with(|state| {
-                    state.ref_audio.as_ref().map_or_else(
-                        || "none: the preset's voice".to_owned(),
-                        |audio| audio.name.clone(),
-                    )
+                    get(state).map_or_else(|| "none".to_owned(), |audio| audio.name.clone())
                 })
             })
             .text_xs()
@@ -552,12 +568,8 @@ fn reference_audio() -> impl IntoElement {
             .text_color(move || theme().muted_foreground),
         )
         .child(when(
-            move || speech::speech().with(|state| state.ref_audio.is_some()),
-            || {
-                ghost_icon_button(IconName::Trash, "Drop the reference clip", || {
-                    speech::update(|state| state.ref_audio = None);
-                })
-            },
+            move || speech::speech().with(|state| get(state).is_some()),
+            move || ghost_icon_button(IconName::Trash, "Drop the clip", drop),
         ))
 }
 

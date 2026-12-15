@@ -191,6 +191,8 @@ pub struct SpeechState {
     pub text: String,
     /// A clip to clone the voice from.
     pub ref_audio: Option<ReferenceAudio>,
+    /// A clip whose emotion the voice copies (`IndexTTS`).
+    pub emo_audio: Option<ReferenceAudio>,
     /// The CFM guidance scale, as typed.
     pub cfg: String,
     /// The CFM ODE steps, as typed.
@@ -263,6 +265,7 @@ impl Default for SpeechState {
             deepseek_key: String::new(),
             text: String::new(),
             ref_audio: None,
+            emo_audio: None,
             cfg: "2.0".to_owned(),
             steps: "15".to_owned(),
             temperature: "1.0".to_owned(),
@@ -404,14 +407,33 @@ pub fn annotate() {
     });
 }
 
+/// Which clip a pick fills.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipKind {
+    /// The clip the voice is cloned from.
+    Reference,
+    /// The clip whose emotion the voice copies.
+    Emotion,
+}
+
 /// Picks a reference clip for zero-shot cloning.
 pub fn pick_reference_audio() {
+    pick_audio(ClipKind::Reference);
+}
+
+/// Picks the clip whose emotion `IndexTTS` copies.
+pub fn pick_emo_audio() {
+    pick_audio(ClipKind::Emotion);
+}
+
+/// Picks an audio clip for `kind`.
+pub fn pick_audio(kind: ClipKind) {
     runner::root_spawn(async move {
         let filter = FileFilter::new("Audio", ["wav", "mp3", "m4a", "flac", "ogg"]);
         let picked = pick_paths(nsh_core::file_dialog::OpenDialog::files().filter(filter)).await;
         let Some(path) = picked
             .unwrap_or_else(|error| {
-                log::warn!("reference audio: {error}");
+                log::warn!("audio clip: {error}");
                 None
             })
             .and_then(|paths| paths.into_iter().next())
@@ -419,16 +441,28 @@ pub fn pick_reference_audio() {
             return;
         };
         let bytes = read_bytes(path.clone()).await;
-        speech().update(|state| {
-            state.ref_audio = Some(ReferenceAudio {
-                name: path.file_name().map_or_else(
-                    || "clip".to_owned(),
-                    |name| name.to_string_lossy().into_owned(),
-                ),
-                base64: base64(&bytes),
-            });
+        let clip = ReferenceAudio {
+            name: path.file_name().map_or_else(
+                || "clip".to_owned(),
+                |name| name.to_string_lossy().into_owned(),
+            ),
+            base64: base64(&bytes),
+        };
+        speech().update(move |state| match kind {
+            ClipKind::Reference => state.ref_audio = Some(clip),
+            ClipKind::Emotion => state.emo_audio = Some(clip),
         });
     });
+}
+
+/// Drops the reference clip.
+pub fn drop_reference_audio() {
+    update(|state| state.ref_audio = None);
+}
+
+/// Drops the emotion clip.
+pub fn drop_emo_audio() {
+    update(|state| state.emo_audio = None);
 }
 
 fn number<T: std::str::FromStr>(value: &str) -> Option<T> {
@@ -469,6 +503,7 @@ pub fn generate() -> bool {
             use_cfg_zero_star: Some(state.cfg_zero_star),
             trim_silence_vad: Some(state.trim_vad),
             ref_audio_base64: state.ref_audio.as_ref().map(|audio| audio.base64.clone()),
+            emo_audio_base64: state.emo_audio.as_ref().map(|audio| audio.base64.clone()),
             language: (state.engine == TtsEngine::IndexTts).then(|| state.language.clone()),
             emo: (!state.emo.trim().is_empty()).then(|| state.emo.trim().to_owned()),
             emo_alpha: number::<f32>(&state.emo_alpha),

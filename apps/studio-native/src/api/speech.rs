@@ -108,6 +108,9 @@ pub struct SpeechRequest {
     /// The emotion vector (`happy:0.6,calm:0.2`), for `IndexTTS`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub emo: Option<String>,
+    /// A clip whose emotion the voice copies, for `IndexTTS`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub emo_audio_base64: Option<String>,
     /// How strongly the emotion vector applies (`0.0..=2.0`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub emo_alpha: Option<f32>,
@@ -627,6 +630,7 @@ mod tests {
             ref_audio_base64: None,
             language: None,
             emo: None,
+            emo_audio_base64: None,
             emo_alpha: None,
             top_k: None,
             paragraph_pause_ms: None,
