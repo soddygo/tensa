@@ -1,0 +1,69 @@
+[package]
+name = "tensa-studio-native"
+description = "Native Tensa Studio: a pure-Rust desktop client for the `tensa serve` HTTP/SSE API, built on NSH."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+publish = false
+readme = "README.md"
+
+# Its own workspace, like `apps/studio` (excluded from the tensa one): the desktop
+# client builds on its own and adds nothing to the `tensa` binary. Every `nsh-*`
+# crate stays at one version: a mismatch is a build problem, not something to pin
+# around (NSH's `skills/nsh/references/rust.md`).
+[workspace]
+
+[lib]
+name = "tensa_studio_native"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tensa-studio"
+path = "src/main.rs"
+
+[dependencies]
+nsh-core = "=0.9.0"
+nsh-base = { version = "=0.9.0", default-features = false, features = ["highlight"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream", "http2"] }
+futures-util = "0.3"
+tokio = { version = "1", default-features = false, features = ["sync", "time"] }
+clap = { version = "4", features = ["derive", "env"] }
+thiserror = "2"
+log = "0.4"
+env_logger = "0.11"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+nsh-platform-macos = { version = "=0.9.0", default-features = false, features = ["svg"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nsh-platform-linux = { version = "=0.9.0", default-features = false, features = ["svg", "net"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+nsh-platform-windows = { version = "=0.9.0", default-features = false, features = ["svg", "net"] }
+
+[dev-dependencies]
+nsh-engine = { version = "=0.9.0", default-features = false }
+nsh-testing = { version = "=0.9.0", default-features = false, features = ["live"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+rust_2024_compatibility = { level = "warn", priority = -1 }
+
+[lints.clippy]
+dbg_macro = "warn"
+expect_used = "warn"
+print_stderr = "warn"
+print_stdout = "warn"
+todo = "warn"
+unimplemented = "warn"
+unwrap_used = "warn"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

@@ -1,0 +1,36 @@
+//! Native Tensa Studio, written in Rust: `nsh.json` `"root"` names [`App`].
+//! It talks to a `tensa serve` over HTTP and server-sent events and shows
+//! what the web Studio shows; see `specs/native-studio-design.md`.
+
+pub mod api;
+mod pages;
+mod shell;
+pub mod store;
+mod ui;
+
+use nsh_base::theme;
+use nsh_core::{element::desktop::window as app_window, prelude::*};
+
+/// The app's UI set (`nsh.json` `"rust"`).
+#[native_module("tensa-studio/native")]
+fn native(registry: &mut Registry) {
+    registry.register::<App>();
+}
+
+/// The application's root: the shell on the theme's background, the runner
+/// that streams replies, and the runtime's event stream followed for as long
+/// as the app runs.
+#[component]
+pub fn App() -> impl IntoElement {
+    // The handles are not kept: the tasks end with the root, which is what we want.
+    drop(store::start_replies());
+    drop(store::watch_runtime());
+    let content = || {
+        view()
+            .flex_1()
+            .bg(move || theme().background)
+            .text_color(move || theme().foreground)
+            .child(shell::shell())
+    };
+    app_window().id("main").content(content)
+}

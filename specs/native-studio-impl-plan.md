@@ -1,0 +1,68 @@
+# Native Tensa Studio — 实施计划
+
+- 设计：[native-studio-design.md](native-studio-design.md)
+- 原则：每个 Phase 结束时 `cd apps/studio-native && cargo clippy --all-targets -- -D warnings && cargo nextest run` 全绿，macOS 真机能跑；每个 Phase 可独立成一个上游 PR。
+
+## Phase 0 — 脚手架 + 两条 SSE 打通（PoC）
+
+状态：**已完成**（2026-12-15，`apps/studio-native`）。`make studio-native-check` 与 `make studio-native-test` 全绿（20 个测试：SSE 解析器、事件归并、DTO、store 纯逻辑，加 3 条 headless 流程）；`nsh test --target macos` 在真机 macOS 上对服务端完成流式回复并截图（明/暗）。0.4 的 `/health`、`/v1/models` 调用因 Phase 0 无调用方而未加，归入 Phase 1。
+
+目的：验证 D1（SSE 自管）、`TextView` 流式、独立 workspace 零侵入，三者成立再铺页面。
+
+| # | 任务 | 完成标准 |
+|---|---|---|
+| 0.1 | 根 `Cargo.toml` `exclude` 增加 `apps/studio-native`；创建独立 workspace、`nsh.json`、`theme.json`、`.gitignore`（`target/`、`.nsh/`） | `cargo build --workspace` 在根目录不编译新 crate；`cd apps/studio-native && cargo check` 通过 |
+| 0.2 | `nsh-core` / `nsh-base` / `nsh-platform-*` 锁 `=0.9.0`，平台 crate `default-features = false, features = ["svg", "highlight"]`；`[lints]` 沿用 tensa（`unsafe_code = forbid`、`unwrap_used`/`expect_used` 仅测试允许） | `cargo tree` 无 QuickJS（`rquickjs` 不出现） |
+| 0.3 | `src/main.rs`（三平台 cfg → `run_app`）、`src/lib.rs`（`#[native_module]` + `App` 根，`app_window().id("main")`）、`shell.rs`（rail + 顶栏 + 内容区，8 个 tab，未实现的 disabled） | `cargo run` 打开窗口，切换明暗主题生效，Chat / Runtime 可切换 |
+| 0.4 | `api/dto.rs` + `api/client.rs`：`/health`、`/v1/models`、`/v1/runtime/status`、`/v1/runtime/models` 走 nsh `fetch`；server url 来自 `--server` / `TENSA_SERVER_URL` / storage | headless 测试用 `StubNetwork` 桩住，断言 store 状态 |
+| 0.5 | `api/sse.rs`：SSE 解析器（跨 chunk 的分片、多行 `data:`、`event:` 字段、注释行）+ `EventStream` trait；`api/sse_reqwest.rs`：reqwest `bytes_stream` 实现，运行在 `background()`，经 `tokio::sync::mpsc` 交给 `spawn()` | `tests/sse.rs` 覆盖解析器；fake 实现可供测试注入 |
+| 0.6 | `api/anthropic.rs`：`/v1/messages` 事件（`message_start` / `content_block_delta` 的 `text_delta`、`thinking_delta` / `message_stop` / `error`）归并为 `StreamEvent` | 单测覆盖归并逻辑 |
+| 0.7 | `pages/chat.rs`（最小版）：单会话、输入框、发送、停止；`text_view` 流式 Markdown，thinking 块可折叠 | 与 `tensa serve` 对话，流式输出可见；Stop 立即中断；headless 测试：fake 流 → 屏幕出现回复 |
+| 0.8 | Runtime 页（最小版）+ 顶栏 pill：常驻 SSE `/v1/runtime/events`，`snapshot` / `modelLoading` / `modelLoaded` / `modelUnloaded` 驱动 status / models 信号；断线退避重连 | `tensa load` / `tensa unload --all` 时顶栏 pill 与页面实时变化；headless 测试覆盖至少 `modelLoaded` 事件 |
+| 0.9 | Makefile：`studio-native-build` / `studio-native-run` / `studio-native-test` | 三个目标可用 |
+
+验收：`make studio-native-test` 全绿；macOS 上 Chat 对话流式 + Runtime 实时事件；根仓库 `make lint` / `make test` 不受影响。
+
+## Phase 1 — Chat + Runtime/Models 完整
+
+| # | 任务 | 完成标准 |
+|---|---|---|
+| 1.1 | 会话列表：`GET/PUT/DELETE /v1/conversations`，新建 / 删除 / 重命名，按用户隔离；服务端为真，本地仅缓存草稿 | 刷新后会话仍在；多会话并行流式互不打断（对应 Web 的 `streamingByConv`） |
+| 1.2 | 多用户：`/v1/users` CRUD、用户菜单、active user 持久化到 `storage` | 切换用户后会话列表随之切换 |
+| 1.3 | 设置面板：`/v1/studio/settings`（模型别名、API 模式 anthropic/openai/responses、maxTokens、温度、thinking、apiKey、server url） | 设置持久化到服务端；apiKey 不落日志 |
+| 1.4 | Chat 完整：模型别名选择、thinking 展示与耗时、`max_tokens` 自动续写（Assistant Prefill，≤3 次）、复制、fork（`/v1/state/fork`）、停止 | headless 覆盖续写与 fork 的状态 |
+| 1.5 | Runtime 页完整：设备与显存、模型列表 load/unload 按钮（`/v1/runtime/models/load|unload`）、jobs 列表与 cancel（`/v1/jobs`、`/v1/jobs/{id}/cancel`）、`/v1/state` 计数、health 轮询 | 操作结果实时反映；错误以用户可见方式呈现 |
+| 1.6 | `ui/` 组件库成型：button / input / switch / tabs / tooltip / dialog / menu 各包一层，Tensa 配色 | 页面不再直接写颜色与圆角 |
+
+## Phase 2 — 语音
+
+| # | 任务 | 完成标准 |
+|---|---|---|
+| 2.1 | Speech 页：VoxCPM / IndexTTS 工作台（`/v1/audio/speech`、`/v1/audio/indextts/stream`），产物用 `audio_player` 播放 `/v1/artifacts/{id}`，进度条读 `Progress` | 生成后可播放、暂停、拖动 |
+| 2.2 | Transcribe 页（上传路径）：`pick_paths` + `FileFilter` 选音频 → `POST /v1/audio/transcriptions`（multipart），展示 verbatim / clean 双轨与时间戳 | 上传 wav 后出现转写 |
+| 2.3 | `audio/mic.rs`：`cpal` 0.18 采集（音频线程）→ `blocking()` 里 `hound` 编码 WAV → `rubato` 重采样 → 上传；RMS 电平信号驱动 canvas 波形；macOS 开发期用 `sectcreate __TEXT __info_plist` 嵌入 `NSMicrophoneUsageDescription` | Transcribe 页可录音、看到波形并上传；无权限时给出可见错误而非崩溃 |
+| 2.4 | 引用音频上传（IndexTTS 音色克隆）：文件选择 → multipart | 克隆流程可完成 |
+
+## Phase 3 — Media
+
+| # | 任务 | 完成标准 |
+|---|---|---|
+| 3.1 | Music 页：presets（`/v1/music/presets`）、歌词、时长、异步 job 进度（`/v1/jobs/{id}/events`）、`audio_player` 播放 | 生成 10 s 片段可播放 |
+| 3.2 | Video 页：`/v1/videos/generations`（含 I2V 首帧上传），`video` 元素播放 MP4 | 生成后可播放 |
+| 3.3 | SVG 页：`/v1/svg/vectorize` / `/v1/svg/trace/stream`，`svg` feature 渲染结果，保存到文件（`pick_save_path`） | 图片转 SVG 并可保存 |
+| 3.4 | Kids 页：`/v1/kids/schema`、`/v1/kids/render` | 渲染结果可预览 |
+| 3.5 | Chat 的 HTML artifact 预览：`WebView` 替代 iframe sandbox | 生成的 HTML/React artifact 可预览 |
+
+## Phase 4 — 打包与上游 PR
+
+| # | 任务 | 完成标准 |
+|---|---|---|
+| 4.1 | CI：`build.yml` 增加独立 job（macOS runner）：`cargo clippy --all-targets -- -D warnings` + `cargo nextest run`，不触碰主 workspace | CI 绿 |
+| 4.2 | `nsh package --target macos` 产出 `.app`（可选，验证 `nsh.json` 正确） | 产物可启动 |
+| 4.3 | 文档：README 增补 "Native Studio" 小节（英文）、`apps/studio-native/README.md` | 文档与实际命令一致 |
+| 4.4 | （待确认）`tensa studio` 子命令：定位并拉起 `tensa-studio`，不存在时提示安装 | 可选 |
+| 4.5 | fetch 上游并 rebase，按 Phase 拆分 PR | PR 描述含：零侵入说明、截图、测试命令 |
+
+## 暂不纳入
+
+- iOS / Android / Web 目标；Windows/Linux 的视觉打磨；自动更新（`nsh/updater`）；i18n。
