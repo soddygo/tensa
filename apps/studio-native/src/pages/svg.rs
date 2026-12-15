@@ -1,7 +1,7 @@
 //! The SVG page: an image to trace and how, on the left; the markup as it is
 //! written and what it looks like, to copy and save, on the right.
 
-use nsh_base::theme;
+use nsh_base::{button, text_view, theme};
 use nsh_core::{element::ImageSrc, prelude::*};
 
 use crate::{
@@ -64,6 +64,33 @@ fn image_picker() -> impl IntoElement {
         .flex_col()
         .gap_3()
         .w_full()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    text("Samples")
+                        .text_xs()
+                        .text_color(move || theme().muted_foreground),
+                )
+                .children(svg::SAMPLES.iter().map(|(title, file)| {
+                    button()
+                        .on_press(move || svg::load_sample(file))
+                        .accessibility_label(*title)
+                        .px_2()
+                        .py_1()
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .active(|s| s.bg(move || theme().accent))
+                        .child(
+                            text(*title)
+                                .text_xs()
+                                .text_color(move || theme().foreground),
+                        )
+                })),
+        )
         .child(
             view()
                 .flex_row()
@@ -221,6 +248,7 @@ fn status_line() -> impl IntoElement {
 }
 
 fn result() -> impl IntoElement {
+    let source = signal(false);
     view()
         .flex_1()
         .flex_col()
@@ -231,11 +259,11 @@ fn result() -> impl IntoElement {
         .bg(move || theme().card)
         .border_1()
         .border_color(move || theme().border)
-        .child(result_header())
-        .child(result_body())
+        .child(result_header(source))
+        .child(result_body(source))
 }
 
-fn result_header() -> impl IntoElement {
+fn result_header(source: Signal<bool>) -> impl IntoElement {
     view()
         .flex_row()
         .items_center()
@@ -247,14 +275,31 @@ fn result_header() -> impl IntoElement {
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || theme().foreground),
         )
-        .child(result_actions())
+        .child(result_actions(source))
 }
 
-fn result_actions() -> impl IntoElement {
+fn result_actions(source: Signal<bool>) -> impl IntoElement {
     view()
         .flex_row()
         .items_center()
         .gap_1()
+        .child(when(
+            move || svg::svg().with(|state| state.result.is_some()),
+            move || {
+                button()
+                    .on_press(move || source.update(|open| *open = !*open))
+                    .accessibility_label("Show the source")
+                    .px_2()
+                    .py_1()
+                    .rounded(px(8.0))
+                    .active(|s| s.bg(move || theme().accent))
+                    .child(
+                        text(move || if source.get() { "Drawing" } else { "Source" })
+                            .text_xs()
+                            .text_color(move || theme().muted_foreground),
+                    )
+            },
+        ))
         .child(when(
             move || svg::svg().with(|state| state.result.is_some()),
             || {
@@ -288,7 +333,7 @@ fn result_actions() -> impl IntoElement {
         ))
 }
 
-fn result_body() -> impl IntoElement {
+fn result_body(source: Signal<bool>) -> impl IntoElement {
     dynamic(move || {
         let state = svg::svg().get();
         if let Some(result) = state.result {
@@ -297,6 +342,24 @@ fn result_body() -> impl IntoElement {
             } else {
                 result.svg.clone()
             };
+            if source.get() {
+                let shown = markup.clone();
+                return view()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        scroll().flex_1().child(
+                            text_view()
+                                .markdown(move || Some(SharedString::from(shown.clone())))
+                                .selectable(true)
+                                .gap_1()
+                                .text_xs()
+                                .text_color(move || theme().muted_foreground)
+                                .w_full(),
+                        ),
+                    )
+                    .into_element();
+            }
             return view()
                 .flex_1()
                 .min_h_0()

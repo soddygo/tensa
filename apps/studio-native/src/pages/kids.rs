@@ -1,13 +1,13 @@
 //! The Kids page: a topic and what kind of story, on the left; the storyboard
 //! the model wrote and the episode rendered from it, on the right.
 
-use nsh_base::theme;
+use nsh_base::{input, theme};
 use nsh_core::prelude::*;
 
 use crate::{
-    store::kids::{self, CATEGORIES, KidsState, StoryboardView},
+    store::kids::{self, CATEGORIES, KidsState, SceneField, StoryboardView},
     ui::{
-        controls::{choice_field, primary_button, secondary_button, toggle_field},
+        controls::{choice, choice_field, primary_button, secondary_button, toggle_field},
         form::bound_field,
         parts::job_progress,
     },
@@ -23,13 +23,13 @@ pub fn kids_page() -> impl IntoElement {
         .p_5()
         .child(form())
         .child(
-            view()
-                .flex_1()
-                .flex_col()
-                .gap_4()
-                .min_h_0()
-                .child(storyboard())
-                .child(episode()),
+            scroll().flex_1().child(
+                view()
+                    .flex_col()
+                    .gap_4()
+                    .child(storyboard())
+                    .child(episode()),
+            ),
         )
 }
 
@@ -156,66 +156,170 @@ fn category_choice() -> impl IntoElement {
 }
 
 fn storyboard() -> impl IntoElement {
-    dynamic(move || {
-        let Some(shown) = kids::kids().with(KidsState::view) else {
-            return text("No storyboard yet: give it a topic and write one.")
-                .text_sm()
-                .text_color(move || theme().muted_foreground)
-                .into_element();
-        };
-        view()
-            .flex_col()
-            .gap_2()
-            .p_4()
-            .rounded(move || theme().radius)
-            .bg(move || theme().card)
-            .border_1()
-            .border_color(move || theme().border)
-            .child(
-                text(shown.title.clone())
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(move || theme().foreground),
-            )
-            .child(
-                text(meta_line(&shown))
-                    .text_xs()
-                    .text_color(move || theme().muted_foreground),
-            )
-            .child(
-                view()
-                    .flex_col()
-                    .gap_2()
-                    .children(shown.scenes.iter().enumerate().map(|(index, scene)| {
-                        let heading = if scene.duration_secs > 0.0 {
-                            format!(
-                                "{}. {} · {:.0} s",
-                                index + 1,
-                                scene.title,
-                                scene.duration_secs
-                            )
-                        } else {
-                            format!("{}. {}", index + 1, scene.title)
-                        };
-                        view()
-                            .flex_col()
-                            .gap_1()
-                            .items_start()
-                            .child(
-                                text(heading)
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(move || theme().foreground),
-                            )
-                            .child(
-                                text(scene.narration.clone())
-                                    .text_xs()
-                                    .text_color(move || theme().muted_foreground),
-                            )
-                    })),
-            )
+    when(
+        move || kids::kids().with(|state| state.storyboard.is_some()),
+        || storyboard_card().into_element(),
+    )
+    .otherwise(|| {
+        text("No storyboard yet: give it a topic and write one.")
+            .text_sm()
+            .text_color(move || theme().muted_foreground)
             .into_element()
     })
+}
+
+/// The storyboard with its scenes, each editable before the episode renders.
+fn storyboard_card() -> impl IntoElement {
+    view()
+        .flex_col()
+        .gap_2()
+        .p_4()
+        .rounded(move || theme().radius)
+        .bg(move || theme().card)
+        .border_1()
+        .border_color(move || theme().border)
+        .child(
+            text(move || kids::kids().with(|state| state.view().map_or_default(|view| view.title)))
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || theme().foreground),
+        )
+        .child(
+            text(move || {
+                kids::kids().with(|state| state.view().map_or_default(|view| meta_line(&view)))
+            })
+            .text_xs()
+            .text_color(move || theme().muted_foreground),
+        )
+        .child(view().flex_col().gap_3().child(each(
+            || {
+                kids::kids().with(|state| {
+                    state
+                        .view()
+                        .map_or_else(Vec::new, |view| (0..view.scenes.len()).collect::<Vec<_>>())
+                })
+            },
+            Clone::clone,
+            |index, _| scene_editor(index),
+        )))
+}
+
+/// One scene: its title, what is said over it, what it shows, and how it
+/// renders.
+fn scene_editor(index: ReadSignal<usize>) -> impl IntoElement {
+    view()
+        .flex_col()
+        .gap_2()
+        .p_2()
+        .rounded(move || theme().radius)
+        .border_1()
+        .border_color(move || theme().border)
+        .child(
+            text(move || format!("Scene {}", index.get() + 1))
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(scene_input(index, SceneField::Title, "Title"))
+        .child(scene_input(index, SceneField::Narration, "Narration"))
+        .child(scene_input(index, SceneField::VisualPrompt, "Shows"))
+        .child(
+            view()
+                .flex_row()
+                .gap_2()
+                .items_center()
+                .child(choice(
+                    move || {
+                        let value = kids::kids().with(|state| {
+                            kids::scene_field(state, index.get(), SceneField::RenderMode)
+                        });
+                        crate::store::kids::RENDER_MODES
+                            .iter()
+                            .find(|(code, _)| *code == value)
+                            .map(|(_, label)| SharedString::from(*label))
+                    },
+                    crate::store::kids::RENDER_MODES
+                        .iter()
+                        .map(|(_, label)| (SharedString::from(*label), SharedString::from(*label)))
+                        .collect(),
+                    "Renders as",
+                    "Renders as",
+                    move |picked: &SharedString| {
+                        if let Some((code, _)) = crate::store::kids::RENDER_MODES
+                            .iter()
+                            .find(|(_, label)| *label == picked.as_str())
+                        {
+                            let code = (*code).to_owned();
+                            kids::edit_scene(index.get_untracked(), SceneField::RenderMode, code);
+                        }
+                    },
+                ))
+                .child(choice(
+                    move || {
+                        let value = kids::kids().with(|state| {
+                            kids::scene_field(state, index.get(), SceneField::Motion)
+                        });
+                        crate::store::kids::MOTIONS
+                            .iter()
+                            .find(|(code, _)| *code == value)
+                            .map(|(_, label)| SharedString::from(*label))
+                    },
+                    crate::store::kids::MOTIONS
+                        .iter()
+                        .map(|(_, label)| (SharedString::from(*label), SharedString::from(*label)))
+                        .collect(),
+                    "Motion",
+                    "Motion",
+                    move |picked: &SharedString| {
+                        if let Some((code, _)) = crate::store::kids::MOTIONS
+                            .iter()
+                            .find(|(_, label)| *label == picked.as_str())
+                        {
+                            let code = (*code).to_owned();
+                            kids::edit_scene(index.get_untracked(), SceneField::Motion, code);
+                        }
+                    },
+                )),
+        )
+}
+
+/// A text of a scene, bound both ways.
+fn scene_input(
+    index: ReadSignal<usize>,
+    field: SceneField,
+    label: &'static str,
+) -> impl IntoElement {
+    view()
+        .flex_col()
+        .gap_1()
+        .items_start()
+        .child(
+            text(label)
+                .text_xs()
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(
+            input()
+                .multiline(false)
+                .value(move || {
+                    kids::kids().with(|state| kids::scene_field(state, index.get(), field))
+                })
+                .on_change(move |text: &str| {
+                    kids::edit_scene(index.get_untracked(), field, text.to_owned());
+                })
+                .placeholder(label)
+                .label(label)
+                .h_8()
+                .px_2()
+                .text_xs()
+                .rounded(move || theme().radius)
+                .border_1()
+                .border_color(move || theme().input)
+                .bg(move || theme().background)
+                .text_color(move || theme().foreground)
+                .focus(|s| s.border_color(move || theme().ring))
+                .w_full(),
+        )
 }
 
 fn meta_line(view: &StoryboardView) -> String {

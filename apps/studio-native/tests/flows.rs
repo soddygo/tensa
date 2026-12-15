@@ -179,6 +179,11 @@ fn start_full(
     app
 }
 
+/// Whether the texts on screen contain `needle`.
+fn shows_containing_screen(screen: &nsh_testing::Screen, needle: &str) -> bool {
+    screen.texts().iter().any(|text| text.contains(needle))
+}
+
 /// Whether a text on screen contains `needle` (a text node may hold several
 /// lines, as the reasoning's does).
 fn shows_containing(app: &Headless, needle: &str) -> bool {
@@ -602,11 +607,15 @@ fn making_a_video_follows_its_job_to_the_clip() {
     );
     app.press("role:button[Video]").unwrap();
     app.wait_for("text:Make a video").unwrap();
-    app.type_text("text:What it shows", "a bear on a beach")
-        .unwrap();
+    // A prompt preset fills the prompt to generate from.
+    app.press("role:combobox[Preset]").unwrap();
+    app.wait_for("role:option[Morning Bamboo]").unwrap();
+    app.press("role:option[Morning Bamboo]").unwrap();
     app.press("role:button[Generate]").unwrap();
-    app.wait_until("the clip", WAIT, |screen| screen.shows("a bear on a beach"))
-        .unwrap();
+    app.wait_until("the clip", WAIT, |screen| {
+        shows_containing_screen(screen, "Morning light filtering")
+    })
+    .unwrap();
 }
 
 #[test]
@@ -637,6 +646,11 @@ fn writing_a_storyboard_and_rendering_an_episode() {
     app.press("role:button[Write storyboard]").unwrap();
     app.wait_for("text:Little Bear").unwrap();
     app.wait_for("text:Goodnight little bear.").unwrap();
+    // A scene's fields are editable before the render.
+    app.type_text("text:Shows", "a starry sky over the pines")
+        .unwrap();
+    app.type_text("label:Narration", "Goodnight, little bear.")
+        .unwrap();
     app.press("role:button[Render episode]").unwrap();
     app.wait_until("the episode", WAIT, |screen| screen.shows("Little Bear"))
         .unwrap();

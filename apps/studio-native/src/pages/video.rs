@@ -55,6 +55,7 @@ fn form() -> impl IntoElement {
                     |state, value| state.prompt = value,
                 ))
                 .child(quality_choice())
+                .child(size_choice())
                 .child(knobs())
                 .child(frame_row("First frame", true))
                 .child(frame_row("Last frame", false))
@@ -98,17 +99,12 @@ fn knobs() -> impl IntoElement {
     view()
         .flex_col()
         .gap_3()
+        .child(frames_choice())
         .child(
             view()
                 .flex_row()
                 .gap_3()
                 .items_start()
-                .child(view().flex_1().child(bound_field(
-                    video::video,
-                    "Frames",
-                    |state| state.num_frames.clone(),
-                    |state, value| state.num_frames = value,
-                )))
                 .child(view().flex_1().child(bound_field(
                     video::video,
                     "FPS",
@@ -169,6 +165,61 @@ fn quality_choice() -> impl IntoElement {
                 .find(|quality| quality.label() == picked.as_str())
             {
                 video::update(move |state| state.quality = quality);
+            }
+        },
+    )
+}
+
+/// The frame count a clip is made of, among the Studio's presets.
+fn frames_choice() -> impl IntoElement {
+    choice_field(
+        "Frames",
+        move || {
+            let frames = video::video().with(|state| state.num_frames.clone());
+            video::FRAME_PRESETS
+                .iter()
+                .find(|(count, _)| count.to_string() == frames)
+                .map(|(_, label)| SharedString::from(*label))
+        },
+        video::FRAME_PRESETS
+            .iter()
+            .map(|(_, label)| (SharedString::from(*label), SharedString::from(*label)))
+            .collect(),
+        "Frames",
+        |picked: &SharedString| {
+            if let Some((count, _)) = video::FRAME_PRESETS
+                .iter()
+                .find(|(_, label)| *label == picked.as_str())
+            {
+                let frames = count.to_string();
+                video::update(move |state| state.num_frames = frames);
+            }
+        },
+    )
+}
+
+/// The Stage-1 size a clip is made at.
+fn size_choice() -> impl IntoElement {
+    choice_field(
+        "Size",
+        move || {
+            Some(SharedString::from(video::video().with(|state| {
+                video::SIZE_PRESETS
+                    .get(state.size)
+                    .map_or("256×384 (Fast HD)", |(label, _, _)| *label)
+            })))
+        },
+        video::SIZE_PRESETS
+            .iter()
+            .map(|(label, _, _)| (SharedString::from(*label), SharedString::from(*label)))
+            .collect(),
+        "Size",
+        |picked: &SharedString| {
+            if let Some(index) = video::SIZE_PRESETS
+                .iter()
+                .position(|(label, _, _)| *label == picked.as_str())
+            {
+                video::update(move |state| state.size = index);
             }
         },
     )

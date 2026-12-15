@@ -336,3 +336,80 @@ mod tests {
         assert!(state.view().is_none());
     }
 }
+
+/// One field of a scene that is edited in place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SceneField {
+    /// Its title.
+    Title,
+    /// What is said over it.
+    Narration,
+    /// What it shows, in words.
+    VisualPrompt,
+    /// How it renders.
+    RenderMode,
+    /// Its camera motion.
+    Motion,
+}
+
+impl SceneField {
+    /// The key it has in the storyboard's JSON.
+    #[must_use]
+    pub fn key(self) -> &'static str {
+        match self {
+            SceneField::Title => "title",
+            SceneField::Narration => "narration",
+            SceneField::VisualPrompt => "visualPrompt",
+            SceneField::RenderMode => "renderMode",
+            SceneField::Motion => "motion",
+        }
+    }
+}
+
+/// How a scene may render, as `(value, label)`.
+pub const RENDER_MODES: [(&str, &str); 4] = [
+    ("kenBurns", "2.5D Ken Burns"),
+    ("ltxI2vLoop", "LTX I2V Loop"),
+    ("ltxI2v", "LTX I2V"),
+    ("ltxT2v", "LTX T2V"),
+];
+
+/// The camera motions a scene may have, as `(value, label)`.
+pub const MOTIONS: [(&str, &str); 5] = [
+    ("zoomIn", "Zoom In"),
+    ("zoomOut", "Zoom Out"),
+    ("panLeft", "Pan Left"),
+    ("panRight", "Pan Right"),
+    ("static", "Static"),
+];
+
+/// A scene's field, as the storyboard holds it (empty when it has none).
+#[must_use]
+pub fn scene_field(state: &KidsState, index: usize, field: SceneField) -> String {
+    state
+        .storyboard
+        .as_ref()
+        .and_then(|value| value.get("scenes"))
+        .and_then(|scenes| scenes.get(index))
+        .and_then(|scene| scene.get(field.key()))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Sets a scene's field in the storyboard.
+pub fn edit_scene(index: usize, field: SceneField, value: String) {
+    let key = field.key();
+    update(move |state| {
+        let scene = state
+            .storyboard
+            .as_mut()
+            .and_then(|value| value.get_mut("scenes"))
+            .and_then(serde_json::Value::as_array_mut)
+            .and_then(|scenes| scenes.get_mut(index))
+            .and_then(serde_json::Value::as_object_mut);
+        if let Some(scene) = scene {
+            scene.insert(key.to_owned(), serde_json::Value::String(value));
+        }
+    });
+}

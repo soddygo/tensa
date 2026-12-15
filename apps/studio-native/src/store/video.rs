@@ -16,6 +16,23 @@ use crate::{
     store::media as runner,
 };
 
+/// The frame counts the Studio offers: a clip of `frames` at 24 fps.
+pub const FRAME_PRESETS: [(usize, &str); 5] = [
+    (17, "17 (0.7 s)"),
+    (25, "25 (1.0 s)"),
+    (49, "49 (2.0 s)"),
+    (97, "97 (4.0 s)"),
+    (121, "121 (5.0 s)"),
+];
+
+/// The Stage-1 sizes the Studio offers, as `(label, width, height)`.
+pub const SIZE_PRESETS: [(&str, usize, usize); 4] = [
+    ("256×384 (Fast HD)", 384, 256),
+    ("512×768 (Cinema)", 768, 512),
+    ("768×512 (Portrait)", 512, 768),
+    ("512×512 (Square)", 512, 512),
+];
+
 /// The prompts the Studio offers to start a clip from, as `(label, prompt)`.
 pub const PROMPT_PRESETS: [(&str, &str); 5] = [
     (
@@ -77,6 +94,8 @@ pub struct VideoState {
     pub prompt: String,
     /// How big and how many steps.
     pub quality: VideoQuality,
+    /// The Stage-1 size chosen (its index into [`SIZE_PRESETS`]).
+    pub size: usize,
     /// How many frames, as typed.
     pub num_frames: String,
     /// Frames per second, as typed.
@@ -110,6 +129,7 @@ impl Default for VideoState {
         Self {
             prompt: String::new(),
             quality: VideoQuality::default(),
+            size: 0,
             num_frames: "49".to_owned(),
             frame_rate: "24".to_owned(),
             seed: "10".to_owned(),
@@ -222,6 +242,8 @@ pub fn generate() -> bool {
         Some(VideoRequest {
             prompt: prompt.to_owned(),
             quality: state.quality,
+            stage1_width: SIZE_PRESETS.get(state.size).map(|(_, width, _)| *width),
+            stage1_height: SIZE_PRESETS.get(state.size).map(|(_, _, height)| *height),
             num_frames: state.num_frames.trim().parse::<usize>().unwrap_or(49),
             frame_rate: state.frame_rate.trim().parse::<f32>().unwrap_or(24.0),
             seed: state.seed.trim().parse::<u64>().unwrap_or(10),

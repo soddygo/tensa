@@ -36,6 +36,10 @@ impl MadeSong {
 pub struct MusicState {
     /// What the song is about.
     pub prompt: String,
+    /// The preset category shown, `None` for all.
+    pub category: Option<String>,
+    /// What the library is searched for.
+    pub query: String,
     /// The preset chosen, by id.
     pub preset: Option<String>,
     /// The words, when singing.
@@ -68,6 +72,8 @@ impl Default for MusicState {
     fn default() -> Self {
         Self {
             prompt: String::new(),
+            category: None,
+            query: String::new(),
             preset: None,
             lyrics: String::new(),
             with_lyrics: false,
@@ -357,6 +363,77 @@ pub fn delete_song(id: &str) {
             Ok(()) => load_library().await,
             Err(error) => update(move |state| state.error = Some(error.to_string())),
         }
+    });
+}
+
+/// The categories the presets are grouped in, in their order of first
+/// appearance.
+#[must_use]
+pub fn categories(list: &[MusicPreset]) -> Vec<String> {
+    let mut seen: Vec<String> = Vec::new();
+    for preset in list {
+        if !preset.category.is_empty() && !seen.contains(&preset.category) {
+            seen.push(preset.category.clone());
+        }
+    }
+    seen
+}
+
+/// The presets the category filter lets through.
+#[must_use]
+pub fn visible_presets(list: &[MusicPreset], category: Option<&str>) -> Vec<MusicPreset> {
+    list.iter()
+        .filter(|preset| category.is_none_or(|category| preset.category == category))
+        .cloned()
+        .collect()
+}
+
+/// The songs the library's search lets through: `query` inside the title or
+/// the caption, any case.
+#[must_use]
+pub fn visible_songs<'a>(songs: &'a [SavedSong], query: &str) -> Vec<&'a SavedSong> {
+    let needle = query.trim().to_ascii_lowercase();
+    songs
+        .iter()
+        .filter(|song| {
+            needle.is_empty()
+                || song.title.to_ascii_lowercase().contains(&needle)
+                || song.caption.to_ascii_lowercase().contains(&needle)
+        })
+        .collect()
+}
+
+/// Copies the `tensa music` command that makes the song as the form says.
+pub fn copy_command() {
+    use std::fmt::Write as _;
+    let command = music().with(|state| {
+        let mut command = String::from("tensa music");
+        let prompt = state.prompt.trim();
+        if !prompt.is_empty() {
+            let _ = write!(command, " \"{}\"", prompt.replace('"', "\\\""));
+        }
+        if let Some(preset) = &state.preset {
+            let _ = write!(command, " --preset {preset}");
+        }
+        if state.with_lyrics && !state.lyrics.trim().is_empty() {
+            let _ = write!(
+                command,
+                " --lyrics \"{}\"",
+                state.lyrics.trim().replace('"', "\\\"")
+            );
+        }
+        let _ = write!(command, " --duration {}", state.duration_secs);
+        if let Ok(bpm) = state.bpm.trim().parse::<u16>() {
+            let _ = write!(command, " --bpm {bpm}");
+        }
+        if let Ok(seed) = state.seed.trim().parse::<u64>() {
+            let _ = write!(command, " --seed {seed}");
+        }
+        command.push_str(" -o song.wav");
+        command
+    });
+    runner::root_spawn(async move {
+        let _ = set_clipboard_text(command).await;
     });
 }
 

@@ -445,6 +445,51 @@ pub fn copy() {
     });
 }
 
+/// The sample images the web Studio ships, as `(title, file)`: fetched from
+/// the server's static folder.
+pub const SAMPLES: [(&str, &str); 4] = [
+    ("Alpine Sunset", "alpine-sunset.jpg"),
+    ("Prism Icon", "prism-icon.jpg"),
+    ("Neural Chip", "neural-chip.jpg"),
+    ("Bauhaus Poster", "bauhaus-poster.png"),
+];
+
+/// Loads a sample image from the server (`/samples/<file>`) as the source.
+pub fn load_sample(file: &str) {
+    let file = file.to_owned();
+    runner::root_spawn(async move {
+        let path = format!("/samples/{}", api::encode_path(&file));
+        let request = api::client::request("GET", &path);
+        match api::client::send(request).await {
+            Ok(response) => {
+                let mime = image_mime(&file);
+                let data_url = format!(
+                    "data:{};base64,{}",
+                    mime,
+                    api::speech::base64(&response.body)
+                );
+                let (width, height) = image_size(&response.body);
+                update(move |state| {
+                    state.source = Some(SourceImage {
+                        name: file,
+                        data_url,
+                        width,
+                        height,
+                    });
+                    state.result = None;
+                    state.text.clear();
+                    state.vision = None;
+                    state.tokens = 0;
+                    state.tokens_per_sec = 0.0;
+                    state.error = None;
+                    "Ready".clone_into(&mut state.phase);
+                });
+            }
+            Err(error) => update(move |state| state.error = Some(error.to_string())),
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]

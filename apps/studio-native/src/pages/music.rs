@@ -57,6 +57,7 @@ fn form() -> impl IntoElement {
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || theme().foreground),
         )
+        .child(category_choice())
         .child(preset_choice())
         .child(bound_field(
             music::music,
@@ -81,36 +82,7 @@ fn form() -> impl IntoElement {
                 )
             },
         ))
-        .child(
-            view()
-                .flex_row()
-                .gap_3()
-                .items_start()
-                .child(view().flex_1().child(bound_field(
-                    music::music,
-                    "Seconds",
-                    |state| state.duration_secs.to_string(),
-                    |state, value| {
-                        if let Ok(seconds) = value.trim().parse::<u16>()
-                            && (4..=240).contains(&seconds)
-                        {
-                            state.duration_secs = seconds;
-                        }
-                    },
-                )))
-                .child(view().flex_1().child(bound_field(
-                    music::music,
-                    "BPM",
-                    |state| state.bpm.clone(),
-                    |state, value| state.bpm = value,
-                )))
-                .child(view().flex_1().child(bound_field(
-                    music::music,
-                    "Seed",
-                    |state| state.seed.clone(),
-                    |state, value| state.seed = value,
-                ))),
-        )
+        .child(settings_row())
         .child(mode_choice())
         .child(toggle_field(
             "Write ABC notation",
@@ -141,21 +113,60 @@ fn form() -> impl IntoElement {
                 .into_element()
             }),
         )
+        .child(secondary_button(
+            "Copy the tensa command",
+            music::copy_command,
+        ))
 }
 
 /// The preset to start from, among the server's (rebuilt when they arrive).
+/// Seconds, tempo and seed, side by side.
+fn settings_row() -> impl IntoElement {
+    view()
+        .flex_row()
+        .gap_3()
+        .items_start()
+        .child(view().flex_1().child(bound_field(
+            music::music,
+            "Seconds",
+            |state| state.duration_secs.to_string(),
+            |state, value| {
+                if let Ok(seconds) = value.trim().parse::<u16>()
+                    && (4..=240).contains(&seconds)
+                {
+                    state.duration_secs = seconds;
+                }
+            },
+        )))
+        .child(view().flex_1().child(bound_field(
+            music::music,
+            "BPM",
+            |state| state.bpm.clone(),
+            |state, value| state.bpm = value,
+        )))
+        .child(view().flex_1().child(bound_field(
+            music::music,
+            "Seed",
+            |state| state.seed.clone(),
+            |state, value| state.seed = value,
+        )))
+}
+
+/// The preset to start from, among those of the category chosen.
 fn preset_choice() -> impl IntoElement {
     dynamic(move || {
-        let items: Vec<(SharedString, SharedString)> = music::presets()
-            .get()
-            .into_iter()
-            .map(|preset| {
-                (
-                    SharedString::from(preset.id),
-                    SharedString::from(preset.label),
-                )
-            })
-            .collect();
+        let all = music::presets().get();
+        let category = music::music().get().category;
+        let items: Vec<(SharedString, SharedString)> =
+            music::visible_presets(&all, category.as_deref())
+                .into_iter()
+                .map(|preset| {
+                    (
+                        SharedString::from(preset.id),
+                        SharedString::from(preset.label),
+                    )
+                })
+                .collect();
         choice_field(
             "Preset",
             move || {
@@ -174,6 +185,46 @@ fn preset_choice() -> impl IntoElement {
             items,
             "none: describe the song",
             |picked: &SharedString| music::pick_preset(picked.as_str()),
+        )
+        .into_element()
+    })
+}
+
+/// The category the presets are filtered to.
+fn category_choice() -> impl IntoElement {
+    dynamic(move || {
+        let categories = music::categories(&music::presets().get());
+        let Some(_) = categories.first() else {
+            return view().into_element();
+        };
+        let mut items = vec![(
+            SharedString::from("all"),
+            SharedString::from("All categories"),
+        )];
+        items.extend(categories.iter().map(|name| {
+            (
+                SharedString::from(name.clone()),
+                SharedString::from(name.clone()),
+            )
+        }));
+        choice_field(
+            "Category",
+            move || {
+                music::music().with(|state| {
+                    Some(SharedString::from(
+                        state
+                            .category
+                            .clone()
+                            .unwrap_or_else(|| "All categories".to_owned()),
+                    ))
+                })
+            },
+            items,
+            "All categories",
+            |picked: &SharedString| {
+                let next = (picked.as_str() != "all").then(|| picked.to_string());
+                music::update(move |state| state.category = next);
+            },
         )
         .into_element()
     })
@@ -280,18 +331,34 @@ fn library() -> impl IntoElement {
         .flex_1()
         .min_h_0()
         .child(
-            text("Library")
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().foreground),
+            view()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .child(
+                    text("Library")
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().foreground),
+                )
+                .child(view().w(px(260.0)).child(bound_field(
+                    music::music,
+                    "Search",
+                    |state| state.query.clone(),
+                    |state, value| state.query = value,
+                ))),
         )
         .child(
             scroll()
                 .flex_1()
                 .child(view().flex_col().gap_1().child(each(
                     || {
+                        let query = music::music().with(|state| state.query.clone());
                         music::library().with(|songs| {
-                            songs.iter().map(|song| song.id.clone()).collect::<Vec<_>>()
+                            music::visible_songs(songs, &query)
+                                .into_iter()
+                                .map(|song| song.id.clone())
+                                .collect::<Vec<_>>()
                         })
                     },
                     Clone::clone,

@@ -513,6 +513,14 @@ fn card(title: &'static str, body: impl IntoElement) -> impl IntoElement {
                             || pill("copied", || Tone::Accent),
                         ))
                         .child(when(
+                            move || asr::asr().with(|state| state.audio.is_some()),
+                            || {
+                                ghost_icon_button(IconName::Play, "Play the audio", || {
+                                    asr::play_from(0.0);
+                                })
+                            },
+                        ))
+                        .child(when(
                             move || asr::asr().with(AsrState::has_result),
                             || ghost_icon_button(IconName::Copy, "Copy the text", asr::copy_result),
                         )),
@@ -548,15 +556,17 @@ fn metrics_line(realtime: Option<f64>, duration: Option<f64>, count: usize) -> i
         .text_color(move || theme().muted_foreground)
 }
 
-/// The words with their times, one line each.
+/// The words with their times, one line each; a press plays the audio from
+/// the word.
 fn words(words: Vec<WordTimestamp>) -> impl IntoElement {
-    let rows: Vec<(String, String, String)> = words
+    let rows: Vec<(String, String, String, f64)> = words
         .into_iter()
         .map(|word| {
             (
                 format!("{:>5.2}", word.start),
                 format!("{:<5.2}", word.end),
                 word.text.clone(),
+                word.start,
             )
         })
         .collect();
@@ -569,23 +579,33 @@ fn words(words: Vec<WordTimestamp>) -> impl IntoElement {
             move || rows.clone(),
             |row| row.2.clone(),
             |row, _| {
-                view()
+                button()
+                    .on_press(move || asr::play_from(row.with(|(_, _, _, start)| *start)))
+                    .accessibility_label(move || {
+                        SharedString::from(format!(
+                            "Play from {}",
+                            row.with(|(_, _, word, _)| word.clone())
+                        ))
+                    })
                     .flex_row()
                     .gap_3()
+                    .px_1()
+                    .rounded(move || theme().radius)
+                    .active(|s| s.bg(move || theme().accent))
                     .child(
-                        text(move || row.with(|(start, _, _)| start.clone()))
+                        text(move || row.with(|(start, _, _, _)| start.clone()))
                             .text_xs()
                             .tabular_nums()
                             .text_color(move || theme().muted_foreground),
                     )
                     .child(
-                        text(move || row.with(|(_, end, _)| end.clone()))
+                        text(move || row.with(|(_, end, _, _)| end.clone()))
                             .text_xs()
                             .tabular_nums()
                             .text_color(move || theme().muted_foreground),
                     )
                     .child(
-                        text(move || row.with(|(_, _, word)| word.clone()))
+                        text(move || row.with(|(_, _, word, _)| word.clone()))
                             .text_xs()
                             .text_color(move || theme().foreground),
                     )

@@ -270,6 +270,12 @@ pub struct VideoRequest {
     pub prompt: String,
     /// How big and how many steps.
     pub quality: VideoQuality,
+    /// The first stage's width, overriding the quality preset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage1_width: Option<usize>,
+    /// The first stage's height, overriding the quality preset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage1_height: Option<usize>,
     /// How many frames.
     pub num_frames: usize,
     /// Frames per second.

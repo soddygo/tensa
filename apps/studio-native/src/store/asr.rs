@@ -120,6 +120,44 @@ pub fn asr() -> Signal<AsrState> {
 #[derive(Debug, Default)]
 struct Microphone(Rc<RefCell<Option<Recorder>>>);
 
+/// Plays the audio at hand from `seconds` (`0`: the start), through the same
+/// player as the clips; a word press seeks to it.
+pub fn play_from(seconds: f64) {
+    let Some(audio) = asr().with(|state| state.audio.clone()) else {
+        return;
+    };
+    runner::root_spawn(async move {
+        let path = temp_audio_path(&audio).await;
+        let Some(path) = path else {
+            asr().update(|state| {
+                state.error = Some("The audio could not be kept to play.".to_owned());
+            });
+            return;
+        };
+        let url = format!("file://{}", path.display());
+        crate::audio::playback::play("asr-audio", &url, Some(seconds * 1000.0));
+    });
+}
+
+/// The audio as a temporary file (written once per audio), the player's input.
+async fn temp_audio_path(audio: &PickedAudio) -> Option<std::path::PathBuf> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    audio.name.hash(&mut hasher);
+    audio.bytes.len().hash(&mut hasher);
+    let extension = std::path::Path::new(&audio.name)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or("wav")
+        .to_ascii_lowercase();
+    let path = std::env::temp_dir().join(format!("tensa-asr-{:016x}.{extension}", hasher.finish()));
+    if tokio::fs::try_exists(&path).await.unwrap_or(false) {
+        return Some(path);
+    }
+    tokio::fs::write(&path, &audio.bytes).await.ok()?;
+    Some(path)
+}
+
 /// Reads the server's history of transcriptions.
 pub async fn load_history() {
     match api::speech::history("asr", 40).await {
