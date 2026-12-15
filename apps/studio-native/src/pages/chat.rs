@@ -1073,6 +1073,7 @@ fn submit(draft: Signal<String>) {
 // --- The settings ------------------------------------------------------------
 
 /// What the settings dialog edits, applied on Save.
+#[derive(Clone, Copy)]
 struct SettingsDraft {
     max_tokens: Signal<String>,
     temperature: Signal<String>,
@@ -1109,6 +1110,26 @@ impl SettingsDraft {
             api_key: signal(config.api_key),
             error: signal(None),
         }
+    }
+
+    /// Puts every parameter back to its default, keeping the server and the
+    /// key, as the web Studio's reset does.
+    fn reset(&self) {
+        let defaults = dto::ChatSettings::default();
+        self.max_tokens.set(defaults.max_tokens.to_string());
+        self.temperature.set(defaults.temperature.to_string());
+        self.top_p.set(defaults.top_p.to_string());
+        self.presence_penalty
+            .set(defaults.presence_penalty.to_string());
+        self.frequency_penalty
+            .set(defaults.frequency_penalty.to_string());
+        self.effort
+            .set(Some(SharedString::from(defaults.reasoning_effort.label())));
+        self.system_prompt.set(defaults.system_prompt);
+        self.save_state.set(defaults.save_state);
+        self.json_schema.set(defaults.json_schema_enabled);
+        self.json_schema_text.set(defaults.json_schema_text);
+        self.error.set(None);
     }
 
     /// Applies the draft; a number that is not one keeps the dialog open and
@@ -1192,7 +1213,12 @@ impl SettingsDraft {
                     .flex_row()
                     .gap_3()
                     .items_start()
-                    .child(view().flex_1().child(field("Max tokens", max_tokens)))
+                    .child(
+                        view()
+                            .flex_1()
+                            .child(field("Max tokens", max_tokens))
+                            .child(token_presets(max_tokens)),
+                    )
                     .child(view().flex_1().child(field("Temperature", temperature)))
                     .child(view().flex_1().child(field("Top p", top_p))),
             )
@@ -1235,7 +1261,13 @@ impl SettingsDraft {
             ))
             .child(when(
                 move || json_schema.get(),
-                move || field("JSON schema", json_schema_text),
+                move || {
+                    view()
+                        .flex_col()
+                        .gap_1()
+                        .child(schema_presets(json_schema_text))
+                        .child(field("JSON schema", json_schema_text))
+                },
             ))
             .child(toggle_field(
                 "Save a state per reply (lets a conversation fork)",
@@ -1245,6 +1277,58 @@ impl SettingsDraft {
             .child(field("Server", server))
             .child(field("API key (stays on this device)", api_key))
     }
+}
+
+/// The 8K, 32K, 64K and 128K buttons under Max tokens.
+fn token_presets(max_tokens: Signal<String>) -> impl IntoElement {
+    view().flex_row().gap_1().mt_1().children(
+        [
+            (8_192, "8K"),
+            (32_768, "32K"),
+            (65_536, "64K"),
+            (131_072, "128K"),
+        ]
+        .into_iter()
+        .map(move |(value, label)| {
+            let current =
+                move || max_tokens.with(|text| text.trim().parse::<u32>().ok() == Some(value));
+            button()
+                .on_press(move || max_tokens.set(value.to_string()))
+                .accessibility_label(format!("Set max tokens to {label}"))
+                .px_2()
+                .py_1()
+                .rounded(px(8.0))
+                .style_when(current, |style| style.bg(theme().primary.opacity(0.15)))
+                .active(|s| s.bg(move || theme().accent))
+                .child(
+                    text(label)
+                        .text_xs()
+                        .text_color(move || theme().muted_foreground),
+                )
+        }),
+    )
+}
+
+/// The two schema presets the web Studio offers.
+fn schema_presets(json_schema_text: Signal<String>) -> impl IntoElement {
+    view()
+        .flex_row()
+        .gap_1()
+        .children(dto::SCHEMA_PRESETS.into_iter().map(|(label, schema)| {
+            button()
+                .on_press(move || json_schema_text.set(schema.to_owned()))
+                .accessibility_label(format!("Use the {label} schema"))
+                .px_2()
+                .py_1()
+                .rounded(px(8.0))
+                .bg(move || theme().accent)
+                .active(|s| s.bg(move || theme().muted))
+                .child(
+                    text(label)
+                        .text_xs()
+                        .text_color(move || theme().muted_foreground),
+                )
+        }))
 }
 
 fn settings_dialog(open: Signal<bool>) -> impl IntoElement {
@@ -1260,10 +1344,21 @@ fn settings_dialog(open: Signal<bool>) -> impl IntoElement {
         .rounded(move || theme().radius)
         .bg(move || theme().background)
         .child(
-            text("Settings")
-                .text_lg()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().foreground),
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    text("Settings")
+                        .text_lg()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().foreground),
+                )
+                .child(ghost_icon_button(
+                    IconName::Refresh,
+                    "Reset the parameters to defaults",
+                    move || draft.reset(),
+                )),
         )
         .child(scroll().flex_col().child(draft.form()))
         .child(when(

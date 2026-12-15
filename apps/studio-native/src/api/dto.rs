@@ -226,6 +226,63 @@ impl Conversation {
     }
 }
 
+/// The JSON schema a reply is asked to follow unless another is written.
+pub const DEFAULT_JSON_SCHEMA: &str = r#"{
+  "type": "object",
+  "properties": {
+    "summary": {
+      "type": "string"
+    },
+    "points": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "confidence": {
+      "type": "number"
+    }
+  },
+  "required": [
+    "summary",
+    "points",
+    "confidence"
+  ],
+  "additionalProperties": false
+}"#;
+
+/// The schema presets the web Studio offers, beside the default.
+pub const SCHEMA_PRESETS: [(&str, &str); 2] = [
+    ("Summary", DEFAULT_JSON_SCHEMA),
+    (
+        "CityInfo",
+        r#"{
+  "type": "object",
+  "properties": {
+    "city": {
+      "type": "string"
+    },
+    "country": {
+      "type": "string"
+    },
+    "population_millions": {
+      "type": "number"
+    },
+    "landmark": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "city",
+    "country",
+    "population_millions",
+    "landmark"
+  ],
+  "additionalProperties": false
+}"#,
+    ),
+];
+
 /// The settings of the Studio, per user: what the server keeps, and the key
 /// this client keeps to itself.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -264,7 +321,7 @@ impl Default for ChatSettings {
             presence_penalty: 0.0,
             frequency_penalty: 0.0,
             json_schema_enabled: false,
-            json_schema_text: String::new(),
+            json_schema_text: DEFAULT_JSON_SCHEMA.to_owned(),
             save_state: false,
         }
     }
