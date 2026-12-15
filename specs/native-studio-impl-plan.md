@@ -69,6 +69,23 @@
 | 4.4 | （待确认）`tensa studio` 子命令：定位并拉起 `tensa-studio`，不存在时提示安装 | 可选 |
 | 4.5 | fetch 上游并 rebase，按 Phase 拆分 PR | PR 描述含：零侵入说明、截图、测试命令 |
 
+## Phase 5 — 对齐 web Studio（收尾）
+
+状态：**已完成**（2026-12-15）。
+
+| # | 任务 | 说明 |
+|---|---|---|
+| 5.1 | `tensa studio` 子命令（原 4.4） | `apps/cli`：`--bin` / `TENSA_STUDIO_BIN` / 与 `tensa` 同目录 / `PATH` 定位 `tensa-studio`，传 `--server`、`--api-key`；缺失时给出构建提示。README / README.zh-CN 的 CLI 参考同步，docs 解析测试覆盖。 |
+| 5.2 | `tensa studio` 缺失提示 | `find_studio_binary` 与 `studio_missing_message` 有单测。 |
+| 5.3 | Speech 对齐 web | `/v1/audio/voices`（presets / saved / indexttsVoices）做 Voice 选择；tone 预设（11 个）填 instruct；pitch / preservePitch、CFG、steps、temperature、seed、max patches、chunk units、stream patches、autoChunk、trimSilenceVad、CFG-Zero*、IndexTTS emo / emoAlpha / topK；表单可滚动。 |
+| 5.4 | Transcribe 对齐 web | 模式：as said and as written（dual）/ one way（verbatim 或 clean）/ place a script（`/v1/audio/align`）；结果复制按钮；ASR 历史（列表、加载、删除）；metrics 兼容 snake_case 与 camelCase。 |
+| 5.5 | Chat 对齐 web | 空会话 starter prompts（4 个）；最后一条回复 Retry（`store::retry_last`）；设置补 presence / frequency penalty 与 JSON schema。 |
+| 5.6 | Video 对齐 web | prompt 预设（5 个）、fastStage2、textContextLen；表单可滚动。 |
+| 5.7 | SVG 对齐 web | 状态行显示 vision / prefill / preprocess 耗时（metrics）。 |
+| 5.8 | 录音真机验证 | `tests/microphone.rs`（ignored，本机运行，实录音频 1.00 s @ 48 kHz 单声道）+ `Microphone.test.tsx`（macOS host：Record → Stop → 进入转写）。Record 按钮的 accessibility label 现随状态变化。 |
+
+测试：`cargo nextest run` 75 passed（1 ignored 为真机录音用例）。
+
 ## 暂不纳入
 
 - iOS / Android / Web 目标；Windows/Linux 的视觉打磨；自动更新（`nsh/updater`）；i18n。

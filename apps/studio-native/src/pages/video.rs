@@ -30,29 +30,74 @@ pub fn video_page() -> impl IntoElement {
 }
 
 fn form() -> impl IntoElement {
+    view().w(px(340.0)).flex_col().min_h_0().child(
+        scroll().flex_1().child(
+            view()
+                .flex_col()
+                .gap_3()
+                .p_4()
+                .rounded(move || theme().radius)
+                .bg(move || theme().card)
+                .border_1()
+                .border_color(move || theme().border)
+                .child(
+                    text("Make a video")
+                        .text_lg()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().foreground),
+                )
+                .child(preset_choice())
+                .child(bound_area(
+                    video::video,
+                    "What it shows",
+                    110.0,
+                    |state| state.prompt.clone(),
+                    |state, value| state.prompt = value,
+                ))
+                .child(quality_choice())
+                .child(knobs())
+                .child(frame_row("First frame", true))
+                .child(frame_row("Last frame", false))
+                .child(toggle_field(
+                    "Loop the first frame",
+                    || video::video().with(|state| state.loop_image),
+                    |on| video::update(move |state| state.loop_image = on),
+                ))
+                .child(when(
+                    move || video::video().with(|state| state.error.is_some()),
+                    || {
+                        text(move || {
+                            video::video().with(|state| state.error.clone().unwrap_or_default())
+                        })
+                        .text_xs()
+                        .text_color(move || theme().destructive)
+                    },
+                ))
+                .child(job_progress(
+                    move || video::video().with(|state| state.job.clone()),
+                    300.0,
+                ))
+                .child(
+                    when(
+                        move || video::video().with(VideoState::busy),
+                        || secondary_button("Cancel", video::cancel).into_element(),
+                    )
+                    .otherwise(|| {
+                        primary_button("Generate", || {
+                            let _ = video::generate();
+                        })
+                        .into_element()
+                    }),
+                ),
+        ),
+    )
+}
+/// The rendering knobs: frames, rate and seed; the stages; sound; the prompt
+/// the model reads.
+fn knobs() -> impl IntoElement {
     view()
-        .w(px(340.0))
         .flex_col()
         .gap_3()
-        .p_4()
-        .rounded(move || theme().radius)
-        .bg(move || theme().card)
-        .border_1()
-        .border_color(move || theme().border)
-        .child(
-            text("Make a video")
-                .text_lg()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().foreground),
-        )
-        .child(bound_area(
-            video::video,
-            "What it shows",
-            110.0,
-            |state| state.prompt.clone(),
-            |state, value| state.prompt = value,
-        ))
-        .child(quality_choice())
         .child(
             view()
                 .flex_row()
@@ -83,41 +128,21 @@ fn form() -> impl IntoElement {
             |on| video::update(move |state| state.two_stage = on),
         ))
         .child(toggle_field(
+            "Fast second stage",
+            || video::video().with(|state| state.fast_stage2),
+            |on| video::update(move |state| state.fast_stage2 = on),
+        ))
+        .child(bound_field(
+            video::video,
+            "Prompt length read",
+            |state| state.text_context_len.clone(),
+            |state, value| state.text_context_len = value,
+        ))
+        .child(toggle_field(
             "Sound",
             || video::video().with(|state| state.enable_audio),
             |on| video::update(move |state| state.enable_audio = on),
         ))
-        .child(frame_row("First frame", true))
-        .child(frame_row("Last frame", false))
-        .child(toggle_field(
-            "Loop the first frame",
-            || video::video().with(|state| state.loop_image),
-            |on| video::update(move |state| state.loop_image = on),
-        ))
-        .child(when(
-            move || video::video().with(|state| state.error.is_some()),
-            || {
-                text(move || video::video().with(|state| state.error.clone().unwrap_or_default()))
-                    .text_xs()
-                    .text_color(move || theme().destructive)
-            },
-        ))
-        .child(job_progress(
-            move || video::video().with(|state| state.job.clone()),
-            300.0,
-        ))
-        .child(
-            when(
-                move || video::video().with(VideoState::busy),
-                || secondary_button("Cancel", video::cancel).into_element(),
-            )
-            .otherwise(|| {
-                primary_button("Generate", || {
-                    let _ = video::generate();
-                })
-                .into_element()
-            }),
-        )
 }
 
 fn quality_choice() -> impl IntoElement {
@@ -144,6 +169,28 @@ fn quality_choice() -> impl IntoElement {
                 .find(|quality| quality.label() == picked.as_str())
             {
                 video::update(move |state| state.quality = quality);
+            }
+        },
+    )
+}
+
+/// A prompt preset to start a clip from: picking one fills the prompt.
+fn preset_choice() -> impl IntoElement {
+    choice_field(
+        "Preset",
+        move || None,
+        video::PROMPT_PRESETS
+            .iter()
+            .map(|(label, _)| (SharedString::from(*label), SharedString::from(*label)))
+            .collect(),
+        "none: write it yourself",
+        |picked: &SharedString| {
+            if let Some((_, prompt)) = video::PROMPT_PRESETS
+                .iter()
+                .find(|(label, _)| *label == picked.as_str())
+            {
+                let prompt = (*prompt).to_owned();
+                video::update(move |state| state.prompt = prompt);
             }
         },
     )

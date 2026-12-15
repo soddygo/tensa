@@ -1152,12 +1152,93 @@ pub fn send_in(conversation_id: &str, text: &str) -> bool {
     let Some(options) = options else {
         return false;
     };
+    start_reply(conversation_id, &reply.id, &history, mode, &options)
+}
+
+/// Retries the last reply of `conversation_id`: drops the trailing reply (and
+/// the state it was built on) and asks again from the messages that remain.
+/// `false` when there is nothing to retry or a reply streams already.
+#[must_use]
+pub fn retry_last(conversation_id: &str) -> bool {
+    let prepared = chat().with(|chat| {
+        if chat.streaming.iter().any(|id| id == conversation_id) {
+            return None;
+        }
+        let conversation = chat
+            .conversations
+            .iter()
+            .find(|conversation| conversation.id == conversation_id)?;
+        if !conversation
+            .messages
+            .last()
+            .is_some_and(|message| message.role == Role::Assistant)
+        {
+            return None;
+        }
+        let reply = ChatMessage::new(api::dto::make_id("msg"), Role::Assistant, "");
+        Some((reply, conversation.api_mode))
+    });
+    let Some((reply, mode)) = prepared else {
+        return false;
+    };
+    let history = chat().with(|chat| {
+        chat.conversations
+            .iter()
+            .find(|conversation| conversation.id == conversation_id)
+            .map_or_else(Vec::new, |conversation| {
+                let mut messages = conversation.messages.clone();
+                messages.pop();
+                messages
+                    .into_iter()
+                    .filter(|message| message.error.is_none())
+                    .filter(|message| {
+                        message.role == Role::User
+                            || !message.content.is_empty()
+                            || !message.reasoning.is_empty()
+                    })
+                    .collect::<Vec<_>>()
+            })
+    });
+    if history.is_empty() {
+        return false;
+    }
+    chat().update(|chat| {
+        edit_conversation(chat, conversation_id, |conversation| {
+            conversation.messages.pop();
+            conversation.messages.push(reply.clone());
+            conversation.active_state_id = None;
+            conversation.state_encoded_message_count = None;
+            conversation.updated_at = api::dto::unix_millis().cast_signed();
+        });
+    });
+    let options = chat().with(|chat| {
+        let settings = settings().get_untracked();
+        chat.conversations
+            .iter()
+            .find(|conversation| conversation.id == conversation_id)
+            .map(|conversation| RequestOptions::new(conversation, &settings, false))
+    });
+    let Some(options) = options else {
+        return false;
+    };
+    start_reply(conversation_id, &reply.id, &history, mode, &options)
+}
+
+/// Streams a reply into `conversation_id` from `history`, as the messages it
+/// is made of and the state its last reply was built on say.
+fn start_reply(
+    conversation_id: &str,
+    reply_id: &str,
+    history: &[ChatMessage],
+    mode: ApiMode,
+    options: &RequestOptions,
+) -> bool {
     let request = stream::build_request(
         mode,
         &url(stream::path(mode)),
         auth_headers(),
-        &history,
-        &options,
+        history,
+        options,
     );
     chat().update(|chat| chat.streaming.push(conversation_id.to_owned()));
     let handed_over = global::<Replies>().with(|replies| {
@@ -1165,7 +1246,7 @@ pub fn send_in(conversation_id: &str, text: &str) -> bool {
             tx.send(Job {
                 source: api::event_source(),
                 conversation_id: conversation_id.to_owned(),
-                reply_id: reply.id.clone(),
+                reply_id: reply_id.to_owned(),
                 mode,
                 request,
             })
@@ -1175,7 +1256,7 @@ pub fn send_in(conversation_id: &str, text: &str) -> bool {
     if !handed_over {
         fail(
             conversation_id,
-            &reply.id,
+            reply_id,
             "No reply runner: the root did not start one.".to_owned(),
         );
         return false;

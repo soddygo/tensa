@@ -87,18 +87,21 @@ Phases 0–3 of `specs/native-studio-impl-plan.md`:
 
 - **Shell**: the rail of tabs, the telemetry bar (device, memory, models,
   jobs, stream state) and the user menu; light and dark.
-- **Chat**: conversations kept on the server (new, rename, delete), several
-  users, the settings, a model alias and a protocol per conversation
+- **Chat**: conversations kept on the server (new, rename, delete), starter
+  prompts, retry of the last reply, several users, the settings (the
+  penalties and a JSON schema too), a model alias and a protocol per conversation
   (Anthropic messages, OpenAI chat completions or OpenAI responses), replies
   streamed as Markdown with a thinking block, automatic continuation, copy
   and fork; an HTML or SVG block in a reply can be previewed (a web view for
   HTML, the SVG engine for drawings).
-- **Speech**: VoxCPM or IndexTTS, a voice, how to say it, a reference clip,
-  the clip played by NSH's `AudioPlayer` as the server streams it, saved as a
-  WAV, and the server's history.
+- **Speech**: VoxCPM or IndexTTS; the voice chosen from the server's presets,
+  cloned voices or IndexTTS voices; the tone presets, pitch, CFG, steps and
+  the rest of the advanced knobs; a reference clip; the clip played by NSH's
+  `AudioPlayer` as the server streams it, saved as a WAV, and the history.
 - **Transcribe**: an audio file picked or the microphone recorded here
-  (`cpal`, a WAV written by hand), what was said with the words' times and
-  the cost, or both as said and as written.
+  (`cpal`, a WAV written by hand); the audio read as said and as written, one
+  way (verbatim or clean), or a reference script placed on the words; the
+  words' times and cost; copy; the server's history to load back or delete.
 - **Music**: presets, lyrics, length, tempo, seed, mode; the job followed
   through `/v1/jobs/{id}/events`; the song played, saved to the library and
   deleted from it.

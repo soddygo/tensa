@@ -279,6 +279,12 @@ pub struct VideoRequest {
     /// Whether the second stage runs separately, when the quality allows it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub two_stage: Option<bool>,
+    /// Whether the second stage uses fewer steps (the web Studio's default).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fast_stage2: Option<bool>,
+    /// How many characters of the prompt the model reads.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_context_len: Option<usize>,
     /// Whether the clip carries sound.
     pub enable_audio: bool,
     /// The first frame to start from (image-to-video), as a data URL.

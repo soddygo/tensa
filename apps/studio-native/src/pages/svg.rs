@@ -194,6 +194,22 @@ fn status_line() -> impl IntoElement {
             .text_xs()
             .text_color(move || theme().muted_foreground),
         )
+        .child(
+            text(move || {
+                svg::svg().with(|state| {
+                    state.vision.map_or_else(String::new, |vision| {
+                        format!(
+                            "vision {:.2} s · prefill {:.2} s · preprocess {:.2} s",
+                            vision.vision_ms / 1000.0,
+                            vision.prefill_ms / 1000.0,
+                            vision.preprocess_ms / 1000.0
+                        )
+                    })
+                })
+            })
+            .text_xs()
+            .text_color(move || theme().muted_foreground),
+        )
         .child(when(
             move || svg::svg().with(|state| state.error.is_some()),
             || {

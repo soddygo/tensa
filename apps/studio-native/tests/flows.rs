@@ -706,3 +706,28 @@ fn the_speech_voice_choice_lists_the_servers_voices() {
     app.press("role:option[Preset · Narrator]").unwrap();
     app.wait_for("text:Preset · Narrator").unwrap();
 }
+
+#[test]
+fn a_starter_prompt_sends_and_the_last_reply_is_retried() {
+    let mut app = start(vec![
+        reply_lines("First answer", true),
+        reply_lines("Second answer", true),
+    ]);
+    // The empty conversation offers the Studio's starters; one sends its prompt.
+    app.wait_for("label:Write safe Rust").unwrap();
+    app.press("label:Write safe Rust").unwrap();
+    app.wait_until("the first reply", WAIT, |screen| {
+        screen.shows("First answer")
+    })
+    .unwrap();
+    app.wait_until("a reply to retry", WAIT, |screen| {
+        screen.matches("label:Retry the reply").unwrap()
+    })
+    .unwrap();
+    app.press("label:Retry the reply").unwrap();
+    app.wait_until("the retried reply", WAIT, |screen| {
+        screen.shows("Second answer")
+    })
+    .unwrap();
+    assert!(!app.screen().shows("First answer"));
+}

@@ -2,7 +2,7 @@
 //! streaming in as Markdown, the composer, and the settings. Return sends;
 //! Shift+Return adds a line.
 
-use std::time::Duration;
+use std::{rc::Rc, time::Duration};
 
 use nsh_base::{
     MarkdownOptions, TextViewCodeAction, alert_dialog, button, dialog, text_view, theme,
@@ -335,16 +335,76 @@ fn no_conversation() -> impl IntoElement {
         .child(primary_button("New conversation", store::new_conversation))
 }
 
+/// What to start with: a label and the prompt it sends (the web Studio's
+/// starters).
+const STARTER_PROMPTS: [(&str, &str); 4] = [
+    (
+        "Write safe Rust",
+        "Write a lock-free SPSC ring buffer in safe Rust with clear doc comments and a unit test.",
+    ),
+    (
+        "Step-by-step reasoning",
+        "A snail climbs 3m up a 10m well each day and slides down 2m each night. On which day \
+         does it reach the top? Explain clearly.",
+    ),
+    (
+        "Architecture analysis",
+        "Compare DeltaNet linear attention vs sparse QSA attention for 128K context inference on \
+         Apple Silicon unified memory.",
+    ),
+    (
+        "Protocol comparison",
+        "Compare Anthropic Messages API, OpenAI Chat Completions, and OpenAI Responses API in a \
+         concise Markdown table.",
+    ),
+];
+
 fn empty_conversation() -> impl IntoElement {
     view()
-        .flex_1()
+        .flex_col()
+        .gap_4()
         .items_center()
-        .justify_center()
-        .py_16()
+        .py_12()
         .child(
             text("Message the model. Return sends; Shift+Return adds a line.")
                 .text_sm()
                 .text_color(move || theme().muted_foreground),
+        )
+        .child(
+            view()
+                .flex_col()
+                .gap_2()
+                .w(px(640.0))
+                .children(STARTER_PROMPTS.map(|(label, prompt)| {
+                    button()
+                        .on_press(move || {
+                            let _ = store::send(prompt);
+                        })
+                        .accessibility_label(label)
+                        .flex_col()
+                        .items_start()
+                        .gap_1()
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(12.0))
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .bg(move || theme().card)
+                        .hover(|s| s.border_color(move || theme().primary))
+                        .child(
+                            text(label)
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || theme().foreground),
+                        )
+                        .child(
+                            text(prompt)
+                                .text_xs()
+                                .number_of_lines(2)
+                                .text_color(move || theme().muted_foreground),
+                        )
+                })),
         )
 }
 
@@ -858,6 +918,15 @@ fn actions(
     streaming: impl Fn() -> bool + 'static,
 ) -> impl IntoElement {
     let copied = signal(false);
+    let streaming = Rc::new(streaming);
+    let is_last = move || {
+        let id = message.with(|message| message.as_ref().map(|message| message.id.clone()));
+        chat().with(|chat| {
+            active_conversation(chat)
+                .and_then(|conversation| conversation.messages.last())
+                .is_some_and(|last| Some(&last.id) == id.as_ref())
+        })
+    };
     view()
         .flex_row()
         .items_center()
@@ -881,6 +950,20 @@ fn actions(
                 .text_xs()
                 .text_color(move || theme().muted_foreground)
         }))
+        .child({
+            let streaming = streaming.clone();
+            when(
+                move || is_last() && !streaming(),
+                move || {
+                    ghost_row_button(IconName::Refresh, "Retry the reply", move || {
+                        let conversation_id = chat().with(|chat| chat.active.clone());
+                        if let Some(conversation_id) = conversation_id {
+                            let _ = store::retry_last(&conversation_id);
+                        }
+                    })
+                },
+            )
+        })
         .child(when(
             move || !streaming(),
             move || {
@@ -979,9 +1062,13 @@ struct SettingsDraft {
     max_tokens: Signal<String>,
     temperature: Signal<String>,
     top_p: Signal<String>,
+    presence_penalty: Signal<String>,
+    frequency_penalty: Signal<String>,
     effort: Signal<Option<SharedString>>,
     system_prompt: Signal<String>,
     save_state: Signal<bool>,
+    json_schema: Signal<bool>,
+    json_schema_text: Signal<String>,
     server: Signal<String>,
     api_key: Signal<String>,
     error: Signal<Option<String>>,
@@ -996,9 +1083,13 @@ impl SettingsDraft {
             max_tokens: signal(settings.max_tokens.to_string()),
             temperature: signal(settings.temperature.to_string()),
             top_p: signal(settings.top_p.to_string()),
+            presence_penalty: signal(settings.presence_penalty.to_string()),
+            frequency_penalty: signal(settings.frequency_penalty.to_string()),
             effort: signal(Some(SharedString::from(settings.reasoning_effort.label()))),
             system_prompt: signal(settings.system_prompt),
             save_state: signal(settings.save_state),
+            json_schema: signal(settings.json_schema_enabled),
+            json_schema_text: signal(settings.json_schema_text),
             server: signal(config.base_url),
             api_key: signal(config.api_key),
             error: signal(None),
@@ -1012,12 +1103,31 @@ impl SettingsDraft {
             self.max_tokens.get_untracked().trim().parse::<u32>(),
             self.temperature.get_untracked().trim().parse::<f64>(),
             self.top_p.get_untracked().trim().parse::<f64>(),
+            self.presence_penalty.get_untracked().trim().parse::<f64>(),
+            self.frequency_penalty.get_untracked().trim().parse::<f64>(),
         );
-        let (Ok(max_tokens), Ok(temperature), Ok(top_p)) = parsed else {
+        let (
+            Ok(max_tokens),
+            Ok(temperature),
+            Ok(top_p),
+            Ok(presence_penalty),
+            Ok(frequency_penalty),
+        ) = parsed
+        else {
             return Err(
-                "Max tokens is a whole number; temperature and top p are numbers.".to_owned(),
+                "Max tokens is a whole number; the temperature, top p and the penalties are \
+                 numbers."
+                    .to_owned(),
             );
         };
+        let json_schema = self.json_schema.get_untracked();
+        let json_schema_text = self.json_schema_text.get_untracked();
+        if json_schema
+            && !json_schema_text.trim().is_empty()
+            && serde_json::from_str::<serde_json::Value>(&json_schema_text).is_err()
+        {
+            return Err("The JSON schema is not valid JSON.".to_owned());
+        }
         let effort = self
             .effort
             .get_untracked()
@@ -1033,9 +1143,13 @@ impl SettingsDraft {
             settings.max_tokens = max_tokens;
             settings.temperature = temperature;
             settings.top_p = top_p;
+            settings.presence_penalty = presence_penalty;
+            settings.frequency_penalty = frequency_penalty;
             settings.reasoning_effort = effort;
             settings.system_prompt = system_prompt;
             settings.save_state = save_state;
+            settings.json_schema_enabled = json_schema;
+            settings.json_schema_text = json_schema_text;
         });
         store::set_server(&self.server.get_untracked(), &self.api_key.get_untracked());
         Ok(())
@@ -1051,6 +1165,10 @@ impl SettingsDraft {
         let max_tokens = self.max_tokens;
         let temperature = self.temperature;
         let top_p = self.top_p;
+        let presence_penalty = self.presence_penalty;
+        let frequency_penalty = self.frequency_penalty;
+        let json_schema = self.json_schema;
+        let json_schema_text = self.json_schema_text;
         view()
             .flex_col()
             .gap_3()
@@ -1078,7 +1196,32 @@ impl SettingsDraft {
                 "Reasoning",
                 move |picked: &SharedString| effort.set(Some(picked.clone())),
             ))
+            .child(
+                view()
+                    .flex_row()
+                    .gap_3()
+                    .items_start()
+                    .child(
+                        view()
+                            .flex_1()
+                            .child(field("Presence penalty", presence_penalty)),
+                    )
+                    .child(
+                        view()
+                            .flex_1()
+                            .child(field("Frequency penalty", frequency_penalty)),
+                    ),
+            )
             .child(field("System prompt", system_prompt))
+            .child(toggle_field(
+                "Ask for a JSON schema (the reply follows it)",
+                move || json_schema.get(),
+                move |next| json_schema.set(next),
+            ))
+            .child(when(
+                move || json_schema.get(),
+                move || field("JSON schema", json_schema_text),
+            ))
             .child(toggle_field(
                 "Save a state per reply (lets a conversation fork)",
                 move || save_state.get(),

@@ -59,6 +59,8 @@ pub enum IconName {
     Download,
     /// An arrow up out of a tray.
     Upload,
+    /// Circular arrows: retry.
+    Refresh,
 }
 
 nsh_core::static_reactive!(IconName: IconName);
@@ -247,7 +249,8 @@ impl IconName {
             | IconName::Play
             | IconName::Pause
             | IconName::Download
-            | IconName::Upload => self.draw_tools(painter),
+            | IconName::Upload
+            | IconName::Refresh => self.draw_tools(painter),
         }
     }
 }
@@ -399,6 +402,13 @@ impl IconName {
                 line(painter, &[12.0, 15.0, 12.0, 3.0]),
                 &[7.0, 8.0, 12.0, 3.0, 17.0, 8.0],
             )),
+            IconName::Refresh => {
+                let painter = painter
+                    .begin_path()
+                    .arc(12.0, 12.0, 8.0, -0.7, 4.3)
+                    .stroke();
+                line(painter, &[20.0, 3.5, 20.0, 8.0, 15.5, 8.0])
+            }
             IconName::AudioLines
             | IconName::Mic
             | IconName::Music

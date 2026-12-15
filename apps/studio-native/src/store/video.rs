@@ -16,6 +16,33 @@ use crate::{
     store::media as runner,
 };
 
+/// The prompts the Studio offers to start a clip from, as `(label, prompt)`.
+pub const PROMPT_PRESETS: [(&str, &str); 5] = [
+    (
+        "Neon Rain Alley",
+        "Slow dolly shot through a rain-slicked Tokyo alley at night, warm paper lanterns and \
+         cyan neon reflections rippling on wet asphalt, gentle steady rainfall and distant city \
+         murmur.",
+    ),
+    (
+        "Macro Espresso",
+        "Macro shot of espresso pouring into a ceramic cup, crema swirling in golden light, soft \
+         steam rising.",
+    ),
+    (
+        "Stormy Lighthouse",
+        "Stormy sea at dusk with a lighthouse beam sweeping over crashing waves, dramatic clouds.",
+    ),
+    (
+        "Morning Bamboo",
+        "Morning light filtering through a bamboo forest, a gentle breeze moving the leaves.",
+    ),
+    (
+        "Orbital Sunrise",
+        "Sunrise over the curve of the Earth seen from low orbit, thin blue atmosphere glowing.",
+    ),
+];
+
 /// A frame picked on this device, as the request takes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PickedFrame {
@@ -43,6 +70,7 @@ impl MadeVideo {
 }
 
 /// The Video page.
+#[allow(clippy::struct_excessive_bools)] // a form of switches: the switches themselves
 #[derive(Debug, Clone, PartialEq)]
 pub struct VideoState {
     /// What the clip shows, in words.
@@ -57,6 +85,10 @@ pub struct VideoState {
     pub seed: String,
     /// Whether the second stage runs separately.
     pub two_stage: bool,
+    /// Whether the second stage uses fewer steps.
+    pub fast_stage2: bool,
+    /// How many characters of the prompt the model reads, as typed.
+    pub text_context_len: String,
     /// Whether the clip carries sound.
     pub enable_audio: bool,
     /// The first frame to start from (image-to-video).
@@ -82,6 +114,8 @@ impl Default for VideoState {
             frame_rate: "24".to_owned(),
             seed: "10".to_owned(),
             two_stage: true,
+            fast_stage2: true,
+            text_context_len: "256".to_owned(),
             enable_audio: true,
             first_frame: None,
             last_frame: None,
@@ -192,6 +226,8 @@ pub fn generate() -> bool {
             frame_rate: state.frame_rate.trim().parse::<f32>().unwrap_or(24.0),
             seed: state.seed.trim().parse::<u64>().unwrap_or(10),
             two_stage: Some(state.two_stage),
+            fast_stage2: Some(state.fast_stage2),
+            text_context_len: state.text_context_len.trim().parse::<usize>().ok(),
             enable_audio: state.enable_audio,
             image: state
                 .first_frame
