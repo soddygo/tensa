@@ -512,15 +512,39 @@ pub struct ForkResponse {
     pub forked_state_ids: Vec<String>,
 }
 
+/// One saved state, as `GET /v1/state` lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct StateHandle {
+    /// Its id (`state-…`).
+    pub state_id: String,
+    /// How many tokens the state holds.
+    pub tokens: usize,
+    /// How long ago it was saved, in seconds.
+    pub age_secs: u64,
+}
+
 /// `GET /v1/state`: the saved states.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct StateListResponse {
     /// The states.
     #[serde(default)]
-    pub states: Vec<serde_json::Value>,
+    pub states: Vec<StateHandle>,
     /// The states, as an older server named them.
     #[serde(default)]
-    pub data: Vec<serde_json::Value>,
+    pub data: Vec<StateHandle>,
+}
+
+impl StateListResponse {
+    /// The states, as either name holds them.
+    #[must_use]
+    pub fn list(self) -> Vec<StateHandle> {
+        if self.states.is_empty() {
+            self.data
+        } else {
+            self.states
+        }
+    }
 }
 
 /// `GET /v1/runtime/status`.

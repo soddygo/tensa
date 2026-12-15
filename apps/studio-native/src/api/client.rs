@@ -10,8 +10,8 @@ use serde::{Serialize, de::DeserializeOwned};
 use super::dto::{
     ChatSettings, Conversation, ConversationsResponse, CreateUserRequest, ForkResponse, Health,
     JobRecord, JobsResponse, LoadModelRequest, ModelAliasInfo, ModelSnapshot, ModelsResponse,
-    RuntimeModelsResponse, RuntimeStatus, SettingsResponse, StateListResponse, StudioUser,
-    UnloadModelRequest, UpdateUserRequest, UserResponse, UsersResponse,
+    RuntimeModelsResponse, RuntimeStatus, SettingsResponse, StateHandle, StateListResponse,
+    StudioUser, UnloadModelRequest, UpdateUserRequest, UserResponse, UsersResponse,
 };
 use crate::store;
 
@@ -287,7 +287,32 @@ pub async fn fork_state(state_id: &str) -> ApiResult<String> {
 pub async fn state_count() -> ApiResult<usize> {
     get::<StateListResponse>("/v1/state")
         .await
-        .map(|response| response.states.len().max(response.data.len()))
+        .map(|response| response.list().len())
+}
+
+/// `GET /v1/state`: the saved states, with their sizes.
+///
+/// # Errors
+///
+/// As [`health`].
+pub async fn states() -> ApiResult<Vec<StateHandle>> {
+    get::<StateListResponse>("/v1/state")
+        .await
+        .map(StateListResponse::list)
+}
+
+/// `DELETE /v1/state/{id}`: frees a saved state.
+///
+/// # Errors
+///
+/// As [`health`].
+pub async fn delete_state(id: &str) -> ApiResult<()> {
+    write_ok(
+        "DELETE",
+        &format!("/v1/state/{}", super::encode_path(id)),
+        "",
+    )
+    .await
 }
 
 /// `GET /v1/runtime/status`.

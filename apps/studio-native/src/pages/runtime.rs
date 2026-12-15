@@ -6,9 +6,13 @@ use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 
 use crate::{
-    api::dto::{JobState, ModelState, format_bytes},
+    api::dto::{JobState, ModelState, StateHandle, format_bytes},
     store::{self, active_job_count, info, jobs, runtime},
-    ui::parts::{Tone, bar, pill},
+    ui::{
+        controls::ghost_row_button,
+        icons::IconName,
+        parts::{Tone, bar, pill},
+    },
 };
 
 /// The page.
@@ -27,6 +31,7 @@ pub fn runtime_page() -> impl IntoElement {
                 )
                 .child(status_card())
                 .child(models_section())
+                .child(states_section())
                 .child(jobs_section()),
         ),
     )
@@ -272,9 +277,16 @@ fn model_row(id: ReadSignal<String>) -> impl IntoElement {
         .child(when(
             move || matches!(state(), Some(ModelState::Unloaded)),
             move || {
-                primary_button("Load", move || {
-                    store::load_model(&id.get_untracked(), false);
-                })
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(primary_button("Load", move || {
+                        store::load_model(&id.get_untracked(), false);
+                    }))
+                    .child(secondary_button("Load and pin", move || {
+                        store::load_model(&id.get_untracked(), true);
+                    }))
             },
         ))
         .child(when(
@@ -283,6 +295,99 @@ fn model_row(id: ReadSignal<String>) -> impl IntoElement {
                 secondary_button("Unload", move || {
                     store::unload_model(Some(&id.get_untracked()));
                 })
+            },
+        ))
+}
+
+/// The saved states the server keeps in its pool, each freeable.
+fn states_section() -> impl IntoElement {
+    view()
+        .flex_col()
+        .gap_2()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    text("Saved states")
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().foreground),
+                )
+                .child(
+                    text(move || format!("{} kept", info().with(|info| info.states.len())))
+                        .text_xs()
+                        .text_color(move || theme().muted_foreground),
+                ),
+        )
+        .child(when(
+            move || info().with(|info| info.states.is_empty()),
+            || {
+                text("No saved states: a reply with \"Save a state per reply\" on keeps one.")
+                    .text_xs()
+                    .text_color(move || theme().muted_foreground)
+            },
+        ))
+        .child(view().flex_col().gap_1().child(each(
+            || {
+                info().with(|info| {
+                    info.states
+                        .iter()
+                        .map(|state| state.state_id.clone())
+                        .collect::<Vec<_>>()
+                })
+            },
+            Clone::clone,
+            |id, _| state_row(id),
+        )))
+}
+
+fn state_row(id: ReadSignal<String>) -> impl IntoElement {
+    let handle = move || {
+        info().with(|info| {
+            info.states
+                .iter()
+                .find(|state| state.state_id == id.get())
+                .cloned()
+        })
+    };
+    view()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .px_2()
+        .py_1p5()
+        .rounded(move || theme().radius)
+        .border_1()
+        .border_color(move || theme().border)
+        .child(
+            text(move || id.get())
+                .text_xs()
+                .text_color(move || theme().foreground),
+        )
+        .child(
+            text(move || {
+                handle().map_or_else(String::new, |state: StateHandle| {
+                    format!("{} tok", state.tokens)
+                })
+            })
+            .text_xs()
+            .text_color(move || theme().muted_foreground),
+        )
+        .child(
+            text(move || {
+                handle().map_or_else(String::new, |state| format!("{} s old", state.age_secs))
+            })
+            .text_xs()
+            .text_color(move || theme().muted_foreground),
+        )
+        .child(view().flex_1())
+        .child(ghost_row_button(
+            IconName::Trash,
+            "Free the state",
+            move || {
+                store::delete_state(&id.get_untracked());
             },
         ))
 }

@@ -40,7 +40,8 @@ use crate::api::{
     self,
     dto::{
         ApiMode, ChatMessage, ChatSettings, Conversation, Health, JobRecord, ModelAliasInfo,
-        ModelSnapshot, ModelState, Role, RuntimeEventPayload, RuntimeSnapshot, StudioUser,
+        ModelSnapshot, ModelState, Role, RuntimeEventPayload, RuntimeSnapshot, StateHandle,
+        StudioUser,
     },
     sse::{SharedEventSource, SseEvent, StreamRequest},
     stream::{self, RequestOptions, StreamEvent, is_truncated},
@@ -535,6 +536,16 @@ pub struct ServerInfo {
     pub health: Option<Health>,
     /// How many saved states the server keeps, once read.
     pub state_count: Option<usize>,
+    /// The saved states themselves, once read.
+    pub states: Vec<StateHandle>,
+}
+
+impl ServerInfo {
+    /// The saved states, newest first.
+    #[must_use]
+    pub fn saved_states(&self) -> &[StateHandle] {
+        &self.states
+    }
 }
 
 /// The server info.
@@ -668,6 +679,23 @@ pub fn unload_model(model_id: Option<&str>) {
     });
 }
 
+/// Frees a saved state on the server, and reads the states again.
+pub fn delete_state(state_id: &str) {
+    let state_id = state_id.to_owned();
+    spawn(async move {
+        match api::client::delete_state(&state_id).await {
+            Ok(()) => match api::client::states().await {
+                Ok(states) => info().update(|info| {
+                    info.state_count = Some(states.len());
+                    info.states = states;
+                }),
+                Err(error) => log::debug!("states: {error}"),
+            },
+            Err(error) => raise_notice(format!("Could not free the state: {error}")),
+        }
+    });
+}
+
 /// Cancels a job.
 pub fn cancel_job(job_id: &str) {
     let job_id = job_id.to_owned();
@@ -785,12 +813,15 @@ fn watch_info() -> Spawned<()> {
     spawn(async move {
         loop {
             let health = api::client::health().await.ok();
-            let states = api::client::state_count().await.ok();
+            let states = api::client::states().await.ok();
             info().update(|info| {
                 if health.is_some() {
                     info.health = health;
                 }
-                info.state_count = states;
+                if let Some(states) = states {
+                    info.state_count = Some(states.len());
+                    info.states = states;
+                }
             });
             timer(Duration::from_secs(10)).await;
         }

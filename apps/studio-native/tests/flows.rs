@@ -861,3 +861,16 @@ fn a_dual_transcript_lists_the_words_the_two_texts_differ_by() {
     })
     .unwrap();
 }
+
+#[test]
+fn the_runtime_page_lists_the_saved_states() {
+    let states = ok(r#"{"states":[{"stateId":"state-abc","tokens":128,"ageSecs":42}]}"#);
+    let mut app = start_with(vec![], vec![("GET http://127.0.0.1:8420/v1/state", states)]);
+    app.press("role:button[Runtime]").unwrap();
+    app.wait_for("text:Saved states").unwrap();
+    app.wait_for("text:state-abc").unwrap();
+    app.wait_until("the state's size", WAIT, |screen| {
+        shows_containing_screen(screen, "128 tok")
+    })
+    .unwrap();
+}
