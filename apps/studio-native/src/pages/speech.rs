@@ -73,7 +73,21 @@ fn form() -> impl IntoElement {
                     |state| state.text.clone(),
                     |state, value| state.text = value,
                 ))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(secondary_button("Preview chunks", speech::preview_chunks))
+                        .child(view().flex_1().child(chunk_line())),
+                )
                 .child(reference_audio())
+                .child(save_voice_row())
+                .child(toggle_field(
+                    "Stream while it is made",
+                    || speech::speech().with(|state| state.stream),
+                    |on| speech::update(move |state| state.stream = on),
+                ))
                 .child(toggle_field(
                     "Advanced",
                     || speech::speech().with(|state| state.advanced),
@@ -99,9 +113,15 @@ fn form() -> impl IntoElement {
                 .child(when(
                     move || speech::speech().with(|state| state.busy),
                     || {
-                        text("Synthesizing… the first clip loads the model first.")
-                            .text_xs()
-                            .text_color(move || theme().muted_foreground)
+                        text(move || {
+                            if speech::speech().with(|state| state.streaming) {
+                                "Streaming the audio as it is made…"
+                            } else {
+                                "Synthesizing… the first clip loads the model first."
+                            }
+                        })
+                        .text_xs()
+                        .text_color(move || theme().muted_foreground)
                     },
                 )),
         ),
@@ -178,20 +198,25 @@ fn voice_choice() -> impl IntoElement {
         let list = speech::voices().get();
         let items = voice_items(engine, &list);
         let shown = items.clone();
-        choice(
-            move || {
-                let current = speech::speech().with(|state| state.voice.value());
-                shown
-                    .iter()
-                    .find(|(value, _)| value.as_str() == current)
-                    .map(|(_, title)| title.clone())
-            },
-            items,
-            "Default voice",
-            "Voice",
-            |picked: &SharedString| speech::pick_voice(picked.as_str()),
-        )
-        .into_element()
+        view()
+            .flex_row()
+            .items_end()
+            .gap_2()
+            .child(view().flex_1().child(choice(
+                move || {
+                    let current = speech::speech().with(|state| state.voice.value());
+                    shown
+                        .iter()
+                        .find(|(value, _)| value.as_str() == current)
+                        .map(|(_, title)| title.clone())
+                },
+                items,
+                "Default voice",
+                "Voice",
+                |picked: &SharedString| speech::pick_voice(picked.as_str()),
+            )))
+            .child(delete_voice_button())
+            .into_element()
     })
 }
 
@@ -432,6 +457,74 @@ fn reference_audio() -> impl IntoElement {
                 })
             },
         ))
+}
+
+/// Saves the reference clip as a voice: a name and a button, once a clip is
+/// picked.
+fn save_voice_row() -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_end()
+        .gap_2()
+        .child(view().flex_1().child(bound_field(
+            speech::speech,
+            "Save it as a voice",
+            |state| state.save_name.clone(),
+            |state, value| state.save_name = value,
+        )))
+        .child(when(
+            move || {
+                speech::speech()
+                    .with(|state| state.ref_audio.is_some() && !state.save_name.trim().is_empty())
+            },
+            || {
+                secondary_button("Save voice", || {
+                    let _ = speech::save_voice();
+                })
+            },
+        ))
+}
+
+/// Deletes the cloned voice chosen, when it is one the server keeps.
+fn delete_voice_button() -> impl IntoElement {
+    let saved = move || {
+        speech::speech().with(|state| match &state.voice {
+            VoiceChoice::Saved(name) => speech::voices()
+                .with(|voices| voices.voices.iter().any(|voice| &voice.name == name))
+                .then(|| name.clone()),
+            VoiceChoice::Default | VoiceChoice::Preset(_) => None,
+        })
+    };
+    when(
+        move || saved().is_some(),
+        move || {
+            ghost_icon_button(IconName::Trash, "Delete the saved voice", move || {
+                if let Some(name) = saved() {
+                    speech::delete_voice(&name);
+                }
+            })
+        },
+    )
+}
+
+/// The chunks the text would be made in, when previewed.
+fn chunk_line() -> impl IntoElement {
+    when(
+        move || speech::speech().with(|state| !state.chunks.is_empty()),
+        || {
+            text(move || {
+                speech::speech().with(|state| {
+                    let count = state.chunks.len();
+                    let first = state.chunks.first().map_or_else(String::new, |chunk| {
+                        chunk.chars().take(60).collect::<String>()
+                    });
+                    format!("{count} chunks · the first: {first}…")
+                })
+            })
+            .text_xs()
+            .text_color(move || theme().muted_foreground)
+        },
+    )
 }
 
 // --- The clips ---------------------------------------------------------------

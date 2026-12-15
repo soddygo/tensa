@@ -3,7 +3,8 @@
 //! Transcribe), plus the history of what they made.
 
 use base64::Engine;
-use nsh_core::prelude::{HttpRequest, HttpResponse, fetch};
+use futures_util::StreamExt;
+use nsh_core::prelude::{HttpRequest, HttpResponse, background, fetch};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -656,4 +657,196 @@ mod tests {
         let result: DualTranscript = serde_json::from_value(value["result"].clone()).unwrap();
         assert_eq!(result.verbatim, "um hi");
     }
+}
+
+/// One thing a streaming synthesis sends: its headers before the audio, then
+/// the audio as it is made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamItem {
+    /// The headers of the answer: the sample rate and what the server kept.
+    Started {
+        /// The sample rate of the PCM that follows.
+        sample_rate: u32,
+        /// The artifact the server kept the clip as, when it did.
+        artifact_id: Option<String>,
+        /// How long the audio is, when the header says.
+        duration_ms: Option<u64>,
+        /// How long the synthesis took, when the header says.
+        elapsed_ms: Option<u64>,
+    },
+    /// A piece of the clip: mono signed 16-bit little-endian PCM.
+    Chunk(Vec<u8>),
+    /// Why the synthesis failed.
+    Failed(String),
+}
+
+/// Says `request` with `stream: true`: the answer's headers, then the raw PCM
+/// as it is made (`audio/pcm` at the sample rate the headers name).
+///
+/// The stream is read off the engine thread (on the runtime's tokio, as
+/// [`super::sse_reqwest`] reads events); dropping the receiver ends the
+/// request with it.
+#[must_use]
+pub fn stream_speech(request: &SpeechRequest) -> tokio::sync::mpsc::Receiver<StreamItem> {
+    let (tx, rx) = tokio::sync::mpsc::channel(64);
+    let body = match serde_json::to_vec(request) {
+        Ok(body) => body,
+        Err(error) => {
+            let _ = tx.try_send(StreamItem::Failed(error.to_string()));
+            return rx;
+        }
+    };
+    let url = store::url("/v1/audio/speech");
+    let headers = store::auth_headers();
+    background(async move {
+        let client = match reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .build()
+        {
+            Ok(client) => client,
+            Err(error) => {
+                let _ = tx.send(StreamItem::Failed(error.to_string())).await;
+                return;
+            }
+        };
+        let mut builder = client.post(&url);
+        for (name, value) in &headers {
+            builder = builder.header(name, value);
+        }
+        let response = match builder.body(body).send().await {
+            Ok(response) => response,
+            Err(error) => {
+                let _ = tx.send(StreamItem::Failed(error.to_string())).await;
+                return;
+            }
+        };
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().await.unwrap_or_default();
+            let text: String = text.chars().take(500).collect();
+            let _ = tx
+                .send(StreamItem::Failed(format!(
+                    "HTTP {}: {text}",
+                    status.as_u16()
+                )))
+                .await;
+            return;
+        }
+        let header = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned)
+        };
+        let number = |name: &str| header(name).and_then(|value| value.parse::<u64>().ok());
+        let sample_rate = header("x-audio-sample-rate")
+            .and_then(|value| value.parse::<u32>().ok())
+            .unwrap_or(48_000);
+        if tx
+            .send(StreamItem::Started {
+                sample_rate,
+                artifact_id: header("x-tensa-artifact-id"),
+                duration_ms: number("x-tensa-duration-ms"),
+                elapsed_ms: number("x-tensa-elapsed-ms"),
+            })
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let mut chunks = response.bytes_stream();
+        while let Some(chunk) = chunks.next().await {
+            match chunk {
+                Ok(bytes) => {
+                    if tx.send(StreamItem::Chunk(bytes.to_vec())).await.is_err() {
+                        return;
+                    }
+                }
+                Err(error) => {
+                    let _ = tx.send(StreamItem::Failed(error.to_string())).await;
+                    return;
+                }
+            }
+        }
+    });
+    rx
+}
+
+/// Saves a voice cloned from a reference clip (`POST /v1/audio/voices`).
+///
+/// # Errors
+///
+/// As [`synthesize`], and [`ApiError::Decode`] when the server refuses the
+/// name or the clip.
+pub async fn save_voice(
+    name: &str,
+    description: Option<&str>,
+    instruct: Option<&str>,
+    ref_audio_base64: &str,
+) -> ApiResult<()> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SaveVoice<'a> {
+        name: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        description: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        instruct: Option<&'a str>,
+        ref_audio_base64: &'a str,
+        trim_silence_vad: bool,
+    }
+    let body = client::json(&SaveVoice {
+        name,
+        description: description.filter(|value| !value.trim().is_empty()),
+        instruct: instruct.filter(|value| !value.trim().is_empty()),
+        ref_audio_base64,
+        trim_silence_vad: true,
+    })?;
+    client::send_ok("POST", "/v1/audio/voices", &body).await
+}
+
+/// Deletes a saved voice (`DELETE /v1/audio/voices/{name}`).
+///
+/// # Errors
+///
+/// As [`synthesize`]; a `404` counts as done.
+pub async fn delete_voice(name: &str) -> ApiResult<()> {
+    let path = format!("/v1/audio/voices/{}", encode_path(name));
+    let request = client::request("DELETE", &path);
+    match fetch(request).await.map_err(ApiError::Network) {
+        Ok(response) if response.ok() || response.status() == 404 => Ok(()),
+        Ok(response) => Err(ApiError::Http {
+            status: response.status(),
+            body: response.text().chars().take(500).collect(),
+        }),
+        Err(error) => Err(error),
+    }
+}
+
+/// Previews how a long text splits into chunks (`POST /v1/audio/chunk-preview`).
+///
+/// # Errors
+///
+/// As [`synthesize`].
+pub async fn chunk_preview(text: &str, chunk_max_units: Option<usize>) -> ApiResult<Vec<String>> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Preview<'a> {
+        text: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        chunk_max_units: Option<usize>,
+    }
+    #[derive(Deserialize)]
+    struct Chunks {
+        #[serde(default)]
+        chunks: Vec<String>,
+    }
+    let body = client::json(&Preview {
+        text,
+        chunk_max_units,
+    })?;
+    client::write::<Chunks>("POST", "/v1/audio/chunk-preview", &body)
+        .await
+        .map(|chunks| chunks.chunks)
 }

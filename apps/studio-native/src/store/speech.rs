@@ -217,6 +217,14 @@ pub struct SpeechState {
     pub top_k: String,
     /// Whether the advanced fields show.
     pub advanced: bool,
+    /// Whether a synthesis streams its audio while it is made.
+    pub stream: bool,
+    /// Whether a stream is being played right now.
+    pub streaming: bool,
+    /// The name a cloned voice is saved under, as typed.
+    pub save_name: String,
+    /// Whether the chunks of the text were previewed, and how they split.
+    pub chunks: Vec<String>,
     /// Whether a synthesis runs.
     pub busy: bool,
     /// Why the last one failed.
@@ -253,6 +261,10 @@ impl Default for SpeechState {
             emo_alpha: "1.0".to_owned(),
             top_k: "3".to_owned(),
             advanced: false,
+            stream: false,
+            streaming: false,
+            save_name: String::new(),
+            chunks: Vec::new(),
             busy: false,
             error: None,
             clips: Vec::new(),
@@ -421,6 +433,10 @@ pub fn generate() -> bool {
         state.error = None;
     });
     let title: String = request.input.chars().take(60).collect();
+    if speech().with(|state| state.stream) {
+        stream_generate(request, title);
+        return true;
+    }
     runner::root_spawn(async move {
         let outcome = api::speech::synthesize(&request).await;
         speech().update(|state| state.busy = false);
@@ -438,6 +454,160 @@ pub fn generate() -> bool {
         }
     });
     true
+}
+
+/// Says `request` with `stream: true`: the PCM plays on the speaker as it
+/// arrives, and what arrived becomes the latest clip, a WAV this device keeps.
+fn stream_generate(request: SpeechRequest, title: String) {
+    speech().update(|state| {
+        state.busy = true;
+        state.streaming = true;
+        state.error = None;
+    });
+    runner::root_spawn(async move {
+        let mut items = api::speech::stream_speech(&request);
+        let mut player: Option<crate::audio::output::PcmPlayer> = None;
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut sample_rate = 48_000_u32;
+        let mut failure: Option<String> = None;
+        while let Some(item) = items.recv().await {
+            match item {
+                api::speech::StreamItem::Started {
+                    sample_rate: rate, ..
+                } => {
+                    sample_rate = rate;
+                    match crate::audio::output::PcmPlayer::start(rate) {
+                        Ok(opened) => player = Some(opened),
+                        Err(error) => log::warn!("stream speaker: {error}"),
+                    }
+                }
+                api::speech::StreamItem::Chunk(chunk) => {
+                    bytes.extend_from_slice(&chunk);
+                    if let Some(player) = &player {
+                        player.push(&chunk);
+                    }
+                }
+                api::speech::StreamItem::Failed(message) => failure = Some(message),
+            }
+        }
+        // Dropping the player ends the stream once what was queued played out.
+        drop(player);
+        speech().update(|state| {
+            state.busy = false;
+            state.streaming = false;
+        });
+        if let Some(message) = failure {
+            speech().update(|state| state.error = Some(message));
+            return;
+        }
+        if !bytes.is_empty() {
+            let samples: Vec<f32> = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| f32::from(i16::from_le_bytes(*pair)) / 32_768.0)
+                .collect();
+            let recording = crate::audio::recorder::Recording {
+                samples,
+                sample_rate,
+                channels: 1,
+            };
+            let duration_ms = recording.duration().as_millis().try_into().ok();
+            let path = std::env::temp_dir()
+                .join(format!("tensa-studio-{}.wav", api::dto::make_id("clip")));
+            if let Err(error) = write_bytes(path.clone(), recording.wav()).await {
+                speech().update(|state| state.error = Some(error));
+            }
+            let clip = Clip {
+                id: api::dto::make_id("clip"),
+                title,
+                duration_ms,
+                created_at: api::dto::unix_millis() / 1000,
+                source: ClipSource::File(path),
+            };
+            speech().update(|state| {
+                state.clips.insert(0, clip.clone());
+                state.latest = Some(clip);
+            });
+        }
+        load_clips().await;
+    });
+}
+
+/// Saves the reference clip as a voice under the name typed; `false` when
+/// there is no clip or no name.
+#[must_use]
+pub fn save_voice() -> bool {
+    let prepared = speech().with(|state| {
+        let name = state.save_name.trim();
+        if name.is_empty() {
+            return None;
+        }
+        let audio = state.ref_audio.as_ref()?;
+        Some((
+            name.to_owned(),
+            audio.base64.clone(),
+            (!state.instruct.trim().is_empty()).then(|| state.instruct.trim().to_owned()),
+        ))
+    });
+    let Some((name, base64, instruct)) = prepared else {
+        speech().update(|state| {
+            state.error =
+                Some("Pick a reference clip and type a name to save the voice.".to_owned());
+        });
+        return false;
+    };
+    runner::root_spawn(async move {
+        match api::speech::save_voice(&name, None, instruct.as_deref(), &base64).await {
+            Ok(()) => {
+                speech().update(|state| {
+                    state.save_name.clear();
+                    state.voice = VoiceChoice::Saved(name.clone());
+                });
+                load_voices().await;
+            }
+            Err(error) => speech().update(|state| state.error = Some(error.to_string())),
+        }
+    });
+    true
+}
+
+/// Deletes a saved cloned voice; the default voice is chosen again if it was
+/// the one chosen.
+pub fn delete_voice(name: &str) {
+    let name = name.to_owned();
+    runner::root_spawn(async move {
+        match api::speech::delete_voice(&name).await {
+            Ok(()) => {
+                speech().update(|state| {
+                    if state.voice == VoiceChoice::Saved(name.clone()) {
+                        state.voice = VoiceChoice::Default;
+                    }
+                });
+                load_voices().await;
+            }
+            Err(error) => speech().update(|state| state.error = Some(error.to_string())),
+        }
+    });
+}
+
+/// Previews how the text at hand splits into chunks.
+pub fn preview_chunks() {
+    let (text, units) = speech().with(|state| {
+        (
+            state.text.trim().to_owned(),
+            state.chunk_units.trim().parse::<usize>().ok(),
+        )
+    });
+    if text.is_empty() {
+        return;
+    }
+    runner::root_spawn(async move {
+        match api::speech::chunk_preview(&text, units).await {
+            Ok(chunks) => speech().update(|state| state.chunks = chunks),
+            Err(error) => speech().update(|state| state.error = Some(error.to_string())),
+        }
+    });
 }
 
 /// The clip a synthesis made: the server's artifact when it kept one, else a
