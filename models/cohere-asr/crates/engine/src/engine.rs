@@ -185,6 +185,15 @@ impl TranscribeEngine {
         })?;
 
         let align_tok_path = model_dir.join("alignment_tokenizer/tokenizer.json");
+        // The public HF snapshots (e.g. `CohereLabs/cohere-transcribe-2.0-nano`, what
+        // `tensa pull cohere-asr` fetches) ship no separate alignment tokenizer; the decoder
+        // tokenizer carries the `▁` blank token the CTC alignment head needs, so fall back to it
+        // instead of failing to load an otherwise complete snapshot.
+        let align_tok_path = if align_tok_path.is_file() {
+            align_tok_path
+        } else {
+            tok_path.clone()
+        };
         let align_tokenizer = Tokenizer::from_file(&align_tok_path).map_err(|e| {
             EngineError::Tokenizer(format!("failed to load {}: {e}", align_tok_path.display()))
         })?;
@@ -710,6 +719,23 @@ impl TranscribeEngine {
             EngineError::Tokenizer("missing '▁' blank token in alignment_tokenizer".to_owned())
         })? as usize;
         let ctc_vocab = self.model.config().alignment_head_config.vocab_size;
+        // Alignment-tokenizer mismatch guard: a snapshot without its dedicated
+        // `alignment_tokenizer/tokenizer.json` falls back to the decoder tokenizer, whose id space
+        // (16384) is larger than the CTC head vocab (14965). Skipping alignment with a warning
+        // beats panicking on an out-of-vocab label index.
+        if blank_id >= ctc_vocab
+            || words_with_labels
+                .iter()
+                .any(|(_, labels)| labels.iter().any(|&l| l >= ctc_vocab))
+        {
+            return Ok((
+                Vec::new(),
+                Some(format!(
+                    "word alignment skipped: alignment tokenizer labels exceed CTC vocab \
+                     ({ctc_vocab}); provide alignment_tokenizer/tokenizer.json in the model dir"
+                )),
+            ));
+        }
         Ok(align_words_single_chunk(
             &words_with_labels,
             ctc_logits,
