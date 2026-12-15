@@ -408,4 +408,14 @@ fn add_clip_row() -> impl IntoElement {
                     let _ = recording::add_clips();
                 })),
         )
+        .child(
+            text(move || {
+                format!(
+                    "Tip: {}",
+                    recording::style_tip(&recording::recording().with(|state| state.style.clone()))
+                )
+            })
+            .text_xs()
+            .text_color(move || theme().muted_foreground),
+        )
 }

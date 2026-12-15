@@ -19,6 +19,29 @@ pub const STYLES: [(&str, &str); 4] = [
     ("calm", "Calm"),
 ];
 
+/// A word on what each delivery sounds like, as the web Studio's tip says.
+pub const STYLE_TIPS: [(&str, &str); 4] = [
+    ("natural", "Speak naturally at your everyday conversational pace and volume."),
+    (
+        "podcast",
+        "Relaxed, clear tech-podcast delivery with natural emphasis on key terms.",
+    ),
+    (
+        "energetic",
+        "Upbeat, expressive demo narration with slightly brighter energy.",
+    ),
+    ("calm", "Unhurried, gentle storytelling tone with soft phrasing."),
+];
+
+/// The tip for `style`, and the natural one when it has none of its own.
+#[must_use]
+pub fn style_tip(style: &str) -> &'static str {
+    STYLE_TIPS
+        .iter()
+        .find(|(value, _)| *value == style)
+        .map_or(STYLE_TIPS[0].1, |(_, tip)| *tip)
+}
+
 /// The voice recording studio.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct RecordingState {
