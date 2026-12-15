@@ -5,6 +5,19 @@
 //! functions do not write. What the server keeps is the truth: the app reads
 //! it when a user is chosen and writes it back after each change.
 
+pub mod asr;
+pub mod speech;
+
+/// Runs `f` on the runtime's blocking threads and gives its answer; a task
+/// that ended without one is an error.
+pub(crate) async fn off_thread<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    blocking(f)
+        .await
+        .unwrap_or_else(|joined| Err(format!("the task ended: {joined}")))
+}
+
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
@@ -204,7 +217,10 @@ impl Tab {
     /// Whether the tab has a page yet.
     #[must_use]
     pub fn available(self) -> bool {
-        matches!(self, Tab::Chat | Tab::Runtime)
+        matches!(
+            self,
+            Tab::Chat | Tab::Speech | Tab::Transcribe | Tab::Runtime
+        )
     }
 }
 

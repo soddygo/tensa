@@ -953,7 +953,8 @@ impl SettingsDraft {
             .child(field("System prompt", system_prompt))
             .child(toggle_field(
                 "Save a state per reply (lets a conversation fork)",
-                save_state,
+                move || save_state.get(),
+                move |next| save_state.set(next),
             ))
             .child(field("Server", server))
             .child(field("API key (stays on this device)", api_key))

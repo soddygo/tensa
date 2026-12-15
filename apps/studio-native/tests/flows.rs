@@ -125,13 +125,22 @@ fn reply_lines(text: &str, complete: bool) -> Vec<Line> {
 }
 
 fn start(messages: Vec<Vec<Line>>) -> Headless {
+    start_with(messages, Vec::new())
+}
+
+/// `start` with more routes answered.
+fn start_with(messages: Vec<Vec<Line>>, routes: Vec<(&str, StubResponse)>) -> Headless {
     let mut status = StubResponse::default();
     status.status = 200;
     status.body = STATUS.as_bytes().to_vec();
     let mut models = StubResponse::default();
     models.status = 200;
     models.body = format!(r#"{{"models":[{MODEL}]}}"#).into_bytes();
-    let network = StubNetwork::new([
+    let mut routes: Vec<(String, StubResponse)> = routes
+        .into_iter()
+        .map(|(route, response)| (route.to_owned(), response))
+        .collect();
+    routes.extend([
         (
             "GET http://127.0.0.1:8420/v1/runtime/status".to_owned(),
             status,
@@ -141,6 +150,7 @@ fn start(messages: Vec<Vec<Line>>) -> Headless {
             models,
         ),
     ]);
+    let network = StubNetwork::new(routes);
     let scripted = Scripted::new(vec![
         ("/v1/runtime/events", VecDeque::from([runtime_events()])),
         ("/v1/messages", VecDeque::from(messages)),
@@ -295,6 +305,98 @@ fn the_settings_dialog_saves_and_closes() {
     })
     .unwrap();
     assert_eq!(app.screen().count("Dismiss").unwrap(), 0, "no error banner");
+}
+
+/// A WAV the stand-in answers (a header and a few bytes; nothing plays it
+/// headless).
+fn wav_response(artifact: &str) -> StubResponse {
+    let mut response = StubResponse::default();
+    response.status = 200;
+    response.headers = vec![
+        ("content-type".to_owned(), "audio/wav".to_owned()),
+        ("x-tensa-artifact-id".to_owned(), artifact.to_owned()),
+        ("x-audio-sample-rate".to_owned(), "48000".to_owned()),
+        ("x-tensa-duration-ms".to_owned(), "1500".to_owned()),
+    ];
+    response.body = b"RIFF\\0\\0\\0WAVEfmt ".to_vec();
+    response
+}
+
+#[test]
+fn generating_speech_plays_the_clip_and_lists_it() {
+    let history = {
+        let mut response = StubResponse::default();
+        response.status = 200;
+        response.body = br#"{"items":[{"id":"art-old","capability":"tts","modelId":"voxcpm2-8bit","mimeType":"audio/wav","extension":"wav","sizeBytes":10,"title":"Earlier clip","createdAtUnixS":5}]}"#
+            .to_vec();
+        response
+    };
+    let mut app = start_with(
+        vec![],
+        vec![
+            (
+                "POST http://127.0.0.1:8420/v1/audio/speech",
+                wav_response("art-9"),
+            ),
+            (
+                "GET http://127.0.0.1:8420/v1/history?capability=tts&limit=50",
+                history,
+            ),
+        ],
+    );
+    app.press("role:button[Speech]").unwrap();
+    app.wait_for("text:Text").unwrap();
+    app.type_text("text:Text", "Welcome to the studio").unwrap();
+    app.press("role:button[Generate]").unwrap();
+    app.wait_for("text:Welcome to the studio").unwrap();
+    app.wait_until("the clip plays", WAIT, |_| true).unwrap();
+    let calls = app.audio_calls();
+    let opened = calls
+        .iter()
+        .any(|call| call.command == "open" && call.src.ends_with("/v1/artifacts/art-9"));
+    assert!(opened, "the player opened the artifact: {calls:?}");
+    assert!(
+        calls
+            .iter()
+            .any(|call| matches!(call.command, "play" | "resume")),
+        "and plays it: {calls:?}"
+    );
+    app.wait_for("text:Earlier clip").unwrap();
+    // The latest clip is listed too, with what it says.
+    assert!(app.screen().count("text:Welcome to the studio").unwrap() >= 2);
+}
+
+#[test]
+#[allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "a test writes its fixture before the engine, which the async file system needs"
+)]
+fn transcribing_a_picked_file_shows_what_was_said() {
+    let file = std::env::temp_dir().join("tensa-studio-flow-clip.wav");
+    std::io::Write::write_all(&mut std::fs::File::create(&file).unwrap(), b"RIFFfake").unwrap();
+    let mut transcript = StubResponse::default();
+    transcript.status = 200;
+    transcript.body = br#"{"text":"hello there","language":"en","duration":1.2,"words":[{"text":"hello","start":0.0,"end":0.5},{"text":"there","start":0.6,"end":1.1}],"metrics":{"realtimeFactor":40.5}}"#
+        .to_vec();
+    let mut app = start_with(
+        vec![],
+        vec![(
+            "POST http://127.0.0.1:8420/v1/audio/transcriptions",
+            transcript,
+        )],
+    );
+    app.on_pick_paths(vec![file]).unwrap();
+    app.press("role:button[ASR]").unwrap();
+    app.press("role:button[Choose a file]").unwrap();
+    app.wait_for("text:tensa-studio-flow-clip.wav").unwrap();
+    app.press("role:button[Transcribe]").unwrap();
+    app.wait_for("text:hello there").unwrap();
+    assert!(
+        app.screen()
+            .shows("2 words · 1.2 s of audio · 40.5× real time")
+    );
+    app.wait_for("text:there").unwrap();
 }
 
 #[test]

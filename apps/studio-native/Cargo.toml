@@ -7,6 +7,7 @@ rust-version = "1.100"
 license = "MIT"
 publish = false
 readme = "README.md"
+build = "build.rs"
 
 # Its own workspace, like `apps/studio` (excluded from the tensa one): the desktop
 # client builds on its own and adds nothing to the `tensa` binary. Every `nsh-*`
@@ -25,11 +26,13 @@ path = "src/main.rs"
 [dependencies]
 nsh-core = "=0.9.0"
 nsh-base = { version = "=0.9.0", default-features = false, features = ["highlight"] }
+base64 = "0.22"
+cpal = "0.18.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream", "http2"] }
 futures-util = "0.3"
-tokio = { version = "1", default-features = false, features = ["sync", "time"] }
+tokio = { version = "1", default-features = false, features = ["fs", "sync", "time"] }
 clap = { version = "4", features = ["derive", "env"] }
 thiserror = "2"
 log = "0.4"
@@ -45,6 +48,7 @@ nsh-platform-linux = { version = "=0.9.0", default-features = false, features = 
 nsh-platform-windows = { version = "=0.9.0", default-features = false, features = ["svg", "net"] }
 
 [dev-dependencies]
+hound = "3.5.1"
 nsh-engine = { version = "=0.9.0", default-features = false }
 nsh-testing = { version = "=0.9.0", default-features = false, features = ["live"] }
 

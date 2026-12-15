@@ -63,3 +63,47 @@ pub fn bar(width: f32, fraction: impl Fn() -> f32 + 'static) -> impl IntoElement
                 .w(move || px(width * fraction().clamp(0.0, 1.0))),
         )
 }
+
+/// A meter of `levels` (0..1 each) drawn as bars across `width`, the newest
+/// at the right: a recording's loudness over time.
+#[allow(clippy::cast_precision_loss)] // bar counts as pixels
+pub fn meter(
+    width: Points,
+    height: Points,
+    levels: impl Fn() -> Vec<f32> + 'static,
+) -> impl IntoElement {
+    view()
+        .w(width)
+        .h(height)
+        .rounded(px(6.0))
+        .bg(move || theme().muted)
+        .overflow_hidden()
+        .child(
+            canvas(move || {
+                let levels = levels();
+                let count = levels.len().max(1);
+                let total = width.0;
+                let bar_w = (total / count as f32).max(1.0);
+                let gap = (bar_w * 0.3).min(1.5);
+                let painter = Painter::new()
+                    .fill_color(color(theme().primary))
+                    .stroke_color(color(theme().primary));
+                levels
+                    .iter()
+                    .enumerate()
+                    .fold(painter, |painter, (index, level)| {
+                        let bar_h = (*level * height.0 * 0.9).max(1.5);
+                        let x = index as f32 * bar_w;
+                        let y = (height.0 - bar_h) / 2.0;
+                        painter
+                            .begin_path()
+                            .round_rect(
+                                Bounds::new(point(px(x), px(y)), size(px(bar_w - gap), px(bar_h))),
+                                px(1.0),
+                            )
+                            .fill()
+                    })
+            })
+            .size_full(),
+        )
+}

@@ -51,6 +51,14 @@ pub enum IconName {
     Check,
     /// A branch forking.
     Fork,
+    /// A filled play triangle.
+    Play,
+    /// Two filled pause bars.
+    Pause,
+    /// An arrow down into a tray.
+    Download,
+    /// An arrow up out of a tray.
+    Upload,
 }
 
 nsh_core::static_reactive!(IconName: IconName);
@@ -146,6 +154,16 @@ fn circle(painter: Painter, cx: f32, cy: f32, radius: f32, fill: bool) -> Painte
     }
 }
 
+/// The tray under an arrow: a bracket along the bottom and up both sides.
+fn tray(painter: Painter) -> Painter {
+    line(
+        painter,
+        &[
+            3.0, 17.0, 3.0, 19.0, 5.0, 21.0, 19.0, 21.0, 21.0, 19.0, 21.0, 17.0,
+        ],
+    )
+}
+
 /// A closed polygon, stroked.
 fn polygon(painter: Painter, points: &[f32]) -> Painter {
     let mut painter = painter.begin_path().move_to(points[0], points[1]);
@@ -225,7 +243,11 @@ impl IconName {
             | IconName::Sliders
             | IconName::Copy
             | IconName::Check
-            | IconName::Fork => self.draw_tools(painter),
+            | IconName::Fork
+            | IconName::Play
+            | IconName::Pause
+            | IconName::Download
+            | IconName::Upload => self.draw_tools(painter),
         }
     }
 }
@@ -364,6 +386,19 @@ impl IconName {
                     false,
                 )
             }
+            IconName::Play => polygon(painter, &[6.0, 3.0, 20.0, 12.0, 6.0, 21.0]),
+            IconName::Pause => {
+                let painter = rect(painter, 6.0, 4.0, 4.0, 16.0, 1.0);
+                rect(painter, 14.0, 4.0, 4.0, 16.0, 1.0)
+            }
+            IconName::Download => tray(line(
+                line(painter, &[12.0, 3.0, 12.0, 15.0]),
+                &[7.0, 10.0, 12.0, 15.0, 17.0, 10.0],
+            )),
+            IconName::Upload => tray(line(
+                line(painter, &[12.0, 15.0, 12.0, 3.0]),
+                &[7.0, 8.0, 12.0, 3.0, 17.0, 8.0],
+            )),
             IconName::AudioLines
             | IconName::Mic
             | IconName::Music

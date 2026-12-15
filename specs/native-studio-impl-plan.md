@@ -36,6 +36,8 @@
 
 ## Phase 2 — 语音
 
+状态：**已完成**（2026-12-15）。Speech 页：VoxCPM / IndexTTS 引擎选择、voice / instruct / speed / language、参考音频（文件 → base64）、生成后用 `AudioPlayer` 播放 artifact（AVPlayer 流式，服务端需支持 Range）、进度与耗时、保存为 WAV、历史列表（`/v1/history?capability=tts`）。Transcribe 页：文件选择（`pick_paths`）、cpal 录音（独立线程持有输入流，RMS 电平 → 波形）→ 手写 WAV 头 → multipart 上传、`verbose_json` 转写与 dual（as said / as written）、词级时间戳、指标。macOS 麦克风权限与 HTTP ATS 例外通过 `build.rs` 把 `Info.macos.plist` 嵌入可执行文件。50 个测试全绿；macOS 真机验证了 AVPlayer 对 artifact 的 Range 流式播放与进度事件。录音链路无法在自动化中验证（无麦克风），需真机点一次。
+
 | # | 任务 | 完成标准 |
 |---|---|---|
 | 2.1 | Speech 页：VoxCPM / IndexTTS 工作台（`/v1/audio/speech`、`/v1/audio/indextts/stream`），产物用 `audio_player` 播放 `/v1/artifacts/{id}`，进度条读 `Progress` | 生成后可播放、暂停、拖动 |

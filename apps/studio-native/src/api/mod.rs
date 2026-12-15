@@ -5,8 +5,10 @@
 pub mod anthropic;
 pub mod client;
 pub mod dto;
+pub mod multipart;
 pub mod openai;
 pub mod responses;
+pub mod speech;
 pub mod sse;
 pub mod sse_reqwest;
 pub mod stream;

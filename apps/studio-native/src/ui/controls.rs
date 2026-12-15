@@ -144,8 +144,12 @@ pub fn text_field(value: Signal<String>) -> Input {
         .focus(|s| s.border_color(move || theme().ring))
 }
 
-/// A labeled row with a switch at its end.
-pub fn toggle_field(label: &'static str, on: Signal<bool>) -> impl IntoElement {
+/// A labeled row with a switch at its end, bound to its state both ways.
+pub fn toggle_field(
+    label: &'static str,
+    on: impl Fn() -> bool + 'static,
+    set: impl Fn(bool) + 'static,
+) -> impl IntoElement {
     view()
         .flex_row()
         .items_center()
@@ -155,8 +159,8 @@ pub fn toggle_field(label: &'static str, on: Signal<bool>) -> impl IntoElement {
         .child(text(label).text_sm().text_color(move || theme().foreground))
         .child(
             switch()
-                .checked(move || on.get())
-                .on_change(move |next: &bool| on.set(*next))
+                .checked(on)
+                .on_change(move |next: &bool| set(*next))
                 .accessibility_label(label)
                 .track_style(|s| {
                     s.w(px(36.0))

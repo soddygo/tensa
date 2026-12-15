@@ -8,7 +8,7 @@ use nsh_core::prelude::*;
 
 use crate::{
     api::dto::{ModelState, format_bytes},
-    pages::{chat::chat_page, runtime::runtime_page},
+    pages::{asr::asr_page, chat::chat_page, runtime::runtime_page, speech::speech_page},
     store::{self, Tab, active_job_count, active_user},
     ui::{
         controls::{
@@ -439,6 +439,14 @@ fn pages() -> impl IntoElement {
         .child(when(
             move || store::mounted().with(|mounted| mounted.has(Tab::Chat)),
             || page(Tab::Chat, chat_page()),
+        ))
+        .child(when(
+            move || store::mounted().with(|mounted| mounted.has(Tab::Speech)),
+            || page(Tab::Speech, speech_page()),
+        ))
+        .child(when(
+            move || store::mounted().with(|mounted| mounted.has(Tab::Transcribe)),
+            || page(Tab::Transcribe, asr_page()),
         ))
         .child(when(
             move || store::mounted().with(|mounted| mounted.has(Tab::Runtime)),
