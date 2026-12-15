@@ -315,10 +315,23 @@ pub struct DualTranscript {
     pub words: Vec<WordTimestamp>,
     /// The fillers, with their times.
     pub fillers: Vec<FillerSpan>,
+    /// The word-by-word comparison of the two texts.
+    pub diff: Vec<DiffSegment>,
     /// Why the two texts may not line up, when they may not.
     pub alignment_warning: Option<String>,
     /// What it cost.
     pub metrics: Option<TranscriptMetrics>,
+}
+
+/// One piece of the comparison between the said and the written text.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct DiffSegment {
+    /// What became of it: `keep`, `removed` or `inserted`.
+    #[serde(default)]
+    pub kind: String,
+    /// The text.
+    #[serde(default)]
+    pub text: String,
 }
 
 /// `POST /v1/audio/align`: the reference text placed on the audio.
@@ -676,6 +689,16 @@ pub enum StreamItem {
     },
     /// A piece of the clip: mono signed 16-bit little-endian PCM.
     Chunk(Vec<u8>),
+    /// A sentence of a streaming `IndexTTS` synthesis: which of how many,
+    /// and what it says.
+    Utterance {
+        /// Which sentence (from 1).
+        index: usize,
+        /// How many there are.
+        total: usize,
+        /// What it says.
+        text: String,
+    },
     /// Why the synthesis failed.
     Failed(String),
 }
@@ -1088,4 +1111,157 @@ pub async fn annotate(input: &str) -> ApiResult<String> {
     script
         .script
         .ok_or_else(|| ApiError::Decode("the model wrote no script".to_owned()))
+}
+
+/// Says `request` with the server's `IndexTTS` streaming endpoint
+/// (`POST /v1/audio/indextts/stream`): NDJSON lines of sentences — each with
+/// its PCM as base64 — then a `done` with the clip the server kept.
+///
+/// The stream is read off the engine thread, as [`stream_speech`] reads its
+/// chunks; dropping the receiver ends the request with it.
+#[must_use]
+pub fn stream_indextts(request: &SpeechRequest) -> tokio::sync::mpsc::Receiver<StreamItem> {
+    let (tx, rx) = tokio::sync::mpsc::channel(64);
+    let body = match serde_json::to_vec(request) {
+        Ok(body) => body,
+        Err(error) => {
+            let _ = tx.try_send(StreamItem::Failed(error.to_string()));
+            return rx;
+        }
+    };
+    let url = store::url("/v1/audio/indextts/stream");
+    let headers = store::auth_headers();
+    background(async move {
+        let client = match reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .build()
+        {
+            Ok(client) => client,
+            Err(error) => {
+                let _ = tx.send(StreamItem::Failed(error.to_string())).await;
+                return;
+            }
+        };
+        let mut builder = client.post(&url);
+        for (name, value) in &headers {
+            builder = builder.header(name, value);
+        }
+        let response = match builder.body(body).send().await {
+            Ok(response) => response,
+            Err(error) => {
+                let _ = tx.send(StreamItem::Failed(error.to_string())).await;
+                return;
+            }
+        };
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().await.unwrap_or_default();
+            let text: String = text.chars().take(500).collect();
+            let _ = tx
+                .send(StreamItem::Failed(format!(
+                    "HTTP {}: {text}",
+                    status.as_u16()
+                )))
+                .await;
+            return;
+        }
+        let mut pending: Vec<u8> = Vec::new();
+        let mut chunks = response.bytes_stream();
+        let mut started = false;
+        while let Some(chunk) = chunks.next().await {
+            let bytes = match chunk {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    let _ = tx.send(StreamItem::Failed(error.to_string())).await;
+                    return;
+                }
+            };
+            pending.extend_from_slice(&bytes);
+            while let Some(at) = pending.iter().position(|byte| *byte == b'\n') {
+                let line: Vec<u8> = pending.drain(..=at).collect();
+                let line = String::from_utf8_lossy(&line);
+                if !handle_indextts_line(line.trim(), &tx, &mut started).await {
+                    return;
+                }
+            }
+        }
+    });
+    rx
+}
+
+/// Handles one NDJSON line of the `IndexTTS` stream; `false` ends the read
+/// (the receiver is gone, or the line said the synthesis failed).
+async fn handle_indextts_line(
+    line: &str,
+    tx: &tokio::sync::mpsc::Sender<StreamItem>,
+    started: &mut bool,
+) -> bool {
+    if line.is_empty() {
+        return true;
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+        return true;
+    };
+    let text_of = |key: &str| {
+        value
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    match value.get("event").and_then(serde_json::Value::as_str) {
+        Some("chunk") => {
+            let sample_rate = value
+                .get("sampleRate")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|rate| u32::try_from(rate).ok())
+                .unwrap_or(22_050);
+            let pcm = base64::engine::general_purpose::STANDARD
+                .decode(text_of("pcmBase64"))
+                .unwrap_or_default();
+            if !*started {
+                *started = true;
+                if tx
+                    .send(StreamItem::Started {
+                        sample_rate,
+                        artifact_id: None,
+                        duration_ms: None,
+                        elapsed_ms: None,
+                    })
+                    .await
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+            let index = value
+                .get("utteranceIndex")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|index| usize::try_from(index).ok())
+                .unwrap_or(0);
+            let total = value
+                .get("totalUtterances")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|total| usize::try_from(total).ok())
+                .unwrap_or(0);
+            let sentence = text_of("text");
+            if tx
+                .send(StreamItem::Utterance {
+                    index,
+                    total,
+                    text: sentence,
+                })
+                .await
+                .is_err()
+            {
+                return false;
+            }
+            tx.send(StreamItem::Chunk(pcm)).await.is_ok()
+        }
+        Some("error") => {
+            let _ = tx.send(StreamItem::Failed(text_of("error"))).await;
+            false
+        }
+        _ => true,
+    }
 }

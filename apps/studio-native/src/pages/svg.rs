@@ -258,6 +258,7 @@ fn status_line() -> impl IntoElement {
 
 fn result() -> impl IntoElement {
     let source = signal(false);
+    let compare = signal(false);
     view()
         .flex_1()
         .flex_col()
@@ -268,11 +269,11 @@ fn result() -> impl IntoElement {
         .bg(move || theme().card)
         .border_1()
         .border_color(move || theme().border)
-        .child(result_header(source))
-        .child(result_body(source))
+        .child(result_header(source, compare))
+        .child(result_body(source, compare))
 }
 
-fn result_header(source: Signal<bool>) -> impl IntoElement {
+fn result_header(source: Signal<bool>, compare: Signal<bool>) -> impl IntoElement {
     view()
         .flex_row()
         .items_center()
@@ -284,98 +285,111 @@ fn result_header(source: Signal<bool>) -> impl IntoElement {
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || theme().foreground),
         )
-        .child(result_actions(source))
+        .child(result_actions(source, compare))
 }
 
-fn result_actions(source: Signal<bool>) -> impl IntoElement {
+fn result_actions(source: Signal<bool>, compare: Signal<bool>) -> impl IntoElement {
+    let has_result = move || svg::svg().with(|state| state.result.is_some());
     view()
         .flex_row()
         .items_center()
         .gap_1()
         .child(when(
-            move || svg::svg().with(|state| state.result.is_some()),
-            move || {
-                button()
-                    .on_press(move || source.update(|open| *open = !*open))
-                    .accessibility_label("Show the source")
-                    .px_2()
-                    .py_1()
-                    .rounded(px(8.0))
-                    .active(|s| s.bg(move || theme().accent))
-                    .child(
-                        text(move || if source.get() { "Drawing" } else { "Source" })
-                            .text_xs()
-                            .text_color(move || theme().muted_foreground),
-                    )
-            },
+            move || svg::svg().with(|state| state.result.is_some() && state.source.is_some()),
+            move || toggle_text(compare, "Drawing only", "Compare", "Compare with the image"),
         ))
+        .child(when(has_result, move || {
+            toggle_text(source, "Drawing", "Source", "Show the source")
+        }))
+        .child(when(has_result, size_text))
+        .child(when(has_result, zoom_controls))
         .child(when(
             move || svg::svg().with(|state| state.result.is_some()),
-            || {
-                text(move || {
-                    svg::svg().with(|state| {
-                        state.result.as_ref().map_or_else(String::new, |result| {
-                            result
-                                .width
-                                .zip(result.height)
-                                .map_or_else(String::new, |(width, height)| {
-                                    format!("{width} × {height}")
-                                })
-                        })
-                    })
-                })
-                .text_xs()
-                .text_color(move || theme().muted_foreground)
-            },
-        ))
-        .child(when(
-            move || svg::svg().with(|state| state.result.is_some()),
-            || {
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .child(ghost_icon_button(
-                        IconName::Upload,
-                        "Smaller",
-                        svg::zoom_out,
-                    ))
-                    .child(
-                        text(move || {
-                            let zoom = svg::svg().with(|state| state.zoom);
-                            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                            // a percentage of a small number
-                            {
-                                format!("{}%", (zoom * 100.0).round() as u32)
-                            }
-                        })
-                        .text_xs()
-                        .tabular_nums()
-                        .text_color(move || theme().muted_foreground),
-                    )
-                    .child(ghost_icon_button(
-                        IconName::Download,
-                        "Larger",
-                        svg::zoom_in,
-                    ))
-                    .child(ghost_icon_button(
-                        IconName::Copy,
-                        "Copy the markup",
-                        svg::copy,
-                    ))
-            },
-        ))
-        .child(when(
-            move || svg::svg().with(|state| state.copied),
             || pill("copied", || crate::ui::parts::Tone::Accent),
         ))
-        .child(when(
-            move || svg::svg().with(|state| state.result.is_some()),
-            || ghost_icon_button(IconName::Download, "Save the SVG", svg::save),
+        .child(when(has_result, || {
+            ghost_icon_button(IconName::Download, "Save the SVG", svg::save)
+        }))
+}
+
+/// A small text button that flips `flag`, naming the other side while on.
+fn toggle_text(
+    flag: Signal<bool>,
+    on_label: &'static str,
+    off_label: &'static str,
+    accessibility: &'static str,
+) -> impl IntoElement {
+    button()
+        .on_press(move || flag.update(|on| *on = !*on))
+        .accessibility_label(accessibility)
+        .px_2()
+        .py_1()
+        .rounded(px(8.0))
+        .style_when(
+            move || flag.get(),
+            |style| style.bg(theme().primary.opacity(0.15)),
+        )
+        .active(|s| s.bg(move || theme().accent))
+        .child(
+            text(move || if flag.get() { on_label } else { off_label })
+                .text_xs()
+                .text_color(move || theme().muted_foreground),
+        )
+}
+
+/// The source image's size, once traced.
+fn size_text() -> impl IntoElement {
+    text(move || {
+        svg::svg().with(|state| {
+            state.result.as_ref().map_or_else(String::new, |result| {
+                result
+                    .width
+                    .zip(result.height)
+                    .map_or_else(String::new, |(width, height)| format!("{width} × {height}"))
+            })
+        })
+    })
+    .text_xs()
+    .text_color(move || theme().muted_foreground)
+}
+
+/// Smaller, the percentage, larger, and copy.
+fn zoom_controls() -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .child(ghost_icon_button(
+            IconName::Upload,
+            "Smaller",
+            svg::zoom_out,
+        ))
+        .child(
+            text(move || {
+                let zoom = svg::svg().with(|state| state.zoom);
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                // a percentage of a small number
+                {
+                    format!("{}%", (zoom * 100.0).round() as u32)
+                }
+            })
+            .text_xs()
+            .tabular_nums()
+            .text_color(move || theme().muted_foreground),
+        )
+        .child(ghost_icon_button(
+            IconName::Download,
+            "Larger",
+            svg::zoom_in,
+        ))
+        .child(ghost_icon_button(
+            IconName::Copy,
+            "Copy the markup",
+            svg::copy,
         ))
 }
 
-fn result_body(source: Signal<bool>) -> impl IntoElement {
+fn result_body(source: Signal<bool>, compare: Signal<bool>) -> impl IntoElement {
     dynamic(move || {
         let state = svg::svg().get();
         if let Some(result) = state.result {
@@ -384,43 +398,16 @@ fn result_body(source: Signal<bool>) -> impl IntoElement {
             } else {
                 result.svg.clone()
             };
-            if source.get() {
-                let shown = markup.clone();
-                return view()
-                    .flex_1()
-                    .min_h_0()
-                    .child(
-                        scroll().flex_1().child(
-                            text_view()
-                                .markdown(move || Some(SharedString::from(shown.clone())))
-                                .selectable(true)
-                                .gap_1()
-                                .text_xs()
-                                .text_color(move || theme().muted_foreground)
-                                .w_full(),
-                        ),
-                    )
-                    .into_element();
+            if compare.get()
+                && !source.get()
+                && let Some(image_source) = state.source.clone()
+            {
+                return compare_view(&markup, &image_source, state.zoom).into_element();
             }
-            return view()
-                .flex_1()
-                .min_h_0()
-                .child(
-                    scroll().flex_1().child(
-                        view()
-                            .w_full()
-                            .items_center()
-                            .justify_center()
-                            .p_4()
-                            .child({
-                                let zoom = svg::svg().with(|state| state.zoom);
-                                svg(ImageSrc::svg_markup(&markup))
-                                    .w(px(720.0 * zoom))
-                                    .h(px(480.0 * zoom))
-                            }),
-                    ),
-                )
-                .into_element();
+            if source.get() {
+                return source_view(markup).into_element();
+            }
+            return drawing_view(&markup, state.zoom).into_element();
         }
         if state.streaming {
             let written = state.text.clone();
@@ -441,4 +428,84 @@ fn result_body(source: Signal<bool>) -> impl IntoElement {
             .text_color(move || theme().muted_foreground)
             .into_element()
     })
+}
+
+/// The source image beside the drawing.
+fn compare_view(
+    markup: &str,
+    source: &crate::store::svg::SourceImage,
+    zoom: f32,
+) -> impl IntoElement {
+    view()
+        .flex_1()
+        .min_h_0()
+        .flex_row()
+        .gap_4()
+        .child(
+            view()
+                .flex_1()
+                .flex_col()
+                .gap_1()
+                .items_center()
+                .child(
+                    text("Image")
+                        .text_xs()
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(
+                    image(source.data_url.clone())
+                        .w_full()
+                        .h(px(360.0 * zoom))
+                        .object_fit(ResizeMode::Contain)
+                        .rounded(move || theme().radius)
+                        .bg(move || theme().muted),
+                ),
+        )
+        .child(
+            view()
+                .flex_1()
+                .flex_col()
+                .gap_1()
+                .items_center()
+                .child(
+                    text("SVG")
+                        .text_xs()
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(
+                    scroll().flex_1().child(
+                        svg(ImageSrc::svg_markup(markup))
+                            .w(px(360.0 * zoom))
+                            .h(px(360.0 * zoom)),
+                    ),
+                ),
+        )
+}
+
+/// The markup as selectable text.
+fn source_view(markup: String) -> impl IntoElement {
+    view().flex_1().min_h_0().child(
+        scroll().flex_1().child(
+            text_view()
+                .markdown(move || Some(SharedString::from(markup.clone())))
+                .selectable(true)
+                .gap_1()
+                .text_xs()
+                .text_color(move || theme().muted_foreground)
+                .w_full(),
+        ),
+    )
+}
+
+/// The drawing, centered in a scroll view.
+fn drawing_view(markup: &str, zoom: f32) -> impl IntoElement {
+    view().flex_1().min_h_0().child(
+        scroll().flex_1().child(
+            view().w_full().items_center().justify_center().p_4().child(
+                svg(ImageSrc::svg_markup(markup))
+                    .w(px(720.0 * zoom))
+                    .h(px(480.0 * zoom)),
+            ),
+        ),
+    )
 }

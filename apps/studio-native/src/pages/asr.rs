@@ -6,7 +6,9 @@ use nsh_base::{button, text_view, theme};
 use nsh_core::prelude::*;
 
 use crate::{
-    api::speech::{AlignResult, DualTranscript, Transcript, TranscriptStyle, WordTimestamp},
+    api::speech::{
+        AlignResult, DiffSegment, DualTranscript, Transcript, TranscriptStyle, WordTimestamp,
+    },
     store::asr::{self, AsrMode, AsrState},
     ui::{
         controls::{
@@ -419,6 +421,7 @@ fn dual_result(dual: &DualTranscript) -> impl IntoElement {
     let realtime = dual.metrics.and_then(|metrics| metrics.realtime_factor);
     let duration = dual.metrics.and_then(|metrics| metrics.audio_duration_s);
     let count = dual.words.len();
+    let diff_line = diff_line(&dual.diff);
     card(
         "As said and as written",
         view()
@@ -447,6 +450,11 @@ fn dual_result(dual: &DualTranscript) -> impl IntoElement {
                     .text_xs()
                     .text_color(move || theme().muted_foreground)
             }))
+            .child(when(diff_line.is_some(), move || {
+                text(diff_line.clone().unwrap_or_default())
+                    .text_xs()
+                    .text_color(move || theme().muted_foreground)
+            }))
             .child(when(warning.is_some(), move || {
                 text(warning.clone().unwrap_or_default())
                     .text_xs()
@@ -456,6 +464,29 @@ fn dual_result(dual: &DualTranscript) -> impl IntoElement {
                 words(words_list.clone())
             })),
     )
+}
+
+/// The words the two texts differ by: what was said and left out, and what
+/// was written and not said.
+fn diff_line(diff: &[DiffSegment]) -> Option<String> {
+    let removed: Vec<String> = diff
+        .iter()
+        .filter(|segment| segment.kind == "removed")
+        .map(|segment| segment.text.clone())
+        .collect();
+    let inserted: Vec<String> = diff
+        .iter()
+        .filter(|segment| segment.kind == "inserted")
+        .map(|segment| segment.text.clone())
+        .collect();
+    let mut parts = Vec::new();
+    if !removed.is_empty() {
+        parts.push(format!("− {}", removed.join(" ")));
+    }
+    if !inserted.is_empty() {
+        parts.push(format!("+ {}", inserted.join(" ")));
+    }
+    (!parts.is_empty()).then(|| format!("diff: {}", parts.join(" · ")))
 }
 
 fn align_result(align: &AlignResult) -> impl IntoElement {

@@ -177,11 +177,16 @@ fn form() -> impl IntoElement {
                     move || speech::speech().with(|state| state.busy),
                     || {
                         text(move || {
-                            if speech::speech().with(|state| state.streaming) {
-                                "Streaming the audio as it is made…"
-                            } else {
-                                "Synthesizing… the first clip loads the model first."
-                            }
+                            speech::speech().with(|state| {
+                                if state.streaming {
+                                    match &state.sentence {
+                                        Some(sentence) => format!("Streaming: {sentence}"),
+                                        None => "Streaming the audio as it is made…".to_owned(),
+                                    }
+                                } else {
+                                    "Synthesizing… the first clip loads the model first.".to_owned()
+                                }
+                            })
                         })
                         .text_xs()
                         .text_color(move || theme().muted_foreground)

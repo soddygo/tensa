@@ -221,6 +221,8 @@ pub struct SpeechState {
     pub stream: bool,
     /// Whether a stream is being played right now.
     pub streaming: bool,
+    /// The sentence a streaming `IndexTTS` synthesis is on, while one runs.
+    pub sentence: Option<String>,
     /// The name a cloned voice is saved under, as typed.
     pub save_name: String,
     /// Whether the chunks of the text were previewed, and how they split.
@@ -263,6 +265,7 @@ impl Default for SpeechState {
             advanced: false,
             stream: false,
             streaming: false,
+            sentence: None,
             save_name: String::new(),
             chunks: Vec::new(),
             busy: false,
@@ -477,10 +480,16 @@ fn stream_generate(request: SpeechRequest, title: String) {
     speech().update(|state| {
         state.busy = true;
         state.streaming = true;
+        state.sentence = None;
         state.error = None;
     });
+    let index_tts = request.model.contains("indextts");
     runner::root_spawn(async move {
-        let mut items = api::speech::stream_speech(&request);
+        let mut items = if index_tts {
+            api::speech::stream_indextts(&request)
+        } else {
+            api::speech::stream_speech(&request)
+        };
         let mut player: Option<crate::audio::output::PcmPlayer> = None;
         let mut bytes: Vec<u8> = Vec::new();
         let mut sample_rate = 48_000_u32;
@@ -502,6 +511,12 @@ fn stream_generate(request: SpeechRequest, title: String) {
                         player.push(&chunk);
                     }
                 }
+                api::speech::StreamItem::Utterance { index, total, text } => {
+                    let preview: String = text.chars().take(48).collect();
+                    speech().update(move |state| {
+                        state.sentence = Some(format!("{index}/{total}: {preview}"));
+                    });
+                }
                 api::speech::StreamItem::Failed(message) => failure = Some(message),
             }
         }
@@ -510,6 +525,7 @@ fn stream_generate(request: SpeechRequest, title: String) {
         speech().update(|state| {
             state.busy = false;
             state.streaming = false;
+            state.sentence = None;
         });
         if let Some(message) = failure {
             speech().update(|state| state.error = Some(message));

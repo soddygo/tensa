@@ -833,3 +833,31 @@ fn a_kids_preset_storyboard_loads_and_is_editable() {
     app.type_text("label:Shows >> nth=0", "a smiling star over the forest")
         .unwrap();
 }
+
+#[test]
+#[allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "a test writes its fixture before the engine, which the async file system needs"
+)]
+fn a_dual_transcript_lists_the_words_the_two_texts_differ_by() {
+    let file = audio_fixture("tensa-studio-flow-diff.wav");
+    let mut dual = StubResponse::default();
+    dual.status = 200;
+    dual.body = br#"{"verbatim":"um hello there","clean":"hello there","words":[],"fillers":[{"text":"um","start":0.0,"end":0.2}],"diff":[{"kind":"keep","text":"hello"},{"kind":"removed","text":"um"},{"kind":"inserted","text":"please"}],"metrics":{}}"#
+        .to_vec();
+    let mut app = start_with(
+        vec![],
+        vec![("POST http://127.0.0.1:8420/v1/audio/transcribe/dual", dual)],
+    );
+    app.on_pick_paths(vec![file]).unwrap();
+    app.press("role:button[ASR]").unwrap();
+    app.press("role:button[Choose a file]").unwrap();
+    app.wait_for("text:tensa-studio-flow-diff.wav").unwrap();
+    app.press("role:button[Transcribe]").unwrap();
+    app.wait_for("text:As said and as written").unwrap();
+    app.wait_until("the diff", WAIT, |screen| {
+        shows_containing_screen(screen, "diff: − um · + please")
+    })
+    .unwrap();
+}

@@ -281,6 +281,7 @@ fn clip_row(id: ReadSignal<String>) -> impl IntoElement {
                 }
             },
         ))
+        .child(recorded_play_button(id))
         .child(secondary_button(
             if this_recording() { "Stop" } else { "Record" },
             move || {
@@ -298,6 +299,35 @@ fn clip_row(id: ReadSignal<String>) -> impl IntoElement {
                 recording::delete_clip(&id.get_untracked());
             },
         ))
+}
+
+/// Plays the recording of a clip, once it has one.
+fn recorded_play_button(id: ReadSignal<String>) -> impl IntoElement {
+    let recorded = move || {
+        recording::recording().with(|state| {
+            state
+                .active
+                .as_ref()
+                .and_then(|dataset| dataset.clips.iter().find(|clip| clip.id == id.get()))
+                .is_some_and(|clip| clip.recorded)
+        })
+    };
+    when(recorded, move || {
+        let url = recording::recording().with(|state| {
+            state.active_name().map(|name| {
+                crate::store::url(&format!(
+                    "/v1/audio/datasets/{}/clips/{}/audio",
+                    crate::api::encode_path(name),
+                    crate::api::encode_path(&id.get_untracked())
+                ))
+            })
+        });
+        let Some(url) = url else {
+            return view().into_element();
+        };
+        crate::ui::playback::play_button(format!("dataset-clip-{}", id.get_untracked()), url)
+            .into_element()
+    })
 }
 
 /// The text of the next clips, its delivery, and the button that adds them.
