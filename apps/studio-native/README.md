@@ -54,7 +54,9 @@ nsh package --target macos        # -> .nsh/out/Tensa Studio.app
 `nsh.json`'s `macos.infoPlist` carries what the packaged app asks the system
 for: the microphone's usage description and the App Transport Security
 exceptions that let it reach the server over plain HTTP. `cargo run` gets the
-same keys from `Info.macos.plist`, embedded through the linker by `build.rs`.
+same keys from `Info.macos.plist`, embedded through the linker by `build.rs`;
+it has no bundle identifier on purpose, as a bare executable with one makes
+NSH start `UNUserNotificationCenter`, which aborts outside an app bundle.
 
 ## Layout
 
