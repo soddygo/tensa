@@ -1,7 +1,7 @@
 //! The Speech page: what to say and how, on the left; the clip made and the
 //! clips kept, to play and save, on the right.
 
-use nsh_base::{button, theme};
+use nsh_base::{SliderValue, button, slider, theme};
 use nsh_core::prelude::*;
 
 use crate::{
@@ -527,12 +527,85 @@ fn advanced_indextts() -> impl IntoElement {
             || speech::speech().with(|state| state.greedy),
             |on| speech::update(move |state| state.greedy = on),
         ))
+        .child(emotion_sliders())
         .child(clip_picker(
             "Emotion clip",
             |state| state.emo_audio.clone(),
             speech::pick_emo_audio,
             speech::drop_emo_audio,
         ))
+}
+
+/// The 8 emotions `IndexTTS` reads, as the web Studio names them.
+const EMOTION_LABELS: [&str; 8] = [
+    "Happy / 高兴",
+    "Angry / 愤怒",
+    "Sad / 悲伤",
+    "Afraid / 恐惧",
+    "Disgusted / 反感",
+    "Melancholic / 低落",
+    "Surprised / 惊讶",
+    "Calm / 平静",
+];
+
+/// The 8-class emotion vector, slider by slider, with a reset.
+fn emotion_sliders() -> impl IntoElement {
+    view()
+        .flex_col()
+        .gap_2()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    text("Emotions")
+                        .text_xs()
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(secondary_button("Reset emotions", speech::reset_emotions)),
+        )
+        .children((0..8).map(emotion_slider))
+}
+
+fn emotion_slider(index: usize) -> impl IntoElement {
+    let value = move || speech::speech().with(|state| state.emo_vector[index]);
+    view()
+        .flex_col()
+        .gap_1()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    text(EMOTION_LABELS[index])
+                        .text_xs()
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(
+                    text(move || format!("{:.2}", value()))
+                        .text_xs()
+                        .tabular_nums()
+                        .text_color(move || theme().muted_foreground),
+                ),
+        )
+        .child(
+            slider()
+                .accessibility_label(EMOTION_LABELS[index])
+                .value(move || Some(SliderValue::Single(f64::from(value()))))
+                .min(0.0)
+                .max(1.0)
+                .step(0.05)
+                .track_style(|style| style.w_full().h(px(14.0)))
+                .thumb_style(|style| style.size(px(12.0)))
+                .on_change(move |next: &SliderValue| {
+                    if let SliderValue::Single(next) = next {
+                        #[allow(clippy::cast_possible_truncation)] // 0..=1, snapped to 0.05
+                        speech::set_emotion(index, *next as f32);
+                    }
+                }),
+        )
 }
 
 fn reference_audio() -> impl IntoElement {

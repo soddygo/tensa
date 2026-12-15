@@ -15,6 +15,20 @@ use crate::{
     store::media as runner,
 };
 
+/// Sets one of the 8 emotion sliders (`0..=1`).
+pub fn set_emotion(index: usize, value: f32) {
+    update(move |state| {
+        if let Some(slot) = state.emo_vector.get_mut(index) {
+            *slot = value.clamp(0.0, 1.0);
+        }
+    });
+}
+
+/// Puts every emotion slider back to zero.
+pub fn reset_emotions() {
+    update(|state| state.emo_vector = [0.0; 8]);
+}
+
 /// Two sample texts to start from, as the web Studio offers.
 pub const SAMPLE_TEXTS: [(&str, &str); 2] = [
     (
@@ -244,6 +258,9 @@ pub struct SpeechState {
     pub cfg_zero_star: bool,
     /// The emotion vector, for `IndexTTS` (`happy:0.6,calm:0.2`).
     pub emo: String,
+    /// The 8-class emotion sliders, for `IndexTTS`: happy, angry, sad,
+    /// afraid, disgusted, melancholic, surprised, calm.
+    pub emo_vector: [f32; 8],
     /// How strongly the emotion vector applies.
     pub emo_alpha: String,
     /// The language model's top-k, for `IndexTTS`.
@@ -306,6 +323,7 @@ impl Default for SpeechState {
             trim_vad: true,
             cfg_zero_star: true,
             emo: String::new(),
+            emo_vector: [0.0; 8],
             emo_alpha: "1.0".to_owned(),
             top_k: "3".to_owned(),
             paragraph_pause_ms: "600".to_owned(),
@@ -535,6 +553,11 @@ pub fn generate() -> bool {
             emo_audio_base64: state.emo_audio.as_ref().map(|audio| audio.base64.clone()),
             language: (state.engine == TtsEngine::IndexTts).then(|| state.language.clone()),
             emo: (!state.emo.trim().is_empty()).then(|| state.emo.trim().to_owned()),
+            emo_vector: state
+                .emo_vector
+                .iter()
+                .any(|value| *value > 0.001)
+                .then_some(state.emo_vector),
             emo_alpha: number::<f32>(&state.emo_alpha),
             top_k: number::<u32>(&state.top_k),
             paragraph_pause_ms: number::<u32>(&state.paragraph_pause_ms),
