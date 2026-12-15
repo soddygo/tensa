@@ -32,17 +32,40 @@ The tests run the real engine headless (`nsh-testing`): the network is a stub
 and the streams are scripts, so no server is needed. The `nsh` CLI (0.9) is
 only needed for `nsh test --target macos` (screenshots) and `nsh package`.
 
+## Package
+
+```sh
+nsh package --target macos        # -> .nsh/out/Tensa Studio.app
+```
+
+`nsh.json`'s `macos.infoPlist` carries what the packaged app asks the system
+for: the microphone's usage description and the App Transport Security
+exceptions that let it reach the server over plain HTTP. `cargo run` gets the
+same keys from `Info.macos.plist`, embedded through the linker by `build.rs`.
+
 ## Layout
 
 ```text
-src/lib.rs       the root component and the UI set
-src/main.rs      the executable: the desktop backend of this OS
-src/shell.rs     the rail of tabs, the telemetry bar, the selected page
-src/store.rs     the state and what changes it: server config, runtime, chat
-src/api/         the server's API: JSON shapes, request/response calls, SSE
-src/pages/       one file per tab (chat, runtime)
-src/ui/          the app's components over nsh-base's look-less ones, icons
-tests/flows.rs   the user's flows, headless
+src/lib.rs            the root component and the UI set
+src/main.rs           the executable: the desktop backend of this OS
+src/shell.rs          the rail of tabs, the telemetry bar, the selected page
+src/store/            the state and what changes it: server config, runtime,
+                      chat, users, settings, and one module per page (speech,
+                      asr, music, video, svg, kids), with the root task
+                      runner and the job follower in store/media.rs
+src/api/              the server's API: JSON shapes (dto), request/response
+                      calls (client), streams (sse, sse_reqwest), the three
+                      chat protocols, and one module per capability (speech,
+                      media)
+src/audio/            the player (NSH's AudioPlayer) and the microphone (cpal)
+src/pages/            one file per tab (chat, speech, asr, music, video, svg,
+                      kids, runtime)
+src/ui/               the app's components over nsh-base's look-less ones:
+                      controls, form fields, parts, playback, icons
+tests/flows.rs        the user's flows, headless
+build.rs              links Info.macos.plist into the macOS executable
+Info.macos.plist      the microphone's use and the ATS exceptions for `cargo run`
+App.test.tsx          the macOS screenshots (needs `nsh` and a server)
 ```
 
 ## Status
@@ -75,5 +98,11 @@ Phases 0–3 of `specs/native-studio-impl-plan.md`:
   shown, the episode rendered and played.
 - **Runtime**: load, unload, the jobs and the server's info.
 
-Not yet: the macOS CI job, packaging (`nsh package`), and the upstream PR
-(Phase 4).
+- **CI**: a `studio-native` job in `.github/workflows/build.yml` checks the
+  format, runs clippy with the pedantic lints and the tests on a macOS
+  runner, without touching the tensa workspace.
+- **Packaging**: `nsh package --target macos` builds `.nsh/out/Tensa
+  Studio.app`; the keys the app needs (microphone, HTTP to the server) are in
+  `nsh.json`.
+
+The one thing left is the upstream pull request.

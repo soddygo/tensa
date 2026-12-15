@@ -59,6 +59,8 @@
 
 ## Phase 4 — 打包与上游 PR
 
+状态：**进行中**（2026-12-15）。4.1 CI job（`.github/workflows/build.yml` 的 `studio-native`：nightly fmt check、clippy pedantic、nextest、doc tests，macOS runner，独立 workspace 缓存）；4.2 `nsh package --target macos` 验证通过，产物 `.nsh/out/Tensa Studio.app`，`nsh.json` 的 `macos.infoPlist` 带上麦克风用途与 ATS 例外；4.3 根 README 增补 “Native Tensa Studio” 小节，`apps/studio-native/README.md` 更新布局/打包/状态。4.4 `tensa studio` 子命令暂不做（见 “待确认事项”）；4.5 rebase 与 PR 等用户本地验收后决定。
+
 | # | 任务 | 完成标准 |
 |---|---|---|
 | 4.1 | CI：`build.yml` 增加独立 job（macOS runner）：`cargo clippy --all-targets -- -D warnings` + `cargo nextest run`，不触碰主 workspace | CI 绿 |

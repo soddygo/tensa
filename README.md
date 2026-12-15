@@ -297,6 +297,20 @@ FORK_ID=$(curl -s -X POST http://127.0.0.1:8420/v1/state/fork \
 
 ---
 
+## Native Tensa Studio (macOS, optional)
+
+`apps/studio-native` is a native desktop client for a running `tensa serve`: the same pages as the web Studio (Chat, Speech, Transcribe, Music, Video, SVG, Kids, Runtime), written in Rust on [NSH](https://nsh.dev) 0.9 with the platform's own controls, player, camera-style file pickers and a `WKWebView` for HTML artifacts. It is its own Cargo workspace, excluded from this one: `tensa` gains no dependency from it, and the web Studio stays the default UI.
+
+```sh
+tensa serve                                        # in another terminal, on 127.0.0.1:8420
+cd apps/studio-native && cargo run                 # the window; --server/--api-key for another server
+nsh package --target macos                         # .nsh/out/Tensa Studio.app
+```
+
+`make studio-native-run`, `studio-native-check`, `studio-native-test` and `studio-native-build` wrap the same commands. The microphone needs macOS's permission (the app's `Info.plist` asks for it); the server is reached over plain HTTP on this machine. See [apps/studio-native/README.md](apps/studio-native/README.md).
+
+---
+
 ## Architecture
 
 ```text
@@ -320,7 +334,8 @@ tensa/
 │   └── unlimited-svg/ # Unlimited-SVG image-to-SVG (SAM-ViT-B + CLIP-L-14 + 64-expert MoE LLM)
 └── apps/
     ├── cli/           # Single `tensa` binary (serve, ps, models, load/unload, chat, tts, asr, music, video, svg)
-    └── studio/        # Unified 7-tab React 19 + Tailwind CSS v4 Tensa Studio UI (embedded via rust-embed)
+    ├── studio/        # Unified 7-tab React 19 + Tailwind CSS v4 Tensa Studio UI (embedded via rust-embed)
+    └── studio-native/ # Native desktop client on NSH (Rust, its own workspace; not built by the tensa workspace)
 ```
 
 ---
