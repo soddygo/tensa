@@ -53,7 +53,7 @@ tensa/
 
 ### Apple Silicon (macOS — Native Metal 2/3/4 NAX)
 
-Prerequisites: Apple Silicon Mac (Xcode CLI tools for `xcrun metal`), Rust stable toolchain (`rustup`), and `pnpm` (for building the embedded Studio UI).
+Prerequisites: Apple Silicon Mac with Xcode (the build compiles the Metal shaders with `xcrun metal`, which ships with Xcode and not with the Command Line Tools alone: `xcode-select -p` must name `Xcode.app`, or set `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer` for the build), Rust stable toolchain (`rustup`), and `pnpm` (for building the embedded Studio UI).
 
 ```bash
 git clone https://github.com/tyrchen/tensa.git

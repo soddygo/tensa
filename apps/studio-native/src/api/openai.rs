@@ -73,6 +73,8 @@ impl Reducer {
                     stop_reason: Some(reason.to_owned()),
                     state_id,
                     response_id: None,
+                    input_tokens: None,
+                    cached_tokens: None,
                 });
             }
         } else if !frame["usage"].is_null() {
@@ -82,6 +84,8 @@ impl Reducer {
                 stop_reason: None,
                 state_id,
                 response_id: None,
+                input_tokens: None,
+                cached_tokens: None,
             });
         }
         events
@@ -141,7 +145,9 @@ pub fn build_request(
     options: &RequestOptions,
 ) -> StreamRequest {
     let mut messages = Vec::new();
-    if !options.prefill
+    // A saved state holds the system prompt already, as the web Studio's
+    // continuation sends none; a prefill continuation sends the history whole.
+    if options.base_state_id.is_none()
         && let Some(system) = options
             .system
             .as_deref()
@@ -151,7 +157,21 @@ pub fn build_request(
         messages.push(json!({ "role": "system", "content": system }));
     }
     for message in history {
-        let mut entry = json!({ "role": message.role, "content": message.content });
+        // An image the user attached makes the content parts: the image by
+        // its data URL, then the text (the web Studio's).
+        let content = if message.role == Role::User && !message.images.is_empty() {
+            let mut parts = Vec::new();
+            for image in &message.images {
+                parts.push(json!({ "type": "image_url", "image_url": { "url": image } }));
+            }
+            if !message.content.is_empty() {
+                parts.push(json!({ "type": "text", "text": message.content }));
+            }
+            Value::Array(parts)
+        } else {
+            Value::String(message.content.clone())
+        };
+        let mut entry = json!({ "role": message.role, "content": content });
         if message.role == Role::Assistant && !message.reasoning.is_empty() {
             entry["reasoning_content"] = json!(message.reasoning);
         }
@@ -236,6 +256,8 @@ mod tests {
                     stop_reason: Some("stop".to_owned()),
                     state_id: Some("s9".to_owned()),
                     response_id: None,
+                    input_tokens: None,
+                    cached_tokens: None,
                 },
                 StreamEvent::Started {
                     input_tokens: 3,
@@ -246,6 +268,8 @@ mod tests {
                     stop_reason: None,
                     state_id: None,
                     response_id: None,
+                    input_tokens: None,
+                    cached_tokens: None,
                 },
                 StreamEvent::Done,
             ]
@@ -279,6 +303,8 @@ mod tests {
                     stop_reason: Some("tool_calls".to_owned()),
                     state_id: Some("s3".to_owned()),
                     response_id: None,
+                    input_tokens: None,
+                    cached_tokens: None,
                 },
                 StreamEvent::Done,
             ]
@@ -310,7 +336,6 @@ mod tests {
                 save_state: true,
                 json_schema: None,
                 base_state_id: None,
-                prefill: false,
             },
         );
         let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
@@ -319,6 +344,43 @@ mod tests {
         assert_eq!(body["stream_options"]["include_usage"], true);
         assert_eq!(body["reasoning_effort"], "high");
         assert_eq!(body["presence_penalty"], 0.1);
+        assert!(body["state_id"].is_null());
+    }
+
+    #[test]
+    fn test_should_send_no_system_message_with_a_saved_state() {
+        let history = [ChatMessage::new("u".to_owned(), Role::User, "Hi")];
+        let mut options = RequestOptions {
+            model: "qwen4-instant".to_owned(),
+            max_tokens: 2048,
+            temperature: 0.2,
+            top_p: 0.9,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            system: Some("Be brief.".to_owned()),
+            reasoning_effort: ReasoningEffort::Auto,
+            save_state: true,
+            json_schema: None,
+            base_state_id: Some("s0".to_owned()),
+        };
+        let body = |options: &RequestOptions| -> Value {
+            let request = build_request(
+                "http://127.0.0.1:8420/v1/chat/completions",
+                Vec::new(),
+                &history,
+                options,
+            );
+            serde_json::from_str(request.body.as_deref().unwrap()).unwrap()
+        };
+        let pinned = body(&options);
+        assert_eq!(pinned["state_id"], "s0");
+        // The state holds the prompt already: it does not go again.
+        assert_eq!(pinned["messages"][0]["role"], "user", "{pinned}");
+        // A prefill continuation sends no state, and the prompt with the history.
+        options.base_state_id = None;
+        let prefill = body(&options);
+        assert!(prefill["state_id"].is_null());
+        assert_eq!(prefill["messages"][0]["role"], "system", "{prefill}");
     }
 
     #[test]
@@ -327,5 +389,42 @@ mod tests {
             read(&[data(r#"{"error":{"message":"nope"}}"#)]),
             vec![StreamEvent::Failed("nope".to_owned())]
         );
+    }
+
+    #[test]
+    fn test_should_send_an_attached_image_as_a_part_before_the_text() {
+        let mut user = ChatMessage::new("u".to_owned(), Role::User, "What is this?");
+        user.images = vec!["data:image/jpeg;base64,/9j/".to_owned()];
+        let request = build_request(
+            "http://127.0.0.1:8420/v1/chat/completions",
+            Vec::new(),
+            &[
+                user,
+                ChatMessage::new("u2".to_owned(), Role::User, "And now?"),
+            ],
+            &RequestOptions {
+                model: "qwen4-instant".to_owned(),
+                max_tokens: 2048,
+                temperature: 0.2,
+                top_p: 0.9,
+                presence_penalty: 0.0,
+                frequency_penalty: 0.0,
+                system: None,
+                reasoning_effort: ReasoningEffort::Auto,
+                save_state: false,
+                json_schema: None,
+                base_state_id: None,
+            },
+        );
+        let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            body["messages"][0]["content"],
+            json!([
+                { "type": "image_url", "image_url": { "url": "data:image/jpeg;base64,/9j/" } },
+                { "type": "text", "text": "What is this?" },
+            ])
+        );
+        // A message with no image keeps its text as it was.
+        assert_eq!(body["messages"][1]["content"], "And now?");
     }
 }

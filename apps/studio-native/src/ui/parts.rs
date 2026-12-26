@@ -1,52 +1,38 @@
-//! Small pieces the pages and the header share: pills, bars and dots.
+//! Small pieces the pages and the header share: bars, dots and clocks.
 
 use std::{fmt::Write as _, rc::Rc};
 
 use nsh_base::theme;
-use nsh_core::prelude::*;
+use nsh_core::{
+    element::desktop::{MenuItem, popup_menu_at},
+    prelude::*,
+};
 
 use crate::api::dto::JobRecord;
 
-/// What a pill says about its subject.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Tone {
-    /// Nothing to warn about.
-    Neutral,
-    /// The brand's color: resident, live.
-    Accent,
-    /// Something went wrong.
-    Danger,
-}
-
-impl Tone {
-    fn colors(self) -> (AdaptiveColor, AdaptiveColor) {
-        let theme = theme();
-        match self {
-            Tone::Neutral => (theme.muted, theme.muted_foreground),
-            Tone::Accent => (theme.primary.opacity(0.15), theme.primary),
-            Tone::Danger => (theme.destructive.opacity(0.15), theme.destructive),
+/// The browser's menu on an image the page shows, as Chrome's on an
+/// `<img>`: Copy Image, and Save Image As… for one the client can write
+/// out. Opened where the right click was; `uri` is the image's `data:` URI
+/// and `name` what it is saved under, each read as the menu opens.
+pub fn image_menu(
+    uri: impl Fn() -> String + Copy + 'static,
+    name: impl Fn() -> String + Copy + 'static,
+) -> impl Fn(&ContextMenuEvent) + Clone + 'static {
+    move |event: &ContextMenuEvent| {
+        let (uri, name) = (uri(), name());
+        let to_copy = uri.clone();
+        let mut items = vec![
+            MenuItem::new("Copy Image").on_select(move || set_clipboard_image(to_copy.clone())),
+        ];
+        if crate::store::media::image_savable(&uri) {
+            items.push(
+                MenuItem::new("Save Image As…")
+                    // A menu item's action may run more than once.
+                    .on_select(move || crate::store::media::save_image(uri.clone(), name.clone())),
+            );
         }
+        drop(popup_menu_at(items, event.page_position));
     }
-}
-
-/// A small rounded label (`device · 12.4 GiB / 64 GiB`, `qwen4 · ready`), in
-/// the look of `tone`, which may follow the state it names.
-pub fn pill(
-    content: impl IntoReactive<SharedString>,
-    tone: impl Fn() -> Tone + 'static,
-) -> impl IntoElement {
-    let tone = Rc::new(tone);
-    let fill_tone = tone.clone();
-    view()
-        .px_2()
-        .py_1()
-        .rounded(px(6.0))
-        .bg(move || fill_tone().colors().0)
-        .child(
-            text(content)
-                .text_xs()
-                .text_color(move || tone().colors().1),
-        )
 }
 
 /// A bar `width` points wide showing `fraction` of a whole (GPU memory
@@ -63,50 +49,6 @@ pub fn bar(width: f32, fraction: impl Fn() -> f32 + 'static) -> impl IntoElement
                 .rounded(px(3.0))
                 .bg(move || theme().primary)
                 .w(move || px(width * fraction().clamp(0.0, 1.0))),
-        )
-}
-
-/// A meter of `levels` (0..1 each) drawn as bars across `width`, the newest
-/// at the right: a recording's loudness over time.
-#[allow(clippy::cast_precision_loss)] // bar counts as pixels
-pub fn meter(
-    width: Points,
-    height: Points,
-    levels: impl Fn() -> Vec<f32> + 'static,
-) -> impl IntoElement {
-    view()
-        .w(width)
-        .h(height)
-        .rounded(px(6.0))
-        .bg(move || theme().muted)
-        .overflow_hidden()
-        .child(
-            canvas(move || {
-                let levels = levels();
-                let count = levels.len().max(1);
-                let total = width.0;
-                let bar_w = (total / count as f32).max(1.0);
-                let gap = (bar_w * 0.3).min(1.5);
-                let painter = Painter::new()
-                    .fill_color(color(theme().primary))
-                    .stroke_color(color(theme().primary));
-                levels
-                    .iter()
-                    .enumerate()
-                    .fold(painter, |painter, (index, level)| {
-                        let bar_h = (*level * height.0 * 0.9).max(1.5);
-                        let x = index as f32 * bar_w;
-                        let y = (height.0 - bar_h) / 2.0;
-                        painter
-                            .begin_path()
-                            .round_rect(
-                                Bounds::new(point(px(x), px(y)), size(px(bar_w - gap), px(bar_h))),
-                                px(1.0),
-                            )
-                            .fill()
-                    })
-            })
-            .size_full(),
         )
 }
 
@@ -333,6 +275,16 @@ pub fn job_progress(job: impl Fn() -> Option<JobRecord> + 'static) -> impl IntoE
                 })
             },
         ))
+}
+
+/// `word` as the web's `capitalize` shows it: its first letter upper-case,
+/// the rest as it is (`Natural`).
+#[must_use]
+pub fn capitalized(word: &str) -> String {
+    let mut letters = word.chars();
+    letters.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(letters).collect()
+    })
 }
 
 /// `m:ss` of a duration in milliseconds.

@@ -5,7 +5,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::api::client::{self, ApiResult};
+use crate::api::client::{self, ApiError, ApiResult};
+
+/// What the web Studio says of an answer that is no JSON object.
+pub const NO_ANSWER: &str = "Server returned an empty or invalid JSON response from /v1/decide.";
 
 /// The model the web Studio asks when the server has none in its list.
 pub const DEFAULT_MODEL: &str = "strands-decider-e2b";
@@ -81,9 +84,15 @@ impl QuestionKind {
                     .map(str::trim)
                     .filter(|line| !line.is_empty())
                     .map(|line| match line.find(':') {
-                        Some(at) if at > 0 => {
-                            (line[..at].trim().to_owned(), json!(line[at + 1..].trim()))
-                        }
+                        // A description only when one was written, as the web's
+                        // `trim() || null`.
+                        Some(at) if at > 0 => (
+                            line[..at].trim().to_owned(),
+                            json!(line[at + 1..].trim())
+                                .as_str()
+                                .filter(|description| !description.is_empty())
+                                .map_or(Value::Null, |description| json!(description)),
+                        ),
                         _ => (line.to_owned(), Value::Null),
                     })
                     .collect();
@@ -146,16 +155,6 @@ pub enum DecisionAnswer {
 }
 
 impl DecisionAnswer {
-    /// The kind's word, for the page's badge.
-    #[must_use]
-    pub fn kind(&self) -> &'static str {
-        match self {
-            DecisionAnswer::Noul { .. } => "noul",
-            DecisionAnswer::Choice { .. } => "choice",
-            DecisionAnswer::Score { .. } => "score",
-        }
-    }
-
     /// The one line the web Studio sums an answer up in.
     #[must_use]
     pub fn summary(&self) -> String {
@@ -183,7 +182,9 @@ impl DecisionAnswer {
                 ..
             } => (probabilities, Some(legend)),
         };
-        let mut rows: Vec<(String, f64, Option<String>)> = probabilities
+        // In the server's order, as the web lists them: the order the
+        // criteria were asked in (a score's rubric, lowest first).
+        probabilities
             .iter()
             .map(|(name, value)| {
                 let probability = value.as_f64().unwrap_or(0.0);
@@ -192,9 +193,7 @@ impl DecisionAnswer {
                     .and_then(Value::as_str);
                 (name.clone(), probability, described.map(str::to_owned))
             })
-            .collect();
-        rows.sort_by(|a, b| b.1.total_cmp(&a.1));
-        rows
+            .collect()
     }
 }
 
@@ -244,14 +243,55 @@ impl DecideResponse {
     }
 }
 
-/// Asks the decider: one pass over `request`'s state and questions.
+/// Asks the decider: one pass over `request`'s state and questions, reading
+/// its answer and its refusals as the web Studio's page does.
 ///
 /// # Errors
 ///
-/// [`client::ApiError`] when the server refuses or cannot answer.
+/// [`client::ApiError`] when the server refuses or cannot answer; the
+/// refusal's body is already the page's word for it ([`said`]).
 pub async fn run(request: &DecideRequest) -> ApiResult<DecideResponse> {
     let body = client::json(request)?;
-    client::write("POST", "/v1/decide", &body).await
+    let response = client::send(client::request("POST", "/v1/decide").body(body)).await?;
+    let status = response.status();
+    let raw = response.text();
+    let data = serde_json::from_str::<Value>(&raw).ok();
+    if !response.ok() {
+        // The `error` string, else its `message`, else the body as it came,
+        // else the status: the web's chain.
+        let message = data.as_ref().and_then(|data| {
+            let error = data.get("error")?;
+            error.as_str().map(str::to_owned).or_else(|| {
+                error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+        });
+        let body = message.unwrap_or_else(|| {
+            if raw.trim().is_empty() {
+                format!("HTTP {status}")
+            } else {
+                raw.trim().to_owned()
+            }
+        });
+        return Err(ApiError::Http { status, body });
+    }
+    let Some(object) = data.filter(Value::is_object) else {
+        return Err(ApiError::Decode(NO_ANSWER.to_owned()));
+    };
+    serde_json::from_value::<DecideResponse>(object)
+        .map_err(|_| ApiError::Decode(NO_ANSWER.to_owned()))
+}
+
+/// What the page says of a failed ask: the refusal's own words as read
+/// above, without the status the client's wording would put before them.
+#[must_use]
+pub fn said(error: &ApiError) -> String {
+    match error {
+        ApiError::Http { body, .. } => body.clone(),
+        other => other.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -259,6 +299,16 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn test_should_write_the_criteria_as_typed_and_a_bare_description_as_null() {
+        let spec =
+            QuestionKind::Choice.spec("Which?", "zeta: last\nalpha: first\nmiddle:\nbare\n\n");
+        assert_eq!(
+            spec["criteria"].to_string(),
+            r#"{"zeta":"last","alpha":"first","middle":null,"bare":null}"#
+        );
+    }
 
     #[test]
     fn test_should_read_whether_the_states_prefix_came_from_the_cache() {
@@ -314,9 +364,13 @@ mod tests {
         };
         assert_eq!(by_name("route").summary(), "billing · conf 90.0%");
         assert_eq!(by_name("urgent").summary(), "P(true) = 75.0%");
+        // In the server's order (the rubric's, lowest first), not by probability.
         let rows = by_name("frustration").probabilities();
-        assert_eq!(rows[0].0, "1");
-        assert_eq!(rows[0].1, 0.75);
-        assert_eq!(rows[0].2.as_deref(), Some("annoyed"));
+        assert_eq!(rows[0].0, "0");
+        assert_eq!(rows[0].1, 0.25);
+        assert_eq!(rows[0].2.as_deref(), Some("calm"));
+        assert_eq!(rows[1].0, "1");
+        assert_eq!(rows[1].1, 0.75);
+        assert_eq!(rows[1].2.as_deref(), Some("annoyed"));
     }
 }

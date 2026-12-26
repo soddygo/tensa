@@ -8,7 +8,10 @@ use std::{
     collections::{HashMap, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use nsh_core::prelude::HttpRequest;
@@ -66,9 +69,19 @@ pub async fn cached(url: &str) -> ApiResult<PathBuf> {
     let response = client::send(request).await?;
     let extension = extension_for(response.header("content-type"));
     let path = dir.join(format!("{key}.{extension}"));
-    tokio::fs::write(&path, &response.body)
+    // Written beside its place and moved into it whole: two fetches of one
+    // URL that overlap (a clip let go and asked for again before the first
+    // landed) never hand the player a file the other is still writing.
+    let part = dir.join(part_name(&key));
+    tokio::fs::write(&part, &response.body)
         .await
         .map_err(|error| ApiError::Network(format!("could not keep the clip: {error}")))?;
+    if let Err(error) = tokio::fs::rename(&part, &path).await {
+        let _ = tokio::fs::remove_file(&part).await;
+        return Err(ApiError::Network(format!(
+            "could not keep the clip: {error}"
+        )));
+    }
     Ok(path)
 }
 
@@ -76,6 +89,20 @@ fn hash(url: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     url.hash(&mut hasher);
     hasher.finish()
+}
+
+/// What tells two files being written for one key apart.
+static PARTS: AtomicU64 = AtomicU64::new(1);
+
+/// The name of the file a fetch of `key` is written to before it is moved
+/// into its place: this process's, and not starting with the key's own name,
+/// so [`existing`] never finds it half written.
+fn part_name(key: &str) -> String {
+    format!(
+        ".{key}.{}-{}.part",
+        std::process::id(),
+        PARTS.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 /// The cached file for `key`, whatever extension the first fetch gave it.
@@ -143,5 +170,24 @@ mod tests {
         assert_ne!(again, key_of(url));
         // Another clip keeps its own key.
         assert_ne!(key_of("http://127.0.0.1:8420/other"), again);
+    }
+
+    #[test]
+    fn test_should_keep_a_file_being_written_out_of_the_cache_lookups() {
+        // Two fetches of one clip that overlap write under two names, and
+        // neither is what a later lookup of the clip's key finds.
+        let key = key_of("http://127.0.0.1:8420/v1/artifacts/a");
+        let first = part_name(&key);
+        let second = part_name(&key);
+        assert_ne!(first, second);
+        for part in [first, second] {
+            assert!(!part.starts_with(&format!("{key}.")), "{part}");
+            assert!(part.starts_with(&format!(".{key}.")), "{part}");
+            assert_eq!(
+                std::path::Path::new(&part).extension(),
+                Some(std::ffi::OsStr::new("part")),
+                "{part}"
+            );
+        }
     }
 }

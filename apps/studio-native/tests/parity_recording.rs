@@ -132,9 +132,8 @@ fn last_post_body(network: &StubNetwork, path: &str) -> Option<String> {
 fn open_studio(app: &mut Headless) {
     app.press("role:button[Speech]").unwrap();
     app.press("role:button[LoRA Recording Studio]").unwrap();
-    app.wait_for("text:Datasets").unwrap();
-    app.wait_for("text:my-voice").unwrap();
-    app.press("label:my-voice").unwrap();
+    // The first dataset opens by itself, as the web Studio keeps the open
+    // one or takes the first; its clips are listed and the booth is on one.
     app.wait_for("text:Hello a").unwrap();
 }
 
@@ -148,33 +147,39 @@ fn the_studio_filters_clips_and_moves_on_with_next() {
     app.wait_for("text:good").unwrap();
     app.wait_for("text:clipping").unwrap();
     assert!(app.screen().count("text:recorded").unwrap() >= 1);
-    app.wait_for("text:1 / 4").unwrap();
-    // The style filter: only the podcast clip.
-    app.press("role:button[podcast]").unwrap();
+    // The list numbers its clips, and says each delivery capitalized.
+    app.wait_for("text:#1").unwrap();
+    app.wait_for("text:#4").unwrap();
+    app.wait_for("text:Podcast").unwrap();
+    // The booth opens on the first clip without a take: listed, and shown.
+    assert_eq!(app.screen().count("text:Hello a").unwrap(), 2);
+    // The style filter: only the podcast clip, in the list and the booth.
+    app.press("role:button[Podcast]").unwrap();
     app.wait_for_gone("text:Hello a", WAIT).unwrap();
     app.wait_for_gone("text:Hello c", WAIT).unwrap();
-    app.wait_for("text:1 / 1").unwrap();
+    assert_eq!(app.screen().count("text:Hello b").unwrap(), 2);
     app.wait_until("the podcast delivery's tip", WAIT, |screen| {
         shows_containing_screen(screen, "Tip: Relaxed, clear tech-podcast delivery")
     })
     .unwrap();
-    // The status filter over every style: the takes not graded good.
-    app.press("role:button[all]").unwrap();
-    app.wait_for("text:Hello a").unwrap();
+    // The status filter over every style: the takes not graded good, and
+    // the booth on the first of them.
+    // The style chips come first, the status chips under them.
+    app.press("role:button[All] >> nth=0").unwrap();
     app.press("role:button[Needs Check]").unwrap();
-    app.wait_for("text:Hello d").unwrap();
     app.wait_for_gone("text:Hello a", WAIT).unwrap();
     app.wait_for_gone("text:Hello b", WAIT).unwrap();
-    app.wait_for("text:1 / 2").unwrap();
+    assert_eq!(app.screen().count("text:Hello c").unwrap(), 2);
     // Next → moves the booth on through the list it shows.
     app.press("role:button[Next →]").unwrap();
-    app.wait_for("text:2 / 2").unwrap();
+    assert_eq!(app.screen().count("text:Hello d").unwrap(), 2);
+    assert_eq!(app.screen().count("text:Hello c").unwrap(), 1);
     app.press("role:button[← Prev]").unwrap();
-    app.wait_for("text:1 / 2").unwrap();
-    // Unrecorded: the list holds the one clip without a take; the booth keeps
-    // the clip chosen, as the web's does.
+    assert_eq!(app.screen().count("text:Hello c").unwrap(), 2);
+    // Next Unrecorded: the first clip without a take, other than the one
+    // shown; the filter shows it in the list.
     app.press("role:button[Unrecorded]").unwrap();
-    app.wait_for("text:1 / 1").unwrap();
+    app.wait_for("text:Hello a").unwrap();
     app.wait_for_gone("text:Hello d", WAIT).unwrap();
     // Only the list row says it: the booth keeps clip c.
     assert_eq!(
@@ -194,24 +199,36 @@ fn the_studio_filters_clips_and_moves_on_with_next() {
 fn creating_a_dataset_sends_the_seed_flag_and_a_slugged_name() {
     let (mut app, network) = start(routes());
     open_studio(&mut app);
-    // Nothing to create until named; nothing to add until typed.
-    assert!(!app.screen().enabled("role:button[Create]").unwrap());
-    assert!(!app.screen().enabled("role:button[Add clips]").unwrap());
-    app.type_text("label:New dataset", "My Podcast Voice")
+    // The new dataset's row is shut until asked for, as the web's; nothing
+    // to create until named, nothing to add until typed.
+    assert_eq!(app.screen().count("role:button[Create]").unwrap(), 0);
+    app.press("role:button[New Dataset]").unwrap();
+    app.wait_for("label:Dataset name (e.g. my-podcast-voice)…")
         .unwrap();
+    assert!(!app.screen().enabled("role:button[Create]").unwrap());
+    assert!(!app.screen().enabled("role:button[Add]").unwrap());
+    app.type_text(
+        "label:Dataset name (e.g. my-podcast-voice)…",
+        "My Podcast Voice",
+    )
+    .unwrap();
     app.wait_until("named, so it can be created", WAIT, |screen| {
         screen.enabled("role:button[Create]").unwrap()
     })
     .unwrap();
     // The checkbox is ticked by default; unticked, nothing is seeded.
     app.press(
-        "role:button[Pre-fill 70 curated bilingual prompts (Natural / Podcast / Energetic / Calm)]",
+        "role:checkbox[Pre-fill 70 curated bilingual prompts (Natural / Podcast / Energetic / \
+         Calm)]",
     )
     .unwrap();
-    app.type_text("text:Text to add as clips", "Another line.")
-        .unwrap();
+    app.type_text(
+        "text:Paste lines (auto-splits by punctuation)…",
+        "Another line.",
+    )
+    .unwrap();
     app.wait_until("typed, so clips can be added", WAIT, |screen| {
-        screen.enabled("role:button[Add clips]").unwrap()
+        screen.enabled("role:button[Add]").unwrap()
     })
     .unwrap();
     app.press("role:button[Create]").unwrap();
@@ -225,6 +242,9 @@ fn creating_a_dataset_sends_the_seed_flag_and_a_slugged_name() {
         "{body}"
     );
     assert!(body.contains(r#""seedDefaultPrompts":false"#), "{body}");
-    // The new dataset opens.
+    // The new dataset opens: the toolbar's select names it (the stub still
+    // lists the old datasets, so by its name alone; a listed one by the
+    // web's figures), and the new dataset's row is shut again.
     app.wait_for("text:my-podcast-voice").unwrap();
+    assert_eq!(app.screen().count("role:button[Create]").unwrap(), 0);
 }

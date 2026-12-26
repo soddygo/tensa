@@ -5,14 +5,16 @@
 use std::{cell::Cell, rc::Rc, time::Duration};
 
 use nsh_base::{
-    MarkdownOptions, SelectEntry, SelectItem, alert_dialog, button, dialog, select, text_view,
+    MarkdownOptions, SelectEntry, SelectItem, alert_dialog, button, checkbox, dialog, select,
+    text_view,
     text_view::{
         Block, CodeBlock, ConversionId, MarkdownPlugin, MarkdownPlugins, ParseContext, mdast,
     },
     theme,
 };
 use nsh_core::{
-    element::{SubmitBehavior, WebNavigation, input},
+    LineHeight,
+    element::{LinkedSignal, PasteEvent, ResizeMode, SubmitBehavior, WebNavigation, linked_signal},
     prelude::*,
 };
 
@@ -23,15 +25,17 @@ use crate::{
     },
     store::{self, active_conversation, chat},
     ui::{
+        area::{AreaStyle, area_bound},
         controls::{
-            avatar, avatar_tint, choice_field, field, ghost_icon_button, ghost_row_button,
-            primary_button, secondary_button, toggle_field,
+            AvatarSide, avatar, avatar_tint, field, ghost_icon_button, ghost_row_button,
+            primary_button, range_field, range_field_as, secondary_button, tick_square_sized,
+            typed_input,
         },
         icons::{IconName, Tint, icon},
         palette,
+        parts::image_menu,
         preview::{self, Artifact},
-        web,
-        web::text_mono,
+        web::{self, settings_field, text_mono},
     },
 };
 
@@ -112,15 +116,17 @@ pub fn chat_page() -> impl IntoElement {
 // --- The sidebar -------------------------------------------------------------
 
 fn sidebar(rename_target: Signal<Option<String>>, sidebar_open: Signal<bool>) -> impl IntoElement {
-    let user = store::active_user();
-    let name = signal(
-        user.as_ref()
-            .map_or_else(|| "Studio".to_owned(), |user| user.name.clone()),
-    );
-    let color = AdaptiveColor::from(
-        avatar_tint(&user.map_or_else(|| "primary".to_owned(), |user| user.avatar_color.clone()))
+    // Read as the active user changes: the avatar is whoever is active.
+    let name = move || store::active_user().map_or_else(|| "Studio".to_owned(), |user| user.name);
+    let color = move || {
+        AdaptiveColor::from(
+            avatar_tint(
+                &store::active_user()
+                    .map_or_else(|| "primary".to_owned(), |user| user.avatar_color),
+            )
             .light,
-    );
+        )
+    };
     view()
         .w(px(256.0))
         .flex_col()
@@ -143,7 +149,7 @@ fn sidebar(rename_target: Signal<Option<String>>, sidebar_open: Signal<bool>) ->
                         .gap_2()
                         .flex_1()
                         .min_w_0()
-                        .child(avatar(color, name))
+                        .child(avatar(AvatarSide::Row, color, name))
                         .child(
                             view()
                                 .flex_col()
@@ -151,8 +157,12 @@ fn sidebar(rename_target: Signal<Option<String>>, sidebar_open: Signal<bool>) ->
                                 .flex_1()
                                 .min_w_0()
                                 .child(
+                                    // The web's: `text-[15px] leading-tight
+                                    // tracking-tight`.
                                     text("Tensa Chat")
                                         .text_size(px(15.0))
+                                        .line_height(px(18.75))
+                                        .letter_spacing(px(-0.375))
                                         .font_family(crate::ui::parts::SERIF)
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .number_of_lines(1)
@@ -162,7 +172,17 @@ fn sidebar(rename_target: Signal<Option<String>>, sidebar_open: Signal<bool>) ->
                                     text(move || {
                                         let name = store::active_user()
                                             .map_or_else(|| "Studio".to_owned(), |user| user.name);
-                                        let chats = chat().with(|chat| chat.conversations.len());
+                                        // As the web's count, the server's: the empty
+                                        // conversation at hand before anything is said is not
+                                        // a chat yet.
+                                        let chats = chat().with(|chat| {
+                                            chat.conversations
+                                                .iter()
+                                                .filter(|conversation| {
+                                                    !conversation.messages.is_empty()
+                                                })
+                                                .count()
+                                        });
                                         format!("{name} · {chats} chats")
                                     })
                                     .text_size(px(10.0))
@@ -191,19 +211,6 @@ fn sidebar(rename_target: Signal<Option<String>>, sidebar_open: Signal<bool>) ->
                     move |id, _| conversation_row(id, rename_target),
                 ))),
         )
-        .child(when(
-            move || chat().with(|chat| !chat.persistent && chat.error.is_some()),
-            || {
-                view().px_3().pb_2().child(
-                    text(
-                        "The server could not be asked for conversations; they stay on this \
-                         device.",
-                    )
-                    .text_size(px(11.0))
-                    .text_color(move || theme().destructive),
-                )
-            },
-        ))
         .child(sidebar_foot())
 }
 
@@ -230,7 +237,7 @@ fn sidebar_toggle(sidebar_open: Signal<bool>) -> impl IntoElement {
         .on_press(move || {
             sidebar_open.update(|open| *open = !*open);
         })
-        .accessibility_label("Toggle the sidebar")
+        .accessibility_label("Hide sidebar")
         .rounded(px(8.0))
         .p_1p5()
         .active(|s| s.bg(side_hover()))
@@ -285,7 +292,8 @@ fn recents_header() -> impl IntoElement {
 /// is live, as the web Studio names it.
 fn sidebar_foot() -> impl IntoElement {
     let health = move || store::info().with(|info| info.health.clone());
-    let online = move || health().is_some();
+    // As the web Studio's foot: online while `/health` says `ok`.
+    let online = move || health().is_some_and(|health| health.status == "ok");
     let engine = move || health().and_then(|health| health.engine);
     let label = move || {
         if !online() {
@@ -425,7 +433,8 @@ fn new_chat_button() -> impl IntoElement {
         .flex_row()
         .items_center()
         .gap_2()
-        .h(px(36.0))
+        // `py-2 text-xs` round an edge: 34.
+        .h(px(34.0))
         .px_3()
         .rounded(px(12.0))
         .border_1()
@@ -507,7 +516,7 @@ fn conversation_row(
                 .accessibility_label(move || SharedString::from(title()))
                 // A reply streaming turns the spark, as the web's spins.
                 .child(when(streaming, move || {
-                    crate::pages::runtime::spinner(streaming)
+                    crate::ui::icons::spinning(IconName::WarmSpark, 14.0, palette::accent())
                 }))
                 .child(when(
                     move || !streaming(),
@@ -615,33 +624,26 @@ fn rename_dialog(
         })
     });
     let draft = signal(title);
-    dialog()
-        .presentation(ModalPresentation::FormSheet)
-        .on_cancel(move || rename_target.set(None))
-        .w(px(420.0))
-        .p_6()
-        .gap_4()
-        .rounded(move || theme().radius)
-        .bg(move || theme().background)
-        .child(
-            text("Rename conversation")
-                .text_lg()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().foreground),
-        )
-        .child(field("Title", draft))
-        .child(
-            view()
-                .flex_row()
-                .gap_2()
-                .justify_end()
-                .child(secondary_button("Cancel", move || rename_target.set(None)))
-                .child(primary_button("Save", move || {
-                    let id = target.get_untracked();
-                    store::rename_conversation(&id, &draft.get_untracked());
-                    rename_target.set(None);
-                })),
-        )
+    web::form_dialog(
+        "Rename conversation",
+        move || rename_target.set(None),
+        view()
+            .flex_col()
+            .gap_4()
+            .child(field("Title", draft))
+            .child(
+                view()
+                    .flex_row()
+                    .gap_2()
+                    .justify_end()
+                    .child(secondary_button("Cancel", move || rename_target.set(None)))
+                    .child(primary_button("Save", move || {
+                        let id = target.get_untracked();
+                        store::rename_conversation(&id, &draft.get_untracked());
+                        rename_target.set(None);
+                    })),
+            ),
+    )
 }
 
 // --- The conversation --------------------------------------------------------
@@ -660,13 +662,17 @@ fn conversation(settings_open: Signal<bool>, sidebar_open: Signal<bool>) -> impl
     });
     // Whether the reader is at the end: the web Studio follows a reply only
     // from within 180 px of the bottom, and leaves the view put above that.
-    let near_bottom = signal(true);
+    // At the end again as another conversation is shown, which is what the
+    // value follows; where the reader scrolls it to holds until then.
+    let near_bottom = linked_signal(move || {
+        let _ = active_id.get();
+        true
+    });
     // The first run is the page's own opening: its end at once, no glide.
     let opening = Rc::new(Cell::new(true));
     effect(move || {
         // Another conversation shown: its end, as the web's effect on the id.
         let _ = active_id.get();
-        near_bottom.set(true);
         if opening.get() {
             opening.set(false);
             scroller.scroll_to_end(false);
@@ -822,16 +828,17 @@ fn empty_conversation() -> impl IntoElement {
                         .justify_center()
                         .child(crate::ui::logo::logo(48.0)),
                 )
-                .child(
+                .child(web::heading(
                     text(move || {
                         let name = store::active_user()
                             .map_or_else(|| "Studio".to_owned(), |user| user.name);
                         format!("{}, {name}", greeting())
                     })
                     .text_size(px(30.0))
+                    .line_height(px(36.0))
                     .font_family(crate::ui::parts::SERIF)
                     .text_color(palette::text()),
-                )
+                ))
                 .child(
                     text(move || {
                         let status = status();
@@ -869,7 +876,7 @@ fn empty_conversation() -> impl IntoElement {
                         .children(STARTER_PROMPTS.into_iter().map(|(label, prompt)| {
                             button()
                                 .on_press(move || {
-                                    let _ = store::send(prompt);
+                                    let _ = store::send_starter(prompt);
                                 })
                                 .accessibility_label(label)
                                 .w(px(330.0))
@@ -960,11 +967,26 @@ fn header_row(
                 .child(title(active))
                 .child(state_chip(active)),
         )
-        .child(ghost_icon_button(
-            IconName::Sliders,
-            "Settings",
-            move || settings_open.set(true),
-        ))
+        .child(settings_button(settings_open))
+}
+
+/// The web Studio's "Parameters & JSON Schema" button: it opens the drawer
+/// and closes it again, and looks pressed while it is open.
+fn settings_button(settings_open: Signal<bool>) -> impl IntoElement {
+    button()
+        .on_press(move || settings_open.set(!settings_open.get_untracked()))
+        .accessibility_label("Toggle parameters drawer")
+        .p_2()
+        .rounded(px(8.0))
+        .style_when(settings_open, |style| style.bg(theme().accent))
+        .active(|style| style.opacity(0.7))
+        .child(icon().name(IconName::Sliders).size(16.0).tint(move || {
+            Tint::from(if settings_open.get() {
+                theme().foreground
+            } else {
+                theme().muted_foreground
+            })
+        }))
 }
 
 /// The web Studio's "Show sidebar": the panel comes back.
@@ -1044,9 +1066,15 @@ fn state_chip(active: Memo<Option<dto::Conversation>>) -> impl IntoElement {
 fn title(active: Memo<Option<dto::Conversation>>) -> impl IntoElement {
     text(move || {
         active.with(|conversation| {
-            conversation
-                .as_ref()
-                .map_or_default(|conversation| conversation.title.clone())
+            conversation.as_ref().map_or_default(|conversation| {
+                // As the web's header: a conversation without messages has
+                // no title yet.
+                if conversation.messages.is_empty() {
+                    String::new()
+                } else {
+                    conversation.title.clone()
+                }
+            })
         })
     })
     .text_sm()
@@ -1070,21 +1098,16 @@ fn rename_button(
 /// The conversation's model alias, among the server's.
 fn model_choice(active: Memo<Option<dto::Conversation>>) -> impl IntoElement {
     let generating = move || active_generating(active);
-    let items: Vec<SelectItem> = store::models()
-        .with(|models| {
+    // Read as the server's list changes (a model it adds appears), as the
+    // web Studio's `<select>` reads its state.
+    let items = move || {
+        store::models().with(|models| {
             models
                 .iter()
-                .map(|model| {
-                    (
-                        SharedString::from(model.id.clone()),
-                        SharedString::from(model.id.clone()),
-                    )
-                })
+                .map(|model| SelectItem::new(model.id.clone(), model.id.clone()))
                 .collect::<Vec<_>>()
         })
-        .into_iter()
-        .map(|(value, title)| SelectItem::new(value, title))
-        .collect();
+    };
     let current = move || {
         active.with(|conversation| {
             conversation
@@ -1098,6 +1121,21 @@ fn model_choice(active: Memo<Option<dto::Conversation>>) -> impl IntoElement {
                 .as_ref()
                 .map_or_else(String::new, |conversation| conversation.model.clone())
         })
+    };
+    // The web's is the browser's own `<select>`: as wide as its widest
+    // option, read again as the server's list changes.
+    let width = move || {
+        let ids: Vec<SharedString> = store::models().with(|models| {
+            models
+                .iter()
+                .map(|model| SharedString::from(model.id.clone()))
+                .collect()
+        });
+        px(web::select_width(
+            &ids,
+            "",
+            web::Dress::new(web::Room::Short, web::Fill::Cream).medium(),
+        ))
     };
     select()
         .items(items)
@@ -1132,18 +1170,21 @@ fn model_choice(active: Memo<Option<dto::Conversation>>) -> impl IntoElement {
         })
         .trigger(
             view()
+                .h(px(26.0))
+                .min_w(width)
                 .flex_row()
                 .items_center()
                 .gap_0p5()
-                .px_2()
-                .py_1()
+                .pl_2()
+                .pr_1()
                 .rounded(px(8.0))
                 .active(|s| s.bg(side_hover()))
                 .child(
                     text(shown)
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(side_text()),
+                        .text_color(side_text())
+                        .flex_1(),
                 )
                 .child(
                     icon()
@@ -1233,7 +1274,7 @@ fn fork_button(message: Memo<Option<ChatMessage>>) -> impl IntoElement {
                     store::fork_conversation(&conversation_id, &message_id);
                 }
             })
-            .accessibility_label("Fork from this reply's saved state")
+            .accessibility_label("Zero-prefill fork into a new branch")
             .flex_row()
             .items_center()
             .gap_1()
@@ -1308,12 +1349,13 @@ fn user_column(message: Memo<Option<ChatMessage>>) -> impl IntoElement {
         .flex_col()
         .gap_1()
         .items_end()
+        // What was said, or the images sent alone.
         .child(when(
             move || {
                 message.with(|message| {
-                    message
-                        .as_ref()
-                        .is_some_and(|message| !message.content.is_empty())
+                    message.as_ref().is_some_and(|message| {
+                        !message.content.is_empty() || !message.images.is_empty()
+                    })
                 })
             },
             move || user_bubble(message),
@@ -1328,44 +1370,6 @@ fn user_column(message: Memo<Option<ChatMessage>>) -> impl IntoElement {
             },
             move || error_note(message),
         ))
-        // A turn that ended with the user's message (its empty reply was
-        // stopped away): the way to ask again.
-        .child(when(
-            {
-                let is_last = is_last_reply(&message);
-                move || {
-                    is_last()
-                        && chat().with(|chat| chat.streaming.is_empty())
-                        && message.with(|message| {
-                            message
-                                .as_ref()
-                                .is_some_and(|message| message.error.is_none())
-                        })
-                }
-            },
-            move || retry_row(message),
-        ))
-}
-
-/// The Retry under a user message that has no reply.
-fn retry_row(message: Memo<Option<ChatMessage>>) -> impl IntoElement {
-    view().mt_1().child(when(
-        move || {
-            message.with(|message| {
-                message
-                    .as_ref()
-                    .is_some_and(|message| message.role == Role::User)
-            })
-        },
-        move || {
-            ghost_row_button(IconName::Refresh, "Retry the reply", move || {
-                let conversation_id = chat().with(|chat| chat.active.clone());
-                if let Some(conversation_id) = conversation_id {
-                    let _ = store::retry_last(&conversation_id);
-                }
-            })
-        },
-    ))
 }
 
 /// The assistant's message: its warm spark at the left, then what it thought,
@@ -1389,7 +1393,7 @@ fn assistant_row(
                 .justify_center()
                 // The spark turns while the reply streams, as the web's spins.
                 .child(when(streaming, move || {
-                    crate::pages::runtime::spinner(streaming)
+                    crate::ui::icons::spinning(IconName::WarmSpark, 20.0, palette::accent())
                 }))
                 .child(when(
                     move || !streaming(),
@@ -1664,7 +1668,7 @@ fn continue_note(
                             text("Continue generating")
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette::segment()),
+                                .text_color(palette::on_accent()),
                         ),
                 )
         },
@@ -1744,13 +1748,16 @@ fn longest_backtick_run(code: &str) -> usize {
 struct BlockState {
     /// The block's id (see [`code_block_id`]).
     block_id: String,
+    /// The fence's language, as the web's `normLang` reads it.
+    language: String,
     /// The view the user picked, over the default.
     user_view: Signal<Option<PreviewMode>>,
     /// Whether the expanded dialog is up.
     expanded: Signal<bool>,
     /// The preview's reload nonce.
     reload: Signal<u32>,
-    /// Where its JavaScript runs (the web's Execution runtime).
+    /// Where its JavaScript runs (the web's Execution runtime): this
+    /// block's own, as the web's `runTarget` is each artifact's.
     target: Signal<store::CodeRuntime>,
 }
 
@@ -1772,10 +1779,11 @@ fn code_block_card(
     let artifact = Artifact::of(&language, &code.code);
     let state = BlockState {
         block_id: code_block_id(&message_id, &code),
+        language: language.trim().to_ascii_lowercase(),
         user_view: signal(None),
         expanded: signal(false),
         reload: signal(0),
-        target: signal(store::code_runtime().with(|choice| choice.0)),
+        target: signal(store::CodeRuntime::for_language(&language)),
     };
     // The web's default view: a complete page or component opens in
     // Preview, a stylesheet and anything still streaming in Code.
@@ -1839,7 +1847,7 @@ fn code_block_card(
         }))
 }
 
-/// The block's header, as the web's: the language, the view switch for a
+/// The block's header, as the web's: the language, Preview / Code for a
 /// page, the Execution runtime (a language that runs in both places),
 /// Run or Stop (a language that runs, once the reply is done), Reload and
 /// Expand for a page, Download and Copy.
@@ -1882,7 +1890,6 @@ fn block_head(
                         web::segmented(
                             vec![
                                 web::Segment::new("Preview", PreviewMode::Preview),
-                                web::Segment::new("Split", PreviewMode::Split),
                                 web::Segment::new("Code", PreviewMode::Code),
                             ],
                             view_mode,
@@ -1905,7 +1912,8 @@ fn block_head(
                 .child(when(move || runnable && !streaming(), {
                     let block_id = Rc::new(state.block_id.clone());
                     let code = Rc::clone(&code);
-                    move || run_button((*block_id).clone(), (*code).clone())
+                    let target = state.target;
+                    move || run_button((*block_id).clone(), (*code).clone(), target)
                 }))
                 .child(when(
                     move || previewable && view_mode() != PreviewMode::Code,
@@ -1930,7 +1938,7 @@ fn block_head(
                     let extension = extension(&language);
                     move || {
                         let download = Rc::clone(&download);
-                        ghost_icon_button(IconName::Download, "Download", move || {
+                        ghost_icon_button(IconName::Download, "Download file", move || {
                             store::save_artifact_code(extension, &download);
                         })
                     }
@@ -1939,14 +1947,12 @@ fn block_head(
         )
 }
 
-/// The web's Copy: the block on the clipboard, "Copied" for a moment.
+/// The web's Copy: its glyph and its word, the block on the clipboard, and
+/// "Copied" for a moment.
 fn copy_code_button(code: String) -> impl IntoElement {
     let copied = signal(false);
-    view()
-        .flex_row()
-        .items_center()
-        .gap_1()
-        .child(ghost_icon_button(IconName::Copy, "Copy code", move || {
+    button()
+        .on_press(move || {
             let text = code.clone();
             copied.set(true);
             drop(set_timeout(Duration::from_millis(1600), move || {
@@ -1955,12 +1961,38 @@ fn copy_code_button(code: String) -> impl IntoElement {
             store::spawn_app(async move {
                 let _ = set_clipboard_text(text).await;
             });
-        }))
-        .child(when(copied, || {
-            text("Copied")
-                .text_xs()
-                .text_color(move || theme().muted_foreground)
-        }))
+        })
+        .accessibility_label("Copy")
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .px_1p5()
+        .py_0p5()
+        .rounded(px(6.0))
+        .active(|style| style.bg(theme().accent))
+        .child(
+            icon()
+                .name(move || {
+                    if copied.get() {
+                        IconName::Check
+                    } else {
+                        IconName::Copy
+                    }
+                })
+                .size(14.0)
+                .tint(move || {
+                    Tint::from(if copied.get() {
+                        palette::accent()
+                    } else {
+                        theme().muted_foreground
+                    })
+                }),
+        )
+        .child(
+            text(move || if copied.get() { "Copied" } else { "Copy" })
+                .text_size(px(11.0))
+                .text_color(move || theme().muted_foreground),
+        )
 }
 
 /// The block's code in the text view's own frame (highlighted, scrolling,
@@ -1974,7 +2006,11 @@ fn code_frame(code: &CodeBlock) -> impl IntoElement {
 }
 
 /// Run, or Stop while the block runs, as the web's button.
-fn run_button(block_id: String, code: CodeBlock) -> impl IntoElement {
+fn run_button(
+    block_id: String,
+    code: CodeBlock,
+    target: Signal<store::CodeRuntime>,
+) -> impl IntoElement {
     let stop = block_id.clone();
     let running = {
         let block_id = block_id.clone();
@@ -1986,7 +2022,9 @@ fn run_button(block_id: String, code: CodeBlock) -> impl IntoElement {
     })
     .otherwise(move || {
         let (block_id, code) = (block_id.clone(), code.clone());
-        primary_button("Run", move || store::run_code(&block_id, &code))
+        primary_button("Run", move || {
+            store::run_code(&block_id, &code, target.get_untracked());
+        })
     })
 }
 
@@ -2024,12 +2062,13 @@ fn runtime_choice(target: Signal<store::CodeRuntime>, block_id: String) -> impl 
             "Execution runtime",
             "Execution runtime",
             move |picked: &SharedString| {
+                // This block's choice alone, as the web's `runTarget` is its
+                // own; the next block opens on its language's default.
                 if let Some(runtime) = store::CodeRuntime::ALL
                     .into_iter()
                     .find(|runtime| runtime.label() == picked.as_str())
                 {
                     target.set(runtime);
-                    store::set_code_runtime(runtime);
                 }
             },
         )
@@ -2111,15 +2150,23 @@ fn artifact_stage(
         .unwrap_or_else(|error| preview::react_error_document(&error));
     // The console is the block's own, apart from the reply's other pages.
     let preview_id = format!("preview:{}", state.block_id);
-    let loading = signal(true);
+    // Loading again as the reload or the view changes, which is what the
+    // value follows; the page's own events end it, until the next change.
+    let reload = state.reload;
+    let loading = linked_signal(move || {
+        reload.get();
+        view_mode();
+        true
+    });
     {
         let preview_id = preview_id.clone();
-        let reload = state.reload;
         effect(move || {
             reload.get();
             view_mode();
-            store::clear_console(&preview_id);
-            loading.set(true);
+            // The console empties with the change, once its commit is out:
+            // written from inside the effect, it would run the graph again.
+            let preview_id = preview_id.clone();
+            after_answer(move || store::clear_console(&preview_id));
         });
     }
     let drawn = view()
@@ -2136,7 +2183,7 @@ fn artifact_stage(
             height,
             loading,
         ))
-        .child(when(loading, loading_badge))
+        .child(when(move || loading.get(), loading_badge))
         .child(console_panel(state.block_id.clone()));
     if html_looks_truncated(artifact) {
         view()
@@ -2185,7 +2232,7 @@ fn page_web_view(
     preview_id: String,
     reload: Signal<u32>,
     height: f32,
-    loading: Signal<bool>,
+    loading: LinkedSignal<bool>,
 ) -> impl IntoElement {
     web_view_html(
         move || {
@@ -2227,15 +2274,10 @@ fn expanded_artifact(artifact: &Artifact, state: &BlockState) -> impl IntoElemen
     };
     dialog()
         .on_cancel(close)
-        .child(
-            overlay()
-                .inset_0()
-                .bg(AdaptiveColor::rgb(0x8C00_0000, 0x8C00_0000))
-                .on_press({
-                    let expanded = state.expanded;
-                    move || expanded.set(false)
-                }),
-        )
+        .child(overlay().inset_0().bg(palette::scrim()).on_press({
+            let expanded = state.expanded;
+            move || expanded.set(false)
+        }))
         .child(
             overlay()
                 .inset_0()
@@ -2293,7 +2335,8 @@ fn expanded_head(
     state: &BlockState,
     layout: Signal<PreviewMode>,
 ) -> impl IntoElement {
-    let label = artifact.label();
+    // As the web's header: the fence's language, and a file by it.
+    let language = state.language.clone();
     let download = artifact.code().to_owned();
     view()
         .flex_row()
@@ -2309,8 +2352,8 @@ fn expanded_head(
                 .items_center()
                 .gap_3()
                 .child(
-                    text(format!("{label} artifact").to_uppercase())
-                        .text_size(px(12.0))
+                    text(format!("{} artifact", language.to_uppercase()))
+                        .text_xs()
                         .font_family(crate::ui::parts::MONO)
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(palette::accent()),
@@ -2337,7 +2380,7 @@ fn expanded_head(
                 .child(ghost_icon_button(
                     IconName::Download,
                     "Download artifact",
-                    move || store::save_artifact_code(label, &download),
+                    move || store::save_artifact_code(&language, &download),
                 ))
                 .child(ghost_icon_button(
                     IconName::XClose,
@@ -2370,26 +2413,20 @@ fn expanded_code_pane(code: String) -> impl IntoElement {
 
 /// The page's console, as the web Studio's: a dark box under the preview
 /// once it wrote something, "Console (N)" with the errors counted, opened
-/// by the first error, each line in its level's color. The lines are the
-/// block's page's own.
+/// by each error as it arrives (and shut by Hide until the next one), each
+/// line in its level's color. The lines are the block's page's own, read as
+/// they come.
 fn console_panel(block_id: String) -> impl IntoElement {
-    let open = signal(false);
     let id: Memo<String> = computed(move || format!("preview:{block_id}"));
-    // The first error opens it, as the web's.
-    effect(move || {
-        if store::console_lines(&id.get())
-            .iter()
-            .any(|line| line.level == "error")
-        {
-            open.set(true);
-        }
-    });
     let lines = move || store::console_lines(&id.get());
+    let errors = computed(move || lines().iter().filter(|line| line.level == "error").count());
+    // Opened by an error as it arrives — the count of them is what the
+    // value follows — and shut by Hide until the next one: a line of
+    // another level leaves it where the reader put it.
+    let open = linked_signal(move || errors.get() > 0);
     view().child(when(
         move || !lines().is_empty(),
         move || {
-            let shown = lines();
-            let errors = shown.iter().filter(|line| line.level == "error").count();
             view()
                 .w_full()
                 .flex_col()
@@ -2418,28 +2455,34 @@ fn console_panel(block_id: String) -> impl IntoElement {
                                         .tint(move || Tint::from(console_muted())),
                                 )
                                 .child(
-                                    text(format!("Console ({})", shown.len()))
+                                    text(move || format!("Console ({})", lines().len()))
                                         .text_size(px(11.5))
                                         .font_family(crate::ui::parts::MONO)
                                         .text_color(console_muted()),
                                 )
-                                .child(when(errors > 0, move || {
-                                    view()
-                                        .px_1p5()
-                                        .rounded_full()
-                                        .bg(move || palette::danger().opacity(0.2))
-                                        .child(
-                                            text(format!(
-                                                "{errors} error{}",
-                                                if errors > 1 { "s" } else { "" }
-                                            ))
-                                            .text_size(px(10.0))
-                                            .font_family(crate::ui::parts::MONO)
-                                            .text_color(move || {
-                                                AdaptiveColor::rgb(0x00F8_7171, 0x00F8_7171)
-                                            }),
-                                        )
-                                })),
+                                .child(when(
+                                    move || errors.get() > 0,
+                                    move || {
+                                        view()
+                                            .px_1p5()
+                                            .rounded_full()
+                                            .bg(move || palette::danger().opacity(0.2))
+                                            .child(
+                                                text(move || {
+                                                    let count = errors.get();
+                                                    format!(
+                                                        "{count} error{}",
+                                                        if count > 1 { "s" } else { "" }
+                                                    )
+                                                })
+                                                .text_size(px(10.0))
+                                                .font_family(crate::ui::parts::MONO)
+                                                .text_color(move || {
+                                                    AdaptiveColor::rgb(0x00F8_7171, 0x00F8_7171)
+                                                }),
+                                            )
+                                    },
+                                )),
                         )
                         .child(
                             text(move || if open.get() { "Hide" } else { "Show" })
@@ -2447,13 +2490,14 @@ fn console_panel(block_id: String) -> impl IntoElement {
                                 .text_color(console_muted()),
                         ),
                 )
-                .child(when(open, move || console_body(shown.clone())))
+                .child(when(move || open.get(), move || console_body(id)))
         },
     ))
 }
 
-/// The console's lines, each in its level's color, in a scrolling box.
-fn console_body(shown: Vec<store::ConsoleLine>) -> impl IntoElement {
+/// The console's lines, each in its level's color, in a scrolling box; read
+/// as they come.
+fn console_body(id: Memo<String>) -> impl IntoElement {
     scroll()
         .max_h(px(144.0))
         .w_full()
@@ -2461,28 +2505,34 @@ fn console_body(shown: Vec<store::ConsoleLine>) -> impl IntoElement {
         .border_t_color(move || AdaptiveColor::rgb(0x002E_2D2A, 0x002E_2D2A))
         .px_3()
         .py_2()
-        .child(
-            view()
-                .flex_col()
-                .gap_1()
-                .children(shown.into_iter().map(|line| {
-                    text(line.text)
-                        .text_size(px(11.5))
-                        .font_family(crate::ui::parts::MONO)
-                        .text_color(move || match line.level.as_str() {
-                            "error" => AdaptiveColor::rgb(0x00F8_7171, 0x00F8_7171),
-                            "warn" => AdaptiveColor::rgb(0x00FC_D34D, 0x00FC_D34D),
-                            _ => AdaptiveColor::rgb(0x00D5_D2C9, 0x00D5_D2C9),
-                        })
-                })),
-        )
+        .child(view().flex_col().gap_1().child(each(
+            move || {
+                store::console_lines(&id.get())
+                    .into_iter()
+                    .enumerate()
+                    .collect::<Vec<_>>()
+            },
+            |line| line.0,
+            // Keyed by place, and the oldest lines go once the console is
+            // full: read as the line at a place changes.
+            |line, _| {
+                let level = move || line.with(|(_, line)| line.level.clone());
+                text(move || SharedString::from(line.with(|(_, line)| line.text.clone())))
+                    .text_size(px(11.5))
+                    .font_family(crate::ui::parts::MONO)
+                    .text_color(move || match level().as_str() {
+                        "error" => AdaptiveColor::rgb(0x00F8_7171, 0x00F8_7171),
+                        "warn" => AdaptiveColor::rgb(0x00FC_D34D, 0x00FC_D34D),
+                        _ => AdaptiveColor::rgb(0x00D5_D2C9, 0x00D5_D2C9),
+                    })
+            },
+        )))
 }
 
 /// The console box's words, as the web's `text-[#A6A39A]`.
 fn console_muted() -> AdaptiveColor {
     AdaptiveColor::rgb(0x00A6_A39A, 0x00A6_A39A)
 }
-
 /// What the block's last run produced, as the web Studio shows it under
 /// the block: the runtime, how it ended, how long it took, and what it
 /// wrote; nothing while it has nothing to show.
@@ -2507,83 +2557,82 @@ fn run_panel(block_id: String) -> impl IntoElement {
     }))
 }
 
-/// The run's first line: whether it runs, in what, and how it ended;
-/// Stop while it goes, Clear output once it has something.
+/// The run's first line, as the web's: whether it runs, in what, how it
+/// ended and how long it took; Clear once it is not running.
 fn run_head(block_id: &str, run: &store::CodeRun) -> impl IntoElement {
     let running = run.state == store::CodeRunState::Running;
     let failed = run.error.is_some();
     let finished = !running && !failed;
     let clear = block_id.to_owned();
-    let mut head = view().flex_row().flex_wrap().items_center().gap_2().child(
-        text(if running {
-            "Running…".to_owned()
-        } else if run.runtime.is_empty() {
-            "Sandbox Output".to_owned()
-        } else {
-            run.runtime.clone()
-        })
-        .text_xs()
-        .font_family(crate::ui::parts::MONO)
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(palette::text()),
-    );
-    if !run.language.is_empty() && !running {
-        head = head.child(text_mono(
-            format!("· {}", run.language),
-            11.0,
-            palette::text_muted,
-        ));
-    }
-    if run.sandboxed {
-        head = head.child(text_mono("· sandboxed", 11.0, palette::text_muted));
-    }
-    if failed {
-        head = head.child(text_mono("· failed", 11.0, palette::danger));
-    }
-    head.child(view().flex_1())
+    let (exit, timed_out, millis, truncated) =
+        (run.exit_code, run.timed_out, run.duration_ms, run.truncated);
+    view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .child(
+            text(if running {
+                "Running in sandbox...".to_owned()
+            } else if run.runtime.is_empty() {
+                "Sandbox Output".to_owned()
+            } else {
+                run.runtime.clone()
+            })
+            .text_size(px(11.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(palette::text()),
+        )
+        .child(when(finished, move || {
+            run_pills(exit, timed_out, millis, truncated)
+        }))
+        .child(view().flex_1())
         .child(when(!running, move || {
             let clear = clear.clone();
-            ghost_icon_button(IconName::Trash, "Clear output", move || {
+            ghost_icon_button(IconName::Trash, "Clear sandbox output", move || {
                 store::clear_code_run(&clear);
             })
         }))
-        .child(when(finished, {
-            let (exit, timed_out, millis) = (run.exit_code, run.timed_out, run.duration_ms);
-            move || run_exit(exit, timed_out, millis)
-        }))
 }
 
-/// How the run ended: its exit code in its colour, whether it timed out,
-/// and how long it took.
-fn run_exit(exit: Option<i32>, timed_out: bool, millis: u64) -> impl IntoElement {
+/// How the run ended, as the web's pills say it: `timed out` in amber, else
+/// the exit code in its colour (`exit signal` without one); how long it
+/// took; and that the output was cut, when it was.
+fn run_pills(exit: Option<i32>, timed_out: bool, millis: u64, truncated: bool) -> impl IntoElement {
     view()
         .flex_row()
         .items_center()
         .gap_2()
         .child(text_mono(
             move || {
-                SharedString::from(match exit {
-                    Some(code) => format!("exit {code}"),
-                    None => "no exit code".to_owned(),
+                SharedString::from(if timed_out {
+                    "timed out".to_owned()
+                } else {
+                    match exit {
+                        Some(code) => format!("exit {code}"),
+                        None => "exit signal".to_owned(),
+                    }
                 })
             },
-            11.0,
+            10.0,
             move || {
-                if exit == Some(0) {
+                if timed_out {
+                    palette::accent()
+                } else if exit == Some(0) {
                     palette::ok()
                 } else {
                     palette::danger()
                 }
             },
         ))
-        .child(when(timed_out, || {
-            text_mono("timed out", 11.0, palette::danger)
-        }))
         .child(text_mono(
             move || SharedString::from(format!("{millis} ms")),
             11.0,
             palette::text_muted,
         ))
+        .child(when(truncated, || {
+            text_mono("(output truncated)", 11.0, palette::accent)
+        }))
 }
 
 /// What the run wrote, in the web's dark boxes: the web's line while it
@@ -2598,7 +2647,7 @@ fn run_output(run: &store::CodeRun) -> impl IntoElement {
         .w_full()
         .child(when(run.state == store::CodeRunState::Running, move || {
             text("Executing safely in isolated sandbox...")
-                .text_size(px(12.0))
+                .text_xs()
                 .text_color(console_muted())
         }))
         .child(when(run.error.is_some(), {
@@ -2634,37 +2683,68 @@ fn run_output(run: &store::CodeRun) -> impl IntoElement {
                 && run.error.is_none()
                 && run.stdout.is_empty()
                 && run.stderr.is_empty(),
-            || {
-                text("(no output)")
-                    .text_size(px(12.0))
-                    .text_color(console_muted())
-            },
+            || text("(no output)").text_xs().text_color(console_muted()),
         ))
-        .child(when(run.truncated, || {
-            text("Output was cut at the capture cap (64 KiB per stream).")
-                .text_size(px(10.0))
-                .text_color(palette::text_muted())
-        }))
 }
 
 fn user_bubble(message: Memo<Option<ChatMessage>>) -> impl IntoElement {
+    let images = move || {
+        message.with(|message| {
+            message
+                .as_ref()
+                .map_or_else(Vec::new, |message| message.images.clone())
+        })
+    };
+    let words = move || {
+        message.with(|message| {
+            message
+                .as_ref()
+                .map_or_default(|message| message.content.clone())
+        })
+    };
     view()
         .px_4()
         .py_2p5()
         .rounded(px(16.0))
         .bg(move || AdaptiveColor::rgb(0x00ED_EBE2, 0x0035_3430))
-        .child(
-            text(move || {
-                message.with(|message| {
-                    message
-                        .as_ref()
-                        .map_or_default(|message| message.content.clone())
-                })
-            })
-            .text_size(px(15.0))
-            .line_height(px(22.0))
-            .text_color(move || theme().foreground),
-        )
+        .flex_col()
+        .gap_2()
+        // The images the user attached, above what was said, each no larger
+        // than the web Studio's (`max-h-48 max-w-[220px]`).
+        .child(when(
+            move || !images().is_empty(),
+            move || {
+                view().flex_row().flex_wrap().gap_2().child(each(
+                    move || images().into_iter().enumerate().collect::<Vec<_>>(),
+                    |(index, _)| *index,
+                    |attached, index| {
+                        let (src, index) = (attached.get_untracked().1, index.get_untracked());
+                        image(src)
+                            .max_w(px(220.0))
+                            .max_h(px(192.0))
+                            .rounded(px(12.0))
+                            .border_1()
+                            .border_color(AdaptiveColor::rgb(0x0014_1413, 0x00F4_F3EE).opacity(0.1))
+                            .object_fit(ResizeMode::Cover)
+                            .label(format!("Attachment {}", index + 1))
+                            // The browser's menu on an image, as on a page's.
+                            .on_context_menu(image_menu(
+                                move || attached.get_untracked().1,
+                                move || format!("attachment-{}", index + 1),
+                            ))
+                    },
+                ))
+            },
+        ))
+        .child(when(
+            move || !words().is_empty(),
+            move || {
+                text(words)
+                    .text_size(px(15.0))
+                    .line_height(px(22.0))
+                    .text_color(move || theme().foreground)
+            },
+        ))
 }
 
 /// The reply's Markdown, read as streaming while the reply arrives: only the
@@ -2704,76 +2784,30 @@ fn reasoning(
 ) -> impl IntoElement {
     // Open while the reasoning streams, as the web Studio's block is, and
     // it stays open once the reply ends until the reader closes it.
-    let opened = signal(streaming());
     let streaming = Rc::new(streaming);
-    let shown = Rc::new(move || opened.get());
+    // The block is live while the reply streams and has said nothing yet:
+    // the first words of the answer end the thinking, as the web's does.
+    let thinking_now = {
+        let streaming = Rc::clone(&streaming);
+        move || {
+            streaming()
+                && message.with(|message| {
+                    message
+                        .as_ref()
+                        .is_none_or(|message| message.content.is_empty())
+                })
+        }
+    };
+    let opened = signal(thinking_now());
+    let live: Rc<dyn Fn() -> bool> = Rc::new(thinking_now);
+    let shown: Rc<dyn Fn() -> bool> = Rc::new(move || opened.get());
     view()
         .flex_col()
         .items_start()
         .gap_1()
         .w_full()
         .max_w(px(760.0))
-        .child(
-            button()
-                .on_press(move || opened.update(|open| *open = !*open))
-                .w_full()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .px_3p5()
-                .py_2()
-                .rounded(px(12.0))
-                .border_1()
-                .border_color(palette::border())
-                .bg(move || AdaptiveColor::rgb(0x00F3_F1E8, 0x002E_2D2A))
-                .accessibility_label("Toggle the thinking process")
-                .child(view().size(px(8.0)).rounded(px(4.0)).bg({
-                    let streaming = streaming.clone();
-                    move || {
-                        if streaming() {
-                            palette::accent()
-                        } else {
-                            AdaptiveColor::rgb(0x00B6_B1A4, 0x006E_6B63)
-                        }
-                    }
-                }))
-                .child(
-                    text(move || {
-                        let thinking = if streaming() {
-                            "Thinking…"
-                        } else {
-                            "Thought"
-                        };
-                        let duration = message.with(|message| {
-                            message
-                                .as_ref()
-                                .and_then(|message| message.stats.as_ref())
-                                .and_then(|stats| stats.thinking_duration_ms)
-                                .map_or_else(String::new, |ms| format!(" for {:.1}s", ms / 1000.0))
-                        });
-                        format!("{thinking}{duration}")
-                    })
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(move || AdaptiveColor::rgb(0x006B_685E, 0x00A6_A39A)),
-                )
-                .child(view().flex_1())
-                .child(
-                    icon()
-                        .name({
-                            let shown = shown.clone();
-                            move || {
-                                if shown() {
-                                    IconName::ChevronDown
-                                } else {
-                                    IconName::ChevronRight
-                                }
-                            }
-                        })
-                        .size(14.0)
-                        .tint(move || Tint::from(AdaptiveColor::rgb(0x006B_685E, 0x00A6_A39A))),
-                ),
-        )
+        .child(thinking_toggle(message, &live, &shown, opened))
         .child(when(
             {
                 let shown = shown.clone();
@@ -2800,6 +2834,68 @@ fn reasoning(
                     )
             },
         ))
+}
+
+/// The thinking block's header: its live dot, its words, and the way to
+/// open and shut it.
+fn thinking_toggle(
+    message: Memo<Option<ChatMessage>>,
+    live: &Rc<dyn Fn() -> bool>,
+    shown: &Rc<dyn Fn() -> bool>,
+    opened: Signal<bool>,
+) -> impl IntoElement {
+    let live_dot = Rc::clone(live);
+    let live_words = Rc::clone(live);
+    button()
+        .on_press(move || opened.update(|open| *open = !*open))
+        .w_full()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .px_3p5()
+        .py_2()
+        .rounded(px(12.0))
+        .border_1()
+        .border_color(palette::border())
+        .bg(move || AdaptiveColor::rgb(0x00F3_F1E8, 0x002E_2D2A))
+        .accessibility_label("Toggle the thinking process")
+        .child(view().size(px(8.0)).rounded(px(4.0)).bg(move || {
+            if live_dot() {
+                palette::accent()
+            } else {
+                AdaptiveColor::rgb(0x00B6_B1A4, 0x006E_6B63)
+            }
+        }))
+        .child(
+            text(move || {
+                let duration = message.with(|message| {
+                    message
+                        .as_ref()
+                        .and_then(|message| message.stats.as_ref())
+                        .and_then(|stats| stats.thinking_duration_ms)
+                });
+                thinking_label(live_words(), duration)
+            })
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(move || AdaptiveColor::rgb(0x006B_685E, 0x00A6_A39A)),
+        )
+        .child(view().flex_1())
+        .child(
+            icon()
+                .name({
+                    let shown = Rc::clone(shown);
+                    move || {
+                        if shown() {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        }
+                    }
+                })
+                .size(14.0)
+                .tint(move || Tint::from(AdaptiveColor::rgb(0x006B_685E, 0x00A6_A39A))),
+        )
 }
 
 fn error_note(message: Memo<Option<ChatMessage>>) -> impl IntoElement {
@@ -2834,20 +2930,24 @@ fn actions(
         .flex_row()
         .items_center()
         .gap_2()
-        .child(ghost_row_button(IconName::Copy, "Copy reply", move || {
-            let text = message.with(|message| {
-                message
-                    .as_ref()
-                    .map_or_default(|message| message.content.clone())
-            });
-            copied.set(true);
-            drop(set_timeout(Duration::from_millis(1500), move || {
-                copied.set(false);
-            }));
-            drop(spawn(async move {
-                set_clipboard_text(text).await;
-            }));
-        }))
+        .child(ghost_row_button(
+            IconName::Copy,
+            "Copy response",
+            move || {
+                let text = message.with(|message| {
+                    message
+                        .as_ref()
+                        .map_or_default(|message| message.content.clone())
+                });
+                copied.set(true);
+                drop(set_timeout(Duration::from_millis(1500), move || {
+                    copied.set(false);
+                }));
+                drop(spawn(async move {
+                    set_clipboard_text(text).await;
+                }));
+            },
+        ))
         .child(when(copied, || {
             text("Copied")
                 .text_xs()
@@ -2858,7 +2958,7 @@ fn actions(
             when(
                 move || is_last() && !streaming(),
                 move || {
-                    ghost_row_button(IconName::Refresh, "Retry the reply", move || {
+                    ghost_row_button(IconName::Refresh, "Retry", move || {
                         let conversation_id = chat().with(|chat| chat.active.clone());
                         if let Some(conversation_id) = conversation_id {
                             let _ = store::retry_last(&conversation_id);
@@ -2884,6 +2984,19 @@ fn actions(
                 .text_color(move || theme().muted_foreground)
             },
         ))
+}
+
+/// The thinking block's words, as the web's: `Thinking...` while it
+/// thinks, `Thought for 1.2s` once it is known how long, else `Thinking
+/// process`.
+fn thinking_label(live: bool, duration_ms: Option<f64>) -> String {
+    if live {
+        "Thinking...".to_owned()
+    } else if let Some(ms) = duration_ms {
+        format!("Thought for {:.1}s", ms / 1000.0)
+    } else {
+        "Thinking process".to_owned()
+    }
 }
 
 /// `1200ms TTFT · 42.4 tok/s · 12 in (25% cached) / 96 out`, as the web
@@ -2926,10 +3039,18 @@ fn draft_of(active: Memo<Option<dto::Conversation>>) -> String {
 /// The composer's prompt box: the conversation's draft, two-way, sent on
 /// Return.
 fn prompt_box(active: Memo<Option<dto::Conversation>>, prompt: ElementRef) -> Input {
-    input()
+    typed_input()
         .element_ref(&prompt)
         .multiline(true)
-        .submit_behavior(SubmitBehavior::Submit)
+        // Enter sends, as the web's does; while a reply streams, Enter is
+        // a new line (the web's handler prevents nothing then).
+        .submit_behavior(move || {
+            if active_generating(active) {
+                SubmitBehavior::Newline
+            } else {
+                SubmitBehavior::Submit
+            }
+        })
         .value(move || draft_of(active))
         .on_change(move |text: &str| {
             let id = active.with(|conversation| {
@@ -2946,15 +3067,126 @@ fn prompt_box(active: Memo<Option<dto::Conversation>>, prompt: ElementRef) -> In
             }
         })
         .on_submit(move |_: &str| submit(active))
+        // A pasted image is attached, as the web Studio's does; one too
+        // large to attach is not read.
+        .paste_max_size(store::MAX_IMAGE_BYTES)
+        .on_paste(move |paste: &PasteEvent| {
+            if let Some(id) = active.with(|conversation| {
+                conversation
+                    .as_ref()
+                    .map(|conversation| conversation.id.clone())
+            }) {
+                store::attach_pasted(&id, paste);
+            }
+        })
         .placeholder("How can I help you today?")
+        // Its name for assistive technology, as the web's textarea takes
+        // its placeholder for one.
+        .label("How can I help you today?")
         .placeholder_color(Hsla::parse_hex("#8C887D").unwrap_or_default())
+        // The web's: `text-[15px] leading-relaxed`, no room of its own, as
+        // tall as its lines until `max-h-52`, then it scrolls.
         .w_full()
-        .min_h(px(44.0))
-        .max_h(px(160.0))
-        .px_0()
-        .py_1()
+        .max_h(px(208.0))
         .text_size(px(15.0))
+        .line_height(px(24.375))
         .text_color(palette::text())
+}
+
+/// The images attached to the conversation shown's composer.
+fn draft_images_of(active: Memo<Option<dto::Conversation>>) -> Vec<String> {
+    active.with(|conversation| {
+        conversation.as_ref().map_or_else(Vec::new, |conversation| {
+            store::draft_images_of(&conversation.id)
+        })
+    })
+}
+
+/// The images attached to the composer, as the web Studio's thumbnails
+/// (`h-14 w-14 rounded-lg`), each with a way to drop it at its corner.
+fn draft_thumbnails(active: Memo<Option<dto::Conversation>>) -> impl IntoElement {
+    view().flex_row().flex_wrap().gap_2().mb_2p5().child(each(
+        move || {
+            draft_images_of(active)
+                .into_iter()
+                .enumerate()
+                .collect::<Vec<_>>()
+        },
+        |(index, _)| *index,
+        move |attached, _| {
+            // Read as the row's image changes: a row keeps its place
+            // when one before it goes, and shows the image now there.
+            view()
+                .relative()
+                .size(px(56.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(AdaptiveColor::rgb(0x00DF_DCD2, 0x004A_4944))
+                .overflow_hidden()
+                .child(
+                    image(move || attached.get().1)
+                        .size_full()
+                        .object_fit(ResizeMode::Cover),
+                )
+                .child(
+                    button()
+                        .on_press(move || {
+                            let index = attached.get_untracked().0;
+                            if let Some(id) = active.with(|conversation| {
+                                conversation
+                                    .as_ref()
+                                    .map(|conversation| conversation.id.clone())
+                            }) {
+                                store::remove_draft_image(&id, index);
+                            }
+                        })
+                        .accessibility_label(move || {
+                            SharedString::from(format!(
+                                "Remove image {}",
+                                attached.get_untracked().0 + 1
+                            ))
+                        })
+                        .absolute()
+                        .top(px(-6.0))
+                        .right(px(-6.0))
+                        .size(px(16.0))
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(8.0))
+                        .bg(AdaptiveColor::rgb(0x0014_1413, 0x0014_1413))
+                        .hover(|style| style.bg(palette::accent()))
+                        .child(
+                            icon()
+                                .name(IconName::XClose)
+                                .size(10.0)
+                                .tint(move || Tint::from(palette::on_accent())),
+                        ),
+                )
+        },
+    ))
+}
+
+/// The way to attach an image to the message, first among the composer's
+/// controls (the web's `ImagePlus`): inert while a reply streams or four are
+/// attached.
+fn attach_button(
+    active: Memo<Option<dto::Conversation>>,
+    streaming: impl Fn() -> bool + Copy + 'static,
+) -> impl IntoElement {
+    button()
+        .on_press(store::pick_images)
+        .disabled(move || streaming() || draft_images_of(active).len() >= store::MAX_DRAFT_IMAGES)
+        .accessibility_label("Attach image")
+        .p_1p5()
+        .rounded(px(8.0))
+        .active(|style| style.bg(AdaptiveColor::rgb(0x00F0_EEE6, 0x003A_3935)))
+        .disabled_style(|style| style.opacity(0.4))
+        .child(
+            icon()
+                .name(IconName::ImagePlus)
+                .size(16.0)
+                .tint(move || Tint::from(AdaptiveColor::rgb(0x0057_544C, 0x00C4_C1B8))),
+        )
 }
 
 fn composer(active: Memo<Option<dto::Conversation>>) -> impl IntoElement {
@@ -2981,11 +3213,11 @@ fn composer(active: Memo<Option<dto::Conversation>>) -> impl IntoElement {
             .w_full()
             .max_w(px(768.0))
             .flex_col()
-            .gap_1p5()
+            .items_center()
             .child(
                 view()
+                    .w_full()
                     .flex_col()
-                    .gap_2()
                     .px_4()
                     .pt_3()
                     .pb_2p5()
@@ -2993,12 +3225,22 @@ fn composer(active: Memo<Option<dto::Conversation>>) -> impl IntoElement {
                     .border_1()
                     .border_color(move || AdaptiveColor::rgb(0x00DF_DCD2, 0x003D_3C38))
                     .bg(move || AdaptiveColor::rgb(0x00FF_FFFF, 0x0030_302E))
+                    // The web's thumbnails are only where there are any.
+                    .child(when(
+                        move || !draft_images_of(active).is_empty(),
+                        move || draft_thumbnails(active),
+                    ))
                     .child(prompt_box(active, prompt))
+                    // The web's row of tools: `mt-2.5` over the 6 a bare
+                    // textarea's line leaves under it.
                     .child(
                         view()
+                            .mt(px(16.0))
                             .flex_row()
+                            .flex_wrap()
                             .items_center()
                             .gap_2()
+                            .child(attach_button(active, streaming))
                             .child(model_choice(active))
                             .child(mode_choice(active))
                             .child(when(
@@ -3043,6 +3285,8 @@ fn composer(active: Memo<Option<dto::Conversation>>) -> impl IntoElement {
                     "100% local native GPU inference via Tensa · Enter to send, Shift+Enter for \
                      new line",
                 )
+                // The web's: `mt-2` under the card.
+                .mt_2()
                 .text_size(px(11.0))
                 .text_center()
                 .text_color(move || AdaptiveColor::rgb(0x008C_887D, 0x008E_8B82)),
@@ -3057,17 +3301,22 @@ fn send_button(
     streaming: impl Fn() -> bool + Copy + 'static,
 ) -> impl IntoElement {
     when(streaming, move || {
-        send_tile(IconName::Square, "Stop", || store::stop(None), || false)
+        send_tile(
+            IconName::Square,
+            "Stop generation",
+            || store::stop(None),
+            || false,
+        )
     })
     .otherwise(move || {
         send_tile(
             IconName::ArrowUp,
-            "Send",
+            "Send message",
             {
                 let active = active;
                 move || submit(active)
             },
-            move || draft_of(active).trim().is_empty(),
+            move || draft_of(active).trim().is_empty() && draft_images_of(active).is_empty(),
         )
     })
 }
@@ -3099,7 +3348,7 @@ fn send_tile(
             icon()
                 .name(glyph)
                 .size(16.0)
-                .tint(move || Tint::from(palette::segment())),
+                .tint(move || Tint::from(palette::on_accent())),
         )
 }
 
@@ -3110,278 +3359,319 @@ fn submit(active: Memo<Option<dto::Conversation>>) {
 
 // --- The settings ------------------------------------------------------------
 
-/// What the settings dialog edits, applied on Save.
-#[derive(Clone, Copy)]
-struct SettingsDraft {
-    max_tokens: Signal<String>,
-    temperature: Signal<String>,
-    top_p: Signal<String>,
-    presence_penalty: Signal<String>,
-    frequency_penalty: Signal<String>,
-    effort: Signal<Option<SharedString>>,
-    system_prompt: Signal<String>,
-    save_state: Signal<bool>,
-    json_schema: Signal<bool>,
-    json_schema_text: Signal<String>,
-    server: Signal<String>,
-    api_key: Signal<String>,
-    error: Signal<Option<String>>,
+/// The web Studio's drawer of parameters, at the conversation's right: each
+/// change applies at once (and is saved once the edits settle). The server,
+/// which the web's drawer does not ask for, applies as typed on Enter and
+/// on closing.
+fn settings_panel(open: Signal<bool>) -> impl IntoElement {
+    // The server as typed: it goes to use on Enter or on closing, not as it
+    // is typed (a half-typed address is no server).
+    let server = signal(store::config().with(|config| config.base_url.clone()));
+    view()
+        .w(px(320.0))
+        .flex_col()
+        .min_h_0()
+        .flex_shrink_0()
+        .border_l_1()
+        .border_l_color(palette::settings_edge())
+        .bg(palette::settings())
+        // The web's drawer is `text-sm`: a line of ten sevenths of a text's
+        // size for what names none of its own.
+        .line_height(LineHeight::Multiple(10.0 / 7.0))
+        .child(settings_panel_head(open, server))
+        .child(
+            scroll()
+                .flex_1()
+                .child(view().p_4().child(parameters(server, open))),
+        )
 }
 
-impl SettingsDraft {
-    /// The settings and the server as they are.
-    fn new() -> Self {
-        let settings = store::settings().get_untracked();
-        let config = store::config().get_untracked();
-        Self {
-            max_tokens: signal(settings.max_tokens.to_string()),
-            temperature: signal(settings.temperature.to_string()),
-            top_p: signal(settings.top_p.to_string()),
-            presence_penalty: signal(settings.presence_penalty.to_string()),
-            frequency_penalty: signal(settings.frequency_penalty.to_string()),
-            effort: signal(Some(SharedString::from(settings.reasoning_effort.label()))),
-            system_prompt: signal(settings.system_prompt),
-            save_state: signal(settings.save_state),
-            json_schema: signal(settings.json_schema_enabled),
-            json_schema_text: signal(settings.json_schema_text),
-            server: signal(config.base_url),
-            api_key: signal(config.api_key),
-            error: signal(None),
-        }
-    }
+/// The drawer's head: its serif name, the reset, and the close that puts the
+/// server as typed to use.
+fn settings_panel_head(open: Signal<bool>, server: Signal<String>) -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .px_4()
+        .py_3()
+        .border_b_1()
+        .border_b_color(palette::settings_edge())
+        .child(
+            text("Parameters")
+                .text_size(px(16.0))
+                .line_height(px(24.0))
+                .font_family(crate::ui::parts::SERIF)
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette::text()),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .child(panel_button(
+                    IconName::Refresh,
+                    "Reset parameters to defaults",
+                    store::reset_settings,
+                ))
+                .child(panel_button(IconName::XClose, "Close parameters", {
+                    move || {
+                        apply_server(server);
+                        open.set(false);
+                    }
+                })),
+        )
+}
 
-    /// Puts every parameter back to its default, keeping the server and the
-    /// key, as the web Studio's reset does.
-    fn reset(&self) {
-        let defaults = dto::ChatSettings::default();
-        self.max_tokens.set(defaults.max_tokens.to_string());
-        self.temperature.set(defaults.temperature.to_string());
-        self.top_p.set(defaults.top_p.to_string());
-        self.presence_penalty
-            .set(defaults.presence_penalty.to_string());
-        self.frequency_penalty
-            .set(defaults.frequency_penalty.to_string());
-        self.effort
-            .set(Some(SharedString::from(defaults.reasoning_effort.label())));
-        self.system_prompt.set(defaults.system_prompt);
-        self.save_state.set(defaults.save_state);
-        self.json_schema.set(defaults.json_schema_enabled);
-        self.json_schema_text.set(defaults.json_schema_text);
-        self.error.set(None);
-    }
-
-    /// Applies the draft; a number that is not one keeps the dialog open and
-    /// says so.
-    fn apply_parameters(&self) -> Result<(), String> {
-        let parsed = (
-            self.max_tokens.get_untracked().trim().parse::<u32>(),
-            self.temperature.get_untracked().trim().parse::<f64>(),
-            self.top_p.get_untracked().trim().parse::<f64>(),
-            self.presence_penalty.get_untracked().trim().parse::<f64>(),
-            self.frequency_penalty.get_untracked().trim().parse::<f64>(),
-        );
-        let (
-            Ok(max_tokens),
-            Ok(temperature),
-            Ok(top_p),
-            Ok(presence_penalty),
-            Ok(frequency_penalty),
-        ) = parsed
-        else {
-            return Err(
-                "Max tokens is a whole number; the temperature, top p and the penalties are \
-                 numbers."
-                    .to_owned(),
-            );
-        };
-        let json_schema = self.json_schema.get_untracked();
-        let json_schema_text = self.json_schema_text.get_untracked();
-        if json_schema
-            && !json_schema_text.trim().is_empty()
-            && serde_json::from_str::<serde_json::Value>(&json_schema_text).is_err()
-        {
-            return Err("The JSON schema is not valid JSON.".to_owned());
-        }
-        let effort = self
-            .effort
-            .get_untracked()
-            .and_then(|picked| {
-                dto::ReasoningEffort::ALL
-                    .into_iter()
-                    .find(|effort| effort.label() == picked.as_str())
-            })
-            .unwrap_or_default();
-        let system_prompt = self.system_prompt.get_untracked();
-        let save_state = self.save_state.get_untracked();
-        store::update_settings(move |settings| {
-            settings.max_tokens = max_tokens;
-            settings.temperature = temperature;
-            settings.top_p = top_p;
-            settings.presence_penalty = presence_penalty;
-            settings.frequency_penalty = frequency_penalty;
-            settings.reasoning_effort = effort;
-            settings.system_prompt = system_prompt;
-            settings.save_state = save_state;
-            settings.json_schema_enabled = json_schema;
-            settings.json_schema_text = json_schema_text;
-        });
-        Ok(())
-    }
-
-    /// Puts the server and the key as written to use, asking that server for
-    /// its models, users, conversations and settings (the web's drawer has no
-    /// server field; this one keeps it).
-    fn apply_connection(&self) {
-        store::set_server(&self.server.get_untracked(), &self.api_key.get_untracked());
+/// Puts the server as typed to use with the key; another server than the one
+/// in use is asked for its models, users, conversations and settings.
+fn apply_server(server: Signal<String>) {
+    let key = store::config().with(|config| config.api_key.clone());
+    if store::set_server(&server.get_untracked(), &key) {
         store::reload_account();
     }
-
-    /// Saves everything: the parameters, then the server and the key.
-    fn save(&self) -> Result<(), String> {
-        self.apply_parameters()?;
-        self.apply_connection();
-        Ok(())
-    }
-
-    /// Reads every parameter, so an effect that applies them as they change
-    /// hears each one.
-    fn track(&self) {
-        for typed in [
-            self.max_tokens,
-            self.temperature,
-            self.top_p,
-            self.presence_penalty,
-            self.frequency_penalty,
-            self.system_prompt,
-            self.json_schema_text,
-            self.server,
-            self.api_key,
-        ] {
-            typed.get();
-        }
-        self.effort.get();
-        self.save_state.get();
-        self.json_schema.get();
-    }
-
-    /// The form's fields.
-    fn form(&self) -> impl IntoElement {
-        let effort = self.effort;
-        let system_prompt = self.system_prompt;
-        let save_state = self.save_state;
-        let server = self.server;
-        let api_key = self.api_key;
-        let max_tokens = self.max_tokens;
-        let temperature = self.temperature;
-        let top_p = self.top_p;
-        let presence_penalty = self.presence_penalty;
-        let frequency_penalty = self.frequency_penalty;
-        let json_schema = self.json_schema;
-        let json_schema_text = self.json_schema_text;
-        view()
-            .flex_col()
-            .gap_3()
-            .child(field("System prompt", system_prompt))
-            .child(choice_field(
-                "Reasoning effort",
-                move || effort.get(),
-                dto::ReasoningEffort::ALL
-                    .iter()
-                    .map(|effort| {
-                        (
-                            effort.label().to_owned().into(),
-                            effort.label().to_owned().into(),
-                        )
-                    })
-                    .collect(),
-                "Reasoning",
-                move |picked: &SharedString| effort.set(Some(picked.clone())),
-            ))
-            // The web Studio's order: the temperature and the top p, then the
-            // most tokens with its presets, then the penalties.
-            .child(
-                view()
-                    .flex_row()
-                    .gap_3()
-                    .items_start()
-                    .child(view().flex_1().child(field("Temperature", temperature)))
-                    .child(view().flex_1().child(field("Top p", top_p))),
-            )
-            .child(field("Max tokens", max_tokens))
-            .child(token_presets(max_tokens))
-            .child(
-                view()
-                    .flex_row()
-                    .gap_3()
-                    .items_start()
-                    .style_when(move || !penalties_enabled(), |style| style.opacity(0.55))
-                    .child(
-                        view()
-                            .flex_1()
-                            .child(penalty_field("Presence penalty", presence_penalty)),
-                    )
-                    .child(
-                        view()
-                            .flex_1()
-                            .child(penalty_field("Frequency penalty", frequency_penalty)),
-                    ),
-            )
-            .child(toggle_field(
-                "Persist GPU State",
-                move || save_state.get(),
-                move |next| save_state.set(next),
-            ))
-            .child(toggle_field(
-                "JSON Schema Structured Output",
-                move || json_schema.get(),
-                move |next| json_schema.set(next),
-            ))
-            .child(when(
-                move || json_schema.get(),
-                move || {
-                    view()
-                        .flex_col()
-                        .gap_1()
-                        .child(schema_presets(json_schema_text))
-                        .child(schema_field(json_schema_text))
-                },
-            ))
-            .child(field("API key (stays on this device)", api_key))
-            .child(field("Server", server))
-    }
 }
 
-/// The 8K, 32K, 64K and 128K buttons under Max tokens.
-fn token_presets(max_tokens: Signal<String>) -> impl IntoElement {
-    view().flex_row().gap_1().mt_1().children(
-        [
-            (8_192, "8K"),
-            (32_768, "32K"),
-            (65_536, "64K"),
-            (131_072, "128K"),
-        ]
-        .into_iter()
-        .map(move |(value, label)| {
-            let current =
-                move || max_tokens.with(|text| text.trim().parse::<u32>().ok() == Some(value));
-            button()
-                .on_press(move || max_tokens.set(value.to_string()))
-                .accessibility_label(format!("Set max tokens to {label}"))
-                .px_2()
-                .py_1()
-                .rounded(px(8.0))
-                .style_when(current, |style| style.bg(theme().primary.opacity(0.15)))
-                .active(|s| s.bg(move || theme().accent))
-                .child(
-                    text(label)
-                        .text_xs()
-                        .text_color(move || theme().muted_foreground),
+/// The parameters, in the web Studio's order.
+fn parameters(server: Signal<String>, open: Signal<bool>) -> impl IntoElement {
+    view()
+        .flex_col()
+        .gap_5()
+        // A bare textarea stands on a line of the drawer's text, 4 under it.
+        .child(
+            view().w_full().mb(px(4.0)).child(drawer_field(
+                "System Prompt",
+                // The web's `<label>` over the field is its name, as its
+                // hint is its placeholder.
+                area_bound(
+                    "Set tone, persona, or constraints...",
+                    AreaStyle::SETTINGS,
+                    3,
+                    || store::settings().with(|settings| settings.system_prompt.clone()),
+                    |text| store::update_settings(move |settings| settings.system_prompt = text),
                 )
-        }),
-    )
+                .label("System Prompt"),
+            )),
+        )
+        .child(effort_switch())
+        // The browser stands each bare range on a line of the drawer's text,
+        // 5 under it: the blocks end with that.
+        .child(view().w_full().mb(px(5.0)).child(range_field(
+            "Temperature",
+            || store::settings().with(|settings| settings.temperature),
+            0.0,
+            2.0,
+            0.05,
+            |value| format!("{value:.2}"),
+            |value| store::update_settings(move |settings| settings.temperature = value),
+        )))
+        .child(view().w_full().mb(px(5.0)).child(range_field(
+            "Top-P",
+            || store::settings().with(|settings| settings.top_p),
+            0.05,
+            1.0,
+            0.05,
+            |value| format!("{value:.2}"),
+            |value| store::update_settings(move |settings| settings.top_p = value),
+        )))
+        .child(max_tokens())
+        .child(penalties())
+        .child(persist_card())
+        .child(schema_card())
+        .child(drawer_field(
+            "API Key (optional, session only)",
+            // Named by the label over it, as the web's `<label for>` names it.
+            settings_field(
+                "Bearer / x-api-key if configured",
+                true,
+                || store::config().with(|config| config.api_key.clone()),
+                |text| store::set_api_key(&text),
+            )
+            .label("API Key (optional, session only)"),
+        ))
+        .child(drawer_field(
+            "Server",
+            settings_field(
+                "Server",
+                false,
+                move || server.get(),
+                move |text| server.set(text),
+            )
+            .submit_behavior(SubmitBehavior::Submit)
+            // Enter puts the server to use and closes the drawer, as a
+            // submitted form does.
+            .on_submit(move |_: &str| {
+                apply_server(server);
+                open.set(false);
+            }),
+        ))
 }
 
-/// The two schema presets the web Studio offers.
+/// A label over its field, as the drawer's forms word them: 12 points,
+/// medium, muted, a step and a half above the field.
+fn drawer_field(label: &'static str, field: impl IntoElement) -> impl IntoElement {
+    view()
+        .flex_col()
+        .gap_1p5()
+        .items_start()
+        .child(web::form_label(label, palette::settings_muted))
+        .child(field)
+}
+
+/// The slider's figure as a token count: a whole number within the web's
+/// range, never more.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a slider's figure over 512..=131072, whole by its step"
+)]
+fn max_tokens_of(value: f64) -> u32 {
+    value.round().clamp(512.0, 131_072.0) as u32
+}
+
+/// `maxTokens` as the web's label words it: `32K (32768)` for a whole
+/// thousand-and-twenty-four, else the number.
+#[must_use]
+fn max_tokens_label(max_tokens: u32) -> String {
+    if max_tokens >= 1024 && max_tokens.is_multiple_of(1024) {
+        format!("{}K ({max_tokens})", max_tokens / 1024)
+    } else {
+        max_tokens.to_string()
+    }
+}
+
+/// Max Tokens: the slider over the web's range, and its four presets.
+fn max_tokens() -> impl IntoElement {
+    const PRESETS: [(u32, &str); 4] = [
+        (8_192, "8K"),
+        (32_768, "32K"),
+        (65_536, "64K"),
+        (131_072, "128K"),
+    ];
+    let current = move || store::settings().with(|settings| settings.max_tokens);
+    view()
+        .flex_col()
+        // The range's line leaves 5 under it, then `mt-1.5`.
+        .gap(px(10.0))
+        .items_start()
+        .w_full()
+        .child(range_field(
+            "Max Tokens",
+            move || f64::from(current()),
+            512.0,
+            131_072.0,
+            512.0,
+            |value| max_tokens_label(max_tokens_of(value)),
+            |value| {
+                store::update_settings(move |settings| settings.max_tokens = max_tokens_of(value));
+            },
+        ))
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .gap_1()
+                .children(PRESETS.into_iter().map(|(value, label)| {
+                    button()
+                        .on_press(move || {
+                            store::update_settings(move |settings| settings.max_tokens = value);
+                        })
+                        .accessibility_label(format!("Set max tokens to {label}"))
+                        .flex_1()
+                        .py_0p5()
+                        .rounded(px(8.0))
+                        .style_when(
+                            move || current() == value,
+                            |style| style.bg(palette::accent()),
+                        )
+                        // The web's unchosen ones keep a border under them
+                        // and the drawer's fill; the chosen has neither.
+                        .style_when(
+                            move || current() != value,
+                            |style| {
+                                style
+                                    .border_1()
+                                    .border_color(palette::settings_line())
+                                    .bg(palette::settings_fill())
+                            },
+                        )
+                        .child(
+                            text(label)
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || {
+                                    if current() == value {
+                                        palette::on_accent()
+                                    } else {
+                                        palette::settings_muted()
+                                    }
+                                }),
+                        )
+                })),
+        )
+}
+
+/// The web Studio's `Thinking / Reasoning Effort`: five equal segments in the
+/// drawer's bordered track, the chosen one lifted out of it.
+fn effort_switch() -> impl IntoElement {
+    view()
+        .flex_col()
+        .gap_1p5()
+        .items_start()
+        .w_full()
+        .child(web::form_label(
+            "Thinking / Reasoning Effort",
+            palette::settings_muted,
+        ))
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .gap_1()
+                .p_1()
+                .rounded(px(12.0))
+                .border_1()
+                .border_color(palette::settings_line())
+                // The web's `bg-[#E7E4DA]/70`, `#2A2926` at night.
+                .bg(AdaptiveColor::rgb(0x00E7_E4DA, 0x002A_2926))
+                .children(dto::ReasoningEffort::ALL.into_iter().map(|effort| {
+                    button()
+                        .on_press(move || {
+                            store::update_settings(move |settings| {
+                                settings.reasoning_effort = effort;
+                            });
+                        })
+                        .accessibility_label(effort.label())
+                        .flex_1()
+                        .py_1()
+                        .rounded(px(8.0))
+                        .style_when(
+                            move || {
+                                store::settings().with(|settings| settings.reasoning_effort)
+                                    == effort
+                            },
+                            // The web's `bg-[#FAF9F5]`, `#3B3A36` at night.
+                            |style| style.bg(AdaptiveColor::rgb(0x00FA_F9F5, 0x003B_3A36)),
+                        )
+                        .child(
+                            text(effort.label())
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || {
+                                    if store::settings().with(|settings| settings.reasoning_effort)
+                                        == effort
+                                    {
+                                        palette::text()
+                                    } else {
+                                        palette::settings_muted()
+                                    }
+                                }),
+                        )
+                })),
+        )
+}
+
 /// Whether the presence and frequency penalties mean anything: the web
 /// Studio's drawer lets them be set only for the `OpenAI` protocols.
 fn penalties_enabled() -> bool {
@@ -3391,59 +3681,168 @@ fn penalties_enabled() -> bool {
     })
 }
 
-/// A penalty field, inert under Anthropic.
-fn penalty_field(label: &'static str, value: Signal<String>) -> impl IntoElement {
-    let enabled = move || penalties_enabled();
+/// The two penalties side by side, inert and dimmed under `Anthropic`, which
+/// has no use for them (their labels say whose they are then).
+fn penalties() -> impl IntoElement {
+    // Under `Anthropic` the labels say whose the penalties are.
+    let openai = |word: &'static str| {
+        move || {
+            let suffix = if penalties_enabled() { "" } else { " (OpenAI)" };
+            SharedString::from(format!("{word}{suffix}"))
+        }
+    };
+    view()
+        .flex_row()
+        .gap_3()
+        .items_start()
+        .mb(px(5.0))
+        .style_when(move || !penalties_enabled(), |style| style.opacity(0.55))
+        .child(view().flex_1().child(range_field_as(
+            openai("Presence"),
+            "Presence",
+            || store::settings().with(|settings| settings.presence_penalty),
+            -2.0,
+            2.0,
+            0.1,
+            |value| format!("{value:.1}"),
+            |value| store::update_settings(move |settings| settings.presence_penalty = value),
+            penalties_enabled,
+        )))
+        .child(view().flex_1().child(range_field_as(
+            openai("Frequency"),
+            "Frequency",
+            || store::settings().with(|settings| settings.frequency_penalty),
+            -2.0,
+            2.0,
+            0.1,
+            |value| format!("{value:.1}"),
+            |value| store::update_settings(move |settings| settings.frequency_penalty = value),
+            penalties_enabled,
+        )))
+}
+
+/// The drawer's `Persist GPU State`: a card of the web's `px-3 py-2.5`
+/// around the checkbox and its two lines.
+fn persist_card() -> impl IntoElement {
+    view()
+        .w_full()
+        .px_3()
+        .py_2p5()
+        .rounded(px(12.0))
+        .border_1()
+        .border_color(palette::settings_line())
+        .bg(palette::settings_fill())
+        .child(toggle_line(
+            "Persist GPU State",
+            "Enables zero-prefill Fork Branch per reply",
+            || store::settings().with(|settings| settings.save_state),
+            |next| store::update_settings(move |settings| settings.save_state = next),
+        ))
+}
+
+/// The drawer's `JSON Schema (llguidance)` card: its checkbox with what it
+/// does, and once on, the presets and the schema, checked as it is typed.
+fn schema_card() -> impl IntoElement {
     view()
         .flex_col()
-        .gap_1()
-        .items_start()
-        .child(
-            text(label)
-                .text_xs()
-                .text_color(move || theme().muted_foreground),
+        .gap_2p5()
+        .w_full()
+        .p_3()
+        .rounded(px(12.0))
+        .border_1()
+        .border_color(palette::settings_line())
+        .bg(palette::settings_fill())
+        .child(toggle_line(
+            "JSON Schema (llguidance)",
+            "Constrained Lightning MTP decoding",
+            || store::settings().with(|settings| settings.json_schema_enabled),
+            |next| store::update_settings(move |settings| settings.json_schema_enabled = next),
+        ))
+        .child(when(
+            || store::settings().with(|settings| settings.json_schema_enabled),
+            || {
+                view()
+                    .flex_col()
+                    .gap_2()
+                    .child(schema_presets())
+                    .child(schema_field())
+            },
+        ))
+}
+
+/// The drawer's checkbox with its title and the line under it: the web's
+/// two stacked lines, 12 points and 11, and the box at their right.
+fn toggle_line(
+    title: &'static str,
+    description: &'static str,
+    on: impl Fn() -> bool + 'static,
+    set: impl Fn(bool) + 'static,
+) -> impl IntoElement {
+    let on = Rc::new(on);
+    let square_on = Rc::clone(&on);
+    checkbox()
+        .checked(move || on())
+        .on_change(move |next: &bool| set(*next))
+        .accessibility_label(title)
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .w_full()
+        // A checkbox draws its indicator first: here the indicator is the
+        // words, and the square comes after them.
+        .indicator_style(|style| style.flex_1().min_w_0())
+        .indicator(
+            view()
+                .flex_col()
+                .child(
+                    text(title)
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette::text()),
+                )
+                .child(
+                    text(description)
+                        .text_size(px(11.0))
+                        .text_color(palette::settings_muted()),
+                ),
         )
-        .child(
-            crate::ui::controls::text_field(value)
-                .placeholder(label)
-                .label(label)
-                .w_full()
-                .disabled(move || !enabled()),
-        )
+        .child(tick_square_sized(16.0, move || square_on()))
 }
 
 /// The JSON Schema, checked as it is typed: red and said so when it is not
 /// JSON (the web Studio's live validity).
-fn schema_field(value: Signal<String>) -> impl IntoElement {
-    let valid = move || value.with(|text| schema_is_json(text));
+fn schema_field() -> impl IntoElement {
+    let valid =
+        move || store::settings().with(|settings| schema_is_json(&settings.json_schema_text));
+    let border = Rc::new(valid);
     view()
         .flex_col()
         .gap_1()
         .items_start()
+        .w_full()
         .child(
-            text("JSON schema")
-                .text_xs()
-                .text_color(move || theme().muted_foreground),
-        )
-        .child(
-            crate::ui::controls::text_field(value)
-                .placeholder("JSON schema")
-                .label("JSON schema")
-                .w_full()
-                .border_color(move || {
-                    if valid() {
-                        theme().input
-                    } else {
-                        theme().destructive
-                    }
-                }),
+            area_bound(
+                "JSON schema",
+                AreaStyle::SETTINGS_SCHEMA,
+                7,
+                || store::settings().with(|settings| settings.json_schema_text.clone()),
+                |text| store::update_settings(move |settings| settings.json_schema_text = text),
+            )
+            .border_color(move || {
+                if border() {
+                    palette::settings_line()
+                } else {
+                    palette::danger_deep()
+                }
+            }),
         )
         .child(when(
             move || !valid(),
             || {
                 text("Invalid JSON syntax in schema")
-                    .text_xs()
-                    .text_color(move || theme().destructive)
+                    .text_size(px(11.0))
+                    .text_color(palette::danger_deep())
             },
         ))
 }
@@ -3453,112 +3852,53 @@ fn schema_is_json(text: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(text).is_ok()
 }
 
-fn schema_presets(json_schema_text: Signal<String>) -> impl IntoElement {
+/// The schema presets, as the web's tiles of the drawer's tan.
+fn schema_presets() -> impl IntoElement {
     view()
         .flex_row()
-        .gap_1()
+        .gap_1p5()
         .children(dto::SCHEMA_PRESETS.into_iter().map(|(label, schema)| {
             button()
-                .on_press(move || json_schema_text.set(schema.to_owned()))
+                .on_press(move || {
+                    store::update_settings(move |settings| {
+                        schema.clone_into(&mut settings.json_schema_text);
+                    });
+                })
                 .accessibility_label(format!("Use the {label} schema"))
                 .px_2()
-                .py_1()
-                .rounded(px(8.0))
-                .bg(move || theme().accent)
-                .active(|s| s.bg(move || theme().muted))
+                .py_0p5()
+                .rounded(px(6.0))
+                .bg(AdaptiveColor::rgb(0x00E7_E4DA, 0x003A_3935))
+                .active(|s| s.bg(AdaptiveColor::rgb(0x00DD_D9CD, 0x0047_4641)))
                 .child(
                     text(label)
-                        .text_xs()
-                        .text_color(move || theme().muted_foreground),
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette::text()),
                 )
         }))
 }
-
-/// The drawer's head: its serif name, the reset, and the close that puts the
-/// server and the key as written to use.
-fn settings_panel_head(draft: SettingsDraft, open: Signal<bool>) -> impl IntoElement {
-    view()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .px_4()
-        .py_3()
-        .border_b_1()
-        .border_b_color(side_border())
+/// One of the drawer's head buttons, as the web's: `rounded-lg p-1.5` round
+/// a 16-point glyph, 28 on a side.
+fn panel_button(
+    name: IconName,
+    label: &'static str,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    button()
+        .on_press(on_press)
+        .accessibility_label(label)
+        .p_1p5()
+        .rounded(px(8.0))
+        .active(|s| s.bg(move || theme().accent))
         .child(
-            text("Parameters")
-                .text_size(px(16.0))
-                .font_family(crate::ui::parts::SERIF)
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(side_text()),
-        )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .child(ghost_icon_button(
-                    IconName::Refresh,
-                    "Reset the parameters to defaults",
-                    move || draft.reset(),
-                ))
-                .child(ghost_icon_button(IconName::XClose, "Close parameters", {
-                    move || {
-                        // The server and the key as written go to use, as Save does.
-                        draft.apply_connection();
-                        open.set(false);
-                    }
-                })),
+            icon()
+                .name(name)
+                .size(16.0)
+                .tint(move || Tint::from(palette::settings_muted())),
         )
 }
 
-/// The parameters as the web Studio's drawer: a column at the conversation's
-/// right, its fields applied as they change, Save putting the server and the
-/// key to use.
-fn settings_panel(open: Signal<bool>) -> impl IntoElement {
-    let draft = SettingsDraft::new();
-    let error = draft.error;
-    {
-        // Applied as they change, as the web's drawer does; a number half
-        // typed waits for the next change.
-        effect(move || {
-            draft.track();
-            let _ = draft.apply_parameters();
-        });
-    }
-    view()
-        .w(px(320.0))
-        .flex_col()
-        .min_h_0()
-        .flex_shrink_0()
-        .border_l_1()
-        .border_l_color(side_border())
-        .bg(side_bg())
-        .child(settings_panel_head(draft, open))
-        .child(scroll().flex_1().child(view().p_4().child(draft.form())))
-        .child(when(
-            move || error.with(Option::is_some),
-            move || {
-                text(move || error.get().unwrap_or_default())
-                    .text_xs()
-                    .text_color(move || theme().destructive)
-                    .px_4()
-            },
-        ))
-        .child(
-            view()
-                .flex_row()
-                .justify_end()
-                .px_4()
-                .py_3()
-                .border_t_1()
-                .border_t_color(side_border())
-                .child(primary_button("Save", move || match draft.save() {
-                    Ok(()) => open.set(false),
-                    Err(message) => error.set(Some(message)),
-                })),
-        )
-}
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]

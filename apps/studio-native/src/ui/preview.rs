@@ -95,17 +95,6 @@ pub enum Artifact {
 }
 
 impl Artifact {
-    /// What the preview calls it.
-    #[must_use]
-    pub fn label(&self) -> &'static str {
-        match self {
-            Artifact::Html(_) => "HTML",
-            Artifact::Svg(_) => "SVG",
-            Artifact::Css(_) => "CSS",
-            Artifact::React(_) => "React",
-        }
-    }
-
     /// Whether the web opens it in Preview by itself (CSS waits to be asked).
     #[must_use]
     pub fn opens_by_itself(&self) -> bool {

@@ -24,14 +24,19 @@ name = "tensa-studio"
 path = "src/main.rs"
 
 [dependencies]
-nsh-core = "=0.10.0"
-nsh-base = { version = "=0.10.0", default-features = false, features = ["highlight"] }
+nsh-core = "=0.11.0"
+nsh-base = { version = "=0.11.0", default-features = false, features = ["highlight"] }
 base64 = "0.22"
 cpal = "0.18.2"
+jiff = { version = "1.1", default-features = false, features = ["std", "tz-system"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# Objects keep the order they were written in, as the web's do: a decision's
+# criteria go in the order typed (a score's rubric), and its probabilities
+# come back in it.
+serde_json = { version = "1", features = ["preserve_order"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream", "http2"] }
 futures-util = "0.3"
+getrandom = "0.4"
 tokio = { version = "1", default-features = false, features = ["fs", "sync", "time", "net", "rt", "macros"] }
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 clap = { version = "4", features = ["derive", "env"] }
@@ -53,19 +58,19 @@ oxc_span = "=0.163.0"
 symphonia = { version = "0.5", features = ["aac", "alac", "flac", "isomp4", "mp3", "ogg", "pcm", "vorbis", "wav"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-nsh-platform-macos = { version = "=0.10.0", default-features = false, features = ["svg"] }
+nsh-platform-macos = { version = "=0.11.0", default-features = false, features = ["svg"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nsh-platform-linux = { version = "=0.10.0", default-features = false, features = ["svg", "net"] }
+nsh-platform-linux = { version = "=0.11.0", default-features = false, features = ["svg", "net"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-nsh-platform-windows = { version = "=0.10.0", default-features = false, features = ["svg", "net"] }
+nsh-platform-windows = { version = "=0.11.0", default-features = false, features = ["svg", "net"] }
 
 [dev-dependencies]
 env_logger = "0.11"
 hound = "3.5.1"
-nsh-engine = { version = "=0.10.0", default-features = false }
-nsh-testing = { version = "=0.10.0", default-features = false, features = ["live"] }
+nsh-engine = { version = "=0.11.0", default-features = false }
+nsh-testing = { version = "=0.11.0", default-features = false, features = ["live"] }
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -81,6 +86,8 @@ print_stdout = "warn"
 todo = "warn"
 unimplemented = "warn"
 unwrap_used = "warn"
+# Fields are made through `ui::controls::typed_input` (see `clippy.toml`).
+disallowed_methods = "warn"
 
 [profile.release]
 opt-level = 3

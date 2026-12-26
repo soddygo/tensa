@@ -13,7 +13,10 @@ use cpal::{
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
 
-use super::{output::resample, recorder::rms};
+use super::{
+    output::resample,
+    recorder::{refused, rms},
+};
 
 /// The sample rate the Realtime wire format carries.
 pub const WIRE_RATE: u32 = 24_000;
@@ -167,7 +170,7 @@ fn open_input(
         .ok_or_else(|| "no microphone: this machine has no input device".to_owned())?;
     let supported = device
         .default_input_config()
-        .map_err(|error| format!("could not open the microphone: {error}"))?;
+        .map_err(|error| refused(&error))?;
     let config: cpal::StreamConfig = supported.into();
     let stream = match supported.sample_format() {
         cpal::SampleFormat::I8 => stream_of::<i8>(&device, config, shared, level),
@@ -180,7 +183,7 @@ fn open_input(
             ));
         }
     }
-    .map_err(|error| format!("could not open the microphone: {error}"))?;
+    .map_err(|error| refused(&error))?;
     Ok((stream, config))
 }
 

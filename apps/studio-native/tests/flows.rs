@@ -34,10 +34,13 @@ fn return_sends_a_message_and_the_reply_streams_in_as_markdown() {
     assert!(app.screen().shows("Hi"));
     // The reply is complete: the composer offers Send again.
     app.wait_until("Send again", WAIT, |screen| {
-        screen.matches("role:button[Send]").unwrap()
+        screen.matches("role:button[Send message]").unwrap()
     })
     .unwrap();
-    assert_eq!(app.screen().count("role:button[Stop]").unwrap(), 0);
+    assert_eq!(
+        app.screen().count("role:button[Stop generation]").unwrap(),
+        0
+    );
 }
 
 #[test]
@@ -45,19 +48,26 @@ fn stop_keeps_what_arrived_and_frees_the_composer() {
     let mut app = start(vec![reply_lines("Partial reply", false)]);
     app.type_text("text:How can I help you today?", "Hi")
         .unwrap();
-    app.press("role:button[Send]").unwrap();
+    app.press("role:button[Send message]").unwrap();
     app.wait_until("the partial reply", WAIT, |screen| {
         screen.shows("Partial reply")
     })
     .unwrap();
-    assert!(app.screen().matches("role:button[Stop]").unwrap());
-    app.press("role:button[Stop]").unwrap();
+    assert!(
+        app.screen()
+            .matches("role:button[Stop generation]")
+            .unwrap()
+    );
+    app.press("role:button[Stop generation]").unwrap();
     app.wait_until("Send again", WAIT, |screen| {
-        screen.matches("role:button[Send]").unwrap()
+        screen.matches("role:button[Send message]").unwrap()
     })
     .unwrap();
     assert!(app.screen().shows("Partial reply"));
-    assert_eq!(app.screen().count("role:button[Stop]").unwrap(), 0);
+    assert_eq!(
+        app.screen().count("role:button[Stop generation]").unwrap(),
+        0
+    );
 }
 
 /// A reply that ran out of tokens and is continued by a prefill segment.
@@ -91,13 +101,13 @@ fn a_reply_that_runs_out_of_tokens_is_continued_until_it_ends() {
     let mut app = start(truncated_then_continued());
     app.type_text("text:How can I help you today?", "Go on")
         .unwrap();
-    app.press("role:button[Send]").unwrap();
+    app.press("role:button[Send message]").unwrap();
     app.wait_until("the continued reply", WAIT, |screen| {
         screen.shows("Part one, part two.")
     })
     .unwrap();
     app.wait_until("Send again", WAIT, |screen| {
-        screen.matches("role:button[Send]").unwrap()
+        screen.matches("role:button[Send message]").unwrap()
     })
     .unwrap();
     assert!(app.screen().shows("Go on"));
@@ -115,8 +125,8 @@ fn a_conversation_is_renamed_through_its_pencil_and_deleted_through_its_trash() 
     // (on an empty conversation it only focuses the composer, as the web's).
     app.type_text("text:How can I help you today?", "Hi")
         .unwrap();
-    app.press("role:button[Send]").unwrap();
-    app.wait_for("role:button[Send]").unwrap();
+    app.press("role:button[Send message]").unwrap();
+    app.wait_for("role:button[Send message]").unwrap();
     app.wait(Duration::from_millis(300)).unwrap();
     app.press("role:button[New chat] >> nth=0").unwrap();
     app.wait_for("label:Rename conversation").unwrap();
@@ -147,17 +157,37 @@ fn a_conversation_is_renamed_through_its_pencil_and_deleted_through_its_trash() 
 }
 
 #[test]
-fn the_settings_dialog_saves_and_closes() {
+fn the_parameters_drawer_applies_at_once_and_resets() {
     let mut app = start(vec![]);
-    app.press("label:Settings").unwrap();
-    app.wait_for("label:Max tokens").unwrap();
-    app.type_text("label:Max tokens", "2048").unwrap();
-    app.press("role:button[Save]").unwrap();
-    app.wait_until("the dialog closed", WAIT, |screen| {
-        !screen.matches("label:Max tokens").unwrap()
+    // The header's button opens the drawer, and closes it again.
+    app.press("role:button[Toggle parameters drawer]").unwrap();
+    app.wait_for("text:Parameters").unwrap();
+    // A change applies at once, as the web's does: no Save to press.
+    app.press("role:button[Set max tokens to 8K]").unwrap();
+    app.wait_for("text:8K (8192)").unwrap();
+    assert_eq!(app.screen().count("Dismiss").unwrap(), 0, "no error banner");
+    app.press("role:button[Close parameters]").unwrap();
+    app.wait_until("the drawer closed", WAIT, |screen| {
+        !screen.matches("text:Parameters").unwrap()
     })
     .unwrap();
-    assert_eq!(app.screen().count("Dismiss").unwrap(), 0, "no error banner");
+    // What was changed is kept; the reset puts the defaults back.
+    dismiss_notices(&mut app);
+    app.press("role:button[Toggle parameters drawer]").unwrap();
+    app.wait_for("text:8K (8192)").unwrap();
+    app.press("role:button[Reset parameters to defaults]")
+        .unwrap();
+    app.wait_for("text:32K (32768)").unwrap();
+    app.press("role:button[Toggle parameters drawer]").unwrap();
+    app.wait_until("the drawer closed again", WAIT, |screen| {
+        !screen.matches("text:Parameters").unwrap()
+    })
+    .unwrap();
+}
+
+/// Whether `text` is on screen.
+fn screen_shows(app: &Headless, text: &str) -> bool {
+    app.screen().shows(text)
 }
 
 /// A WAV the stand-in answers (a header and a few bytes; nothing plays it
@@ -201,7 +231,7 @@ fn clip_file() -> StubResponse {
 }
 
 #[test]
-fn generating_speech_plays_the_clip_and_lists_it() {
+fn generating_speech_keeps_the_clip_and_plays_it_when_asked() {
     let history = {
         let mut response = StubResponse::default();
         response.status = 200;
@@ -225,15 +255,25 @@ fn generating_speech_plays_the_clip_and_lists_it() {
     );
     app.press("role:button[Speech]").unwrap();
     app.wait_for("text:Speech Studio").unwrap();
-    app.clear("label:Paste prose, poetry, or dialogue here…")
+    app.clear("label:Type text to speak in Chinese, English, or mixed…")
         .unwrap();
     app.type_text(
-        "label:Paste prose, poetry, or dialogue here…",
+        "label:Type text to speak in Chinese, English, or mixed…",
         "Welcome to the studio",
     )
     .unwrap();
     app.press("role:button[Generate & Save WAV]").unwrap();
-    app.wait_for("text:Welcome to the studio").unwrap();
+    app.wait_for("text:Earlier clip").unwrap();
+    // The latest clip is listed too, with what it says (the web's Output card
+    // shows a waveform, not the words: the history row carries them).
+    assert!(app.screen().count("text:Welcome to the studio").unwrap() >= 1);
+    // A saved WAV waits for Play, as the web's player does: nothing opened.
+    app.wait(Duration::from_millis(200)).unwrap();
+    assert!(
+        app.audio_calls().iter().all(|call| call.command != "open"),
+        "a saved clip does not play by itself"
+    );
+    app.press("role:button[Play]").unwrap();
     let calls = wait_for_open(&mut app);
     let opened = calls.iter().any(|call| {
         call.command == "open"
@@ -247,10 +287,6 @@ fn generating_speech_plays_the_clip_and_lists_it() {
             .any(|call| matches!(call.command, "play" | "resume")),
         "and plays it: {calls:?}"
     );
-    app.wait_for("text:Earlier clip").unwrap();
-    // The latest clip is listed too, with what it says (the web's Output card
-    // shows a waveform, not the words: the history row carries them).
-    assert!(app.screen().count("text:Welcome to the studio").unwrap() >= 1);
 }
 
 #[test]
@@ -273,18 +309,18 @@ fn transcribing_a_picked_file_shows_what_was_said() {
             transcript,
         )],
     );
-    app.on_pick_paths(vec![file]).unwrap();
-    app.press("role:button[ASR]").unwrap();
+    app.on_open_dialog(vec![file]).unwrap();
+    app.press("role:button[Transcribe] >> nth=0").unwrap();
     // One way: as said (verbatim), a single decode.
-    app.press("role:button[Transcribe]").unwrap();
+    app.press("role:button[Transcribe] >> nth=1").unwrap();
     app.press("role:button[Choose a file]").unwrap();
     app.wait_for("text:tensa-studio-flow-clip.wav").unwrap();
     app.press("role:button[Transcribe Audio]").unwrap();
     app.wait_for("text:hello there").unwrap();
-    assert!(
-        app.screen()
-            .shows("2 words · 1.2 s of audio · 40.5× real time")
-    );
+    // The web's telemetry bar, and its word card with the count in its title.
+    app.wait_for("text:40.5× realtime").unwrap();
+    app.wait_for("text:Word Timestamps (2 words — click to jump)")
+        .unwrap();
     app.wait_for("text:there").unwrap();
 }
 
@@ -292,13 +328,14 @@ fn transcribing_a_picked_file_shows_what_was_said() {
 fn the_runtimes_events_reach_the_header_and_the_runtime_page() {
     let mut app = start(vec![]);
     app.wait_until("the model pill", WAIT, |screen| {
-        screen.shows("qwen4-35b-a3b · ready")
+        screen.shows("qwen4-35b-a3b")
     })
     .unwrap();
     assert!(app.screen().shows("M5 Pro"));
     app.press("role:button[Runtime]").unwrap();
+    // The web's row says each thing in a span of its own.
     app.wait_until("the runtime page", WAIT, |screen| {
-        shows_containing_screen(screen, "family: qwen4 · caps: chat")
+        screen.shows("family: qwen4") && screen.shows("· caps: chat")
     })
     .unwrap();
     assert!(app.screen().shows("READY"));
@@ -353,6 +390,13 @@ fn making_music_follows_its_job_and_plays_the_song() {
             ),
             ("GET http://127.0.0.1:8420/v1/music/library", library),
             ("GET http://127.0.0.1:8420/v1/artifacts/art-m1", clip_file()),
+            // The web names the song kept after the artifact's own title.
+            (
+                "GET http://127.0.0.1:8420/v1/artifacts/art-m1/meta",
+                ok(
+                    r#"{"id":"art-m1","capability":"music","title":"rainy lofi","createdAtUnixS":1,"sizeBytes":1024}"#,
+                ),
+            ),
         ],
         vec![(
             "/v1/jobs/job-media/events",
@@ -364,8 +408,9 @@ fn making_music_follows_its_job_and_plays_the_song() {
     );
     app.press("role:button[Music]").unwrap();
     app.wait_for("text:ACE-Music Studio").unwrap();
-    // The library is a tab away; the studio is what opens.
-    app.press("role:button[Library]").unwrap();
+    // The library is a tab away, its song counted in the tab's name; the
+    // studio is what opens.
+    app.press("role:button[Library (1)]").unwrap();
     app.wait_for("text:Rain").unwrap();
     app.press("role:button[Studio]").unwrap();
     app.wait_for("text:3. Generation Pipeline").unwrap();
@@ -379,8 +424,12 @@ fn making_music_follows_its_job_and_plays_the_song() {
     )
     .unwrap();
     app.press("role:button[Compose Music]").unwrap();
-    app.wait_until("the song", WAIT, |screen| screen.shows("rainy lofi"))
-        .unwrap();
+    app.wait_until("the song", WAIT, |screen| {
+        screen.count("text:rainy lofi").unwrap() >= 2
+    })
+    .unwrap();
+    // Until the server named it, the song was the web's untitled one.
+    assert!(!screen_shows(&app, "Untitled Track"));
     // The song made is the first of the recent generations.
     app.wait_for("text:Recent Generations (1)").unwrap();
     app.wait_for("text:4. Audition & Export").unwrap();
@@ -436,19 +485,18 @@ fn tracing_an_image_streams_the_markup_and_ends_done() {
         vec![],
         vec![("/v1/svg/trace/stream", VecDeque::from([script]))],
     );
-    app.on_pick_paths(vec![file]).unwrap();
+    app.on_open_dialog(vec![file]).unwrap();
     app.press("role:button[SVG]").unwrap();
     app.wait_for("text:Unlimited-SVG").unwrap();
     app.press("role:button[Choose an image]").unwrap();
     // The drop zone names the image and its size.
-    app.wait_for("text:tensa-studio-flow-image.png · 320 × 200 px")
-        .unwrap();
+    app.wait_for("text:tensa-studio-flow-image.png").unwrap();
     app.press("role:button[Trace to Vector SVG]").unwrap();
-    app.wait_until("the trace done", WAIT, |screen| screen.shows("Done"))
+    app.wait_until("the trace done", WAIT, |screen| screen.shows("Completed"))
         .unwrap();
-    // The status bar names the result's size.
-    app.wait_until("the result's size", WAIT, |screen| {
-        shows_containing_screen(screen, "320 × 200 px")
+    // The footer says what the trace wrote and took, as the web's does.
+    app.wait_until("the trace's rate", WAIT, |screen| {
+        shows_containing_screen(screen, "tok/s")
     })
     .unwrap();
 }
@@ -459,7 +507,7 @@ fn a_kept_trace_can_be_deleted_from_the_history() {
         vec![],
         vec![
             (
-                "GET http://127.0.0.1:8420/v1/history?capability=svg&limit=20",
+                "GET http://127.0.0.1:8420/v1/history?capability=svg&limit=50",
                 ok(
                     r#"{"items":[{"id":"art-svg-1","capability":"svg","modelId":"unlimited-svg","mimeType":"image/svg+xml","extension":"svg","sizeBytes":1200,"createdAtUnixS":1700000000,"meta":{"title":"a cat"}}]}"#,
                 ),
@@ -506,7 +554,7 @@ fn making_a_video_follows_its_job_to_the_clip() {
         )],
     );
     app.press("role:button[Video]").unwrap();
-    app.wait_for("text:LTX-2.5 Video Studio").unwrap();
+    app.wait_for("text:Video Studio").unwrap();
     // The summary pill says what the defaults make.
     app.wait_for("text:768×512 · 49f (2.0s) · 2-step S2 · ctx 256")
         .unwrap();
@@ -552,22 +600,22 @@ fn reading_the_same_audio_twice_shows_it_as_said_and_as_written() {
         vec![],
         vec![("POST http://127.0.0.1:8420/v1/audio/transcribe/dual", dual)],
     );
-    app.on_pick_paths(vec![file]).unwrap();
-    app.press("role:button[ASR]").unwrap();
+    app.on_open_dialog(vec![file]).unwrap();
+    app.press("role:button[Transcribe]").unwrap();
     app.press("role:button[Choose a file]").unwrap();
     app.wait_for("text:tensa-studio-flow-dual.wav").unwrap();
     app.press("role:button[Run Dual CutDesk Diff]").unwrap();
     app.wait_for("text:hello there").unwrap();
-    app.wait_for("text:As said and as written").unwrap();
-    // The web's filler-span card: its word with where it was said, clickable.
+    // The web's cards: the clean transcript, and the filler-span card with
+    // its word and where it was said, clickable.
+    app.wait_for("text:Clean Transcript").unwrap();
     app.wait_for("text:Detected CutDesk Filler Spans").unwrap();
     app.wait_for("text:1 spans").unwrap();
     app.wait_for("role:button[Play from um]").unwrap();
     assert!(shows_containing(&app, "0.00s–0.20s"));
-    assert!(
-        app.screen().shows("1 words · 50.0× real time")
-            || shows_containing(&app, "50.0× real time")
-    );
+    app.wait_for("text:50.0× realtime").unwrap();
+    // The dual view has no word chips: its words are the diff's.
+    assert!(!app.screen().shows("text:0.50s"));
 }
 
 #[test]
@@ -586,15 +634,24 @@ fn placing_a_script_marks_the_words() {
         vec![],
         vec![("POST http://127.0.0.1:8420/v1/audio/align", align)],
     );
-    app.on_pick_paths(vec![file]).unwrap();
-    app.press("role:button[ASR]").unwrap();
+    app.on_open_dialog(vec![file]).unwrap();
+    app.press("role:button[Transcribe]").unwrap();
     app.press("role:button[Align 10ms]").unwrap();
-    app.type_text("label:Exact words spoken", "hello there")
-        .unwrap();
+    // The field goes by the web's label; its hint is its placeholder, not a
+    // line of its own.
+    assert!(!shows_containing(
+        &app,
+        "Paste the exact spoken transcript to align every word at 10ms resolution…"
+    ));
+    app.type_text(
+        "label:Reference Script (Decoder-Free 10ms Alignment)",
+        "hello there",
+    )
+    .unwrap();
     app.press("role:button[Choose a file]").unwrap();
     app.wait_for("text:tensa-studio-flow-align.wav").unwrap();
     app.press("role:button[Align Words (10ms)]").unwrap();
-    app.wait_for("text:Script placed").unwrap();
+    app.wait_for("text:Aligned Script").unwrap();
     app.wait_for("text:hello").unwrap();
 }
 
@@ -621,9 +678,48 @@ fn the_speech_voice_choice_lists_the_servers_voices() {
 }
 
 #[test]
+fn a_refused_decide_is_worded_as_the_web_words_it() {
+    // The `error`'s `message`, with no status put before it, as the web reads it.
+    let mut refused = StubResponse::default();
+    refused.status = 500;
+    refused.body = br#"{"error":{"message":"the decider is not loaded"}}"#.to_vec();
+    let mut app = start_with(
+        vec![],
+        vec![("POST http://127.0.0.1:8420/v1/decide", refused)],
+    );
+    app.press("role:button[Decide]").unwrap();
+    app.wait_for("role:button[Run Questions]").unwrap();
+    app.press("role:button[Run Questions]").unwrap();
+    app.wait_until("the refusal", WAIT, |screen| {
+        shows_containing_screen(screen, "the decider is not loaded")
+    })
+    .unwrap();
+    assert!(!shows_containing(&app, "500: the decider"));
+}
+
+#[test]
+fn an_answer_that_is_no_object_says_so_as_the_web_does() {
+    let not_json = ok("deciding...");
+    let mut app = start_with(
+        vec![],
+        vec![("POST http://127.0.0.1:8420/v1/decide", not_json)],
+    );
+    app.press("role:button[Decide]").unwrap();
+    app.wait_for("role:button[Run Questions]").unwrap();
+    app.press("role:button[Run Questions]").unwrap();
+    app.wait_until("the word that the answer was none", WAIT, |screen| {
+        shows_containing_screen(
+            screen,
+            "Server returned an empty or invalid JSON response from /v1/decide.",
+        )
+    })
+    .unwrap();
+}
+
+#[test]
 fn the_decide_page_asks_the_decider_and_shows_each_answer() {
     let answer = ok(
-        r#"{"model":"strands-decider-e2b","answers":{"route":{"type":"choice","choice":"billing","probabilities":{"billing":0.91,"sales":0.06,"security":0.02,"support":0.01},"confidence":0.91},"urgent":{"type":"noul","noul":0.87},"frustration":{"type":"score","score":2.1,"legend":{"0":"calm","1":"annoyed","2":"angry","3":"furious"},"probabilities":{"0":0.05,"1":0.2,"2":0.5,"3":0.25},"confidence":0.5}},"usage":{"state_tokens":120,"question_tokens":80,"total_tokens":200,"latency_ms":42.5}}"#,
+        r#"{"model":"strands-decider-e2b","answers":{"route":{"type":"choice","choice":"billing","probabilities":{"security":0.02,"sales":0.06,"billing":0.91,"support":0.01},"confidence":0.91},"urgent":{"type":"noul","noul":0.87},"frustration":{"type":"score","score":2.1,"legend":{"0":"calm","1":"annoyed","2":"angry","3":"furious"},"probabilities":{"0":0.05,"1":0.2,"2":0.5,"3":0.25},"confidence":0.5}},"usage":{"state_tokens":120,"question_tokens":80,"total_tokens":200,"latency_ms":42.5}}"#,
     );
     let mut app = start_with(
         vec![],
@@ -642,16 +738,47 @@ fn the_decide_page_asks_the_decider_and_shows_each_answer() {
     app.wait_for("text:score 2.10 · conf 50.0%").unwrap();
     app.wait_for("text:[2] angry").unwrap();
     app.wait_for("text:42.5 ms · 120+80 toks").unwrap();
+    // The options keep the server's order (the order they were asked in),
+    // as the web lists them: not sorted by probability.
+    let texts = app.screen().texts();
+    let at = |needle: &str| {
+        texts
+            .iter()
+            .position(|text| *text == needle)
+            .unwrap_or(usize::MAX)
+    };
+    assert!(at("2.0%") < at("6.0%"), "{texts:?}");
+    assert!(at("6.0%") < at("1.0%"), "{texts:?}");
+    // The answers too keep the server's order, and each card's badge is the
+    // one line the web sums it up in: no kind pill, no line under it.
+    assert!(
+        at("route") < at("urgent") && at("urgent") < at("frustration"),
+        "{texts:?}"
+    );
+    // (The web's adder under the questions says `noul` as its own: it is the
+    // only place the word is on the page.)
+    assert_eq!(
+        texts.iter().filter(|text| **text == "noul").count(),
+        1,
+        "{texts:?}"
+    );
+    assert!(!texts.contains(&"P(true)"), "{texts:?}");
     // What went out: the state, and each question as its kind writes it.
     let body = last_request_body(&mut app, "/v1/decide").expect("the decider was asked");
     assert!(body.contains(r#""model":"strands-decider-e2b""#), "{body}");
+    // Each as the web's object is written: its kind, its instructions, its
+    // criteria in the order typed.
     assert!(
-        body.contains(r#""route":{"criteria":{"billing":"payouts, invoices, ledger""#),
+        body.contains(
+            r#""route":{"type":"choice","instructions":"Which team should handle this ticket?","criteria":{"billing":"payouts, invoices, ledger""#
+        ),
         "{body}"
     );
-    assert!(body.contains(r#""urgent":{"instructions":"Does this ticket require urgent same-day escalation?","type":"noul"}"#), "{body}");
+    assert!(body.contains(r#""urgent":{"type":"noul","instructions":"Does this ticket require urgent same-day escalation?"}"#), "{body}");
     assert!(
-        body.contains(r#""frustration":{"criteria":["calm","annoyed","angry","furious"]"#),
+        body.contains(
+            r#""frustration":{"type":"score","instructions":"How frustrated is the customer?","criteria":["calm","annoyed","angry","furious"]"#
+        ),
         "{body}"
     );
     assert!(!body.contains("images"), "{body}");
@@ -677,7 +804,7 @@ fn index_tts_without_a_voice_or_a_reference_is_told_so_before_the_server() {
     .unwrap();
     app.press("role:button[Synthesize Speech]").unwrap();
     app.wait_until("said here", WAIT, |screen| {
-        shows_containing_screen(screen, "needs a saved `.itts_voice` profile")
+        shows_containing_screen(screen, "requires a saved `.itts_voice` profile")
     })
     .unwrap();
     assert!(
@@ -707,23 +834,25 @@ fn the_index_tts_controls_insert_snippets_and_restore_the_script() {
         "Hello there",
     )
     .unwrap();
-    // The header row counts the script's bytes, as the web's does.
-    app.wait_for("text:11 / 16384 B").unwrap();
+    // The header row counts the script's bytes, as the web's does, grouped
+    // by thousands.
+    app.wait_for("text:11 / 16,384 B").unwrap();
     // Annotating replaces the script; the original can be put back. (A script
     // that already holds a control cannot be annotated, as on the web.)
-    app.press("role:button[Annotate the script]").unwrap();
-    app.wait_for("text:25 / 16384 B").unwrap();
+    app.press("role:button[AI Reading Annotation · DeepSeek]")
+        .unwrap();
+    app.wait_for("text:25 / 16,384 B").unwrap();
     app.press("role:button[Restore Original]").unwrap();
-    app.wait_for("text:11 / 16384 B").unwrap();
+    app.wait_for("text:11 / 16,384 B").unwrap();
     // The cheatsheet opens, and a snippet goes at the end of the script.
     app.press("role:button[Inline Control Syntax Cheatsheet]")
         .unwrap();
     app.wait_for("text:— 8-class emotion blend").unwrap();
     app.press("role:button[+ [[emo=平静:0.5]]]").unwrap();
-    app.wait_for("text:29 / 16384 B").unwrap();
+    app.wait_for("text:29 / 16,384 B").unwrap();
     // The driver refuses a disabled control.
     assert!(
-        app.press("role:button[Annotate the script]")
+        app.press("role:button[AI Reading Annotation · DeepSeek]")
             .unwrap_err()
             .contains("is disabled")
     );
@@ -794,7 +923,7 @@ fn a_conversation_streaming_in_the_sidebar_can_be_stopped_from_its_row() {
     let mut app = start_with(vec![reply_lines("a long one", false)], vec![]);
     app.type_text("text:How can I help you today?", "first")
         .unwrap();
-    app.press("role:button[Send]").unwrap();
+    app.press("role:button[Send message]").unwrap();
     // A new conversation while the first still streams: its row offers Stop.
     app.press("role:button[New chat]").unwrap();
     app.wait_until("the row's Stop", WAIT, |screen| {
@@ -823,9 +952,9 @@ fn a_javascript_block_runs_in_the_web_view_and_says_so_where_none_is() {
     );
     app.type_text("text:How can I help you today?", "run js")
         .unwrap();
-    app.press("role:button[Send]").unwrap();
+    app.press("role:button[Send message]").unwrap();
     app.wait_until("the reply done", WAIT, |screen| {
-        screen.matches("role:button[Send]").unwrap()
+        screen.matches("role:button[Send message]").unwrap()
     })
     .unwrap();
     app.press("role:button[Run]").unwrap();
@@ -850,9 +979,9 @@ fn a_javascript_block_runs_on_the_server_once_its_runtime_says_so() {
     );
     app.type_text("text:How can I help you today?", "run js on node")
         .unwrap();
-    app.press("role:button[Send]").unwrap();
+    app.press("role:button[Send message]").unwrap();
     app.wait_until("the reply done", WAIT, |screen| {
-        screen.matches("role:button[Send]").unwrap()
+        screen.matches("role:button[Send message]").unwrap()
     })
     .unwrap();
     // The choice shows before any run, as the web's does.
@@ -876,7 +1005,7 @@ fn a_javascript_block_runs_on_the_server_once_its_runtime_says_so() {
     })
     .unwrap();
     // The web's Clear output: the line goes.
-    app.press("role:button[Clear output]").unwrap();
+    app.press("role:button[Clear sandbox output]").unwrap();
     app.wait_until("the run cleared", WAIT, |screen| {
         !screen.shows("text:exit 0")
     })
@@ -895,16 +1024,16 @@ fn a_code_block_downloads_where_the_user_chooses() {
     );
     app.type_text("text:How can I help you today?", "download py")
         .unwrap();
-    app.press("role:button[Send]").unwrap();
+    app.press("role:button[Send message]").unwrap();
     app.wait_until("the reply done", WAIT, |screen| {
-        screen.matches("role:button[Send]").unwrap()
+        screen.matches("role:button[Send message]").unwrap()
     })
     .unwrap();
     // The web's Download file: the save dialog, then the markup written there.
     let path = std::env::temp_dir().join("tensa-studio-flow-download.py");
     let _ = std::fs::remove_file(&path);
-    app.on_pick_save_path(Some(path.clone())).unwrap();
-    app.press("role:button[Download]").unwrap();
+    app.on_save_dialog(Some(path.clone())).unwrap();
+    app.press("role:button[Download file]").unwrap();
     // The file is created, then written: wait for the whole of it.
     let read = || std::fs::read_to_string(&path).unwrap_or_default();
     app.wait_until("the file written", WAIT, |_| read() == "print('hi')")
@@ -927,8 +1056,8 @@ fn the_transcribe_exports_write_what_the_web_do() {
         vec![],
         vec![("POST http://127.0.0.1:8420/v1/audio/transcribe/dual", dual)],
     );
-    app.on_pick_paths(vec![file]).unwrap();
-    app.press("role:button[ASR]").unwrap();
+    app.on_open_dialog(vec![file]).unwrap();
+    app.press("role:button[Transcribe]").unwrap();
     app.press("role:button[Choose a file]").unwrap();
     app.wait_for("text:tensa-studio-flow-export.wav").unwrap();
     app.press("role:button[Run Dual CutDesk Diff]").unwrap();
@@ -941,7 +1070,7 @@ fn the_transcribe_exports_write_what_the_web_do() {
     let saved = |app: &mut Headless, button: &str, extension: &str| -> String {
         let path = std::env::temp_dir().join(format!("tensa-studio-flow-export.{extension}"));
         let _ = std::fs::remove_file(&path);
-        app.on_pick_save_path(Some(path.clone())).unwrap();
+        app.on_save_dialog(Some(path.clone())).unwrap();
         // Created, then written from a task: wait for the whole of it. Under a
         // loaded machine the headless driver can lose a press now and then
         // (the answer never reaches the app, nothing is logged); a press
@@ -1012,9 +1141,11 @@ fn the_lora_export_offers_its_folder_to_copy() {
     app.press("role:button[Speech]").unwrap();
     app.wait_for("role:button[LoRA Recording Studio]").unwrap();
     app.press("role:button[LoRA Recording Studio]").unwrap();
-    app.press("label:my-voice").unwrap();
-    app.wait_for("role:button[Export for training]").unwrap();
-    app.press("role:button[Export for training]").unwrap();
+    // The first dataset opens by itself, as the web's does.
+    app.wait_for("role:button[Export 16 kHz LoRA Dataset]")
+        .unwrap();
+    app.press("role:button[Export 16 kHz LoRA Dataset]")
+        .unwrap();
     app.wait_until("the export's folder", WAIT, |screen| {
         shows_containing_screen(screen, "/tmp/lora/my-voice-16k")
     })
@@ -1041,9 +1172,9 @@ fn a_run_can_be_stopped_while_it_goes() {
     );
     app.type_text("text:How can I help you today?", "stop a run")
         .unwrap();
-    app.press("role:button[Send]").unwrap();
+    app.press("role:button[Send message]").unwrap();
     app.wait_until("the reply done", WAIT, |screen| {
-        screen.matches("role:button[Send]").unwrap()
+        screen.matches("role:button[Send message]").unwrap()
     })
     .unwrap();
     app.press("role:button[Run]").unwrap();
@@ -1051,11 +1182,11 @@ fn a_run_can_be_stopped_while_it_goes() {
         request.contains("/v1/sandbox/run")
     });
     app.wait_for("role:button[Stop]").unwrap();
-    app.wait_for("text:Running…").unwrap();
+    app.wait_for("text:Running in sandbox...").unwrap();
     // The web's Stop: the run's line goes, and its late answer is dropped.
     app.press("role:button[Stop]").unwrap();
     app.wait_until("stopped", WAIT, |screen| {
-        !screen.matches("role:button[Stop]").unwrap() && !screen.shows("text:Running…")
+        !screen.matches("role:button[Stop]").unwrap() && !screen.shows("text:Running in sandbox...")
     })
     .unwrap();
     // Past the time the stub would have answered.
@@ -1093,25 +1224,33 @@ fn without_the_servers_store_conversations_stay_on_the_device() {
     let mut app = start_with(vec![reply_lines("kept", true)], vec![]);
     app.type_text("text:How can I help you today?", "remember this line")
         .unwrap();
-    app.press("role:button[Send]").unwrap();
+    app.press("role:button[Send message]").unwrap();
     app.wait_until("the reply done", WAIT, |screen| {
-        screen.matches("role:button[Send]").unwrap()
+        screen.matches("role:button[Send message]").unwrap()
     })
     .unwrap();
     app.wait_for("text:remember this line").unwrap();
-    // Asking for the conversations again (the settings saved): the server
-    // keeps none, so they come back from this device.
-    app.press("label:Settings").unwrap();
-    app.wait_for("label:Max tokens").unwrap();
-    app.press("role:button[Save]").unwrap();
-    app.wait_until("the note", WAIT, |screen| {
-        shows_containing_screen(screen, "they stay on this device")
+    // Asking for the conversations again (another server typed in the
+    // drawer, and so the account read anew): this one keeps none, so they
+    // come back from this device.
+    app.press("role:button[Toggle parameters drawer]").unwrap();
+    app.wait_for("label:Server").unwrap();
+    app.clear("label:Server").unwrap();
+    app.type_text("label:Server", "http://127.0.0.1:9").unwrap();
+    app.press("role:button[Close parameters]").unwrap();
+    // The web Studio says no more about it than its offline foot.
+    app.wait_until("the server offline", WAIT, |screen| {
+        screen.shows("Server offline")
     })
     .unwrap();
     app.wait_until("back from the device", WAIT, |screen| {
         shows_containing_screen(screen, "remember this line")
     })
     .unwrap();
+    assert!(
+        !shows_containing_screen(app.screen(), "could not be asked"),
+        "no note under the recents"
+    );
 }
 
 #[test]
@@ -1125,10 +1264,10 @@ fn a_code_block_runs_in_the_sandbox_and_shows_what_it_wrote() {
     );
     app.type_text("text:How can I help you today?", "run it")
         .unwrap();
-    app.press("role:button[Send]").unwrap();
+    app.press("role:button[Send message]").unwrap();
     // The reply streams its code block, then the composer offers Send again.
     app.wait_until("the reply done", WAIT, |screen| {
-        screen.matches("role:button[Send]").unwrap()
+        screen.matches("role:button[Send message]").unwrap()
     })
     .unwrap();
     app.press("role:button[Run]").unwrap();
@@ -1157,10 +1296,10 @@ fn a_starter_prompt_sends_and_the_last_reply_is_retried() {
     })
     .unwrap();
     app.wait_until("a reply to retry", WAIT, |screen| {
-        screen.matches("label:Retry the reply").unwrap()
+        screen.matches("label:Retry").unwrap()
     })
     .unwrap();
-    app.press("label:Retry the reply").unwrap();
+    app.press("label:Retry").unwrap();
     app.wait_until("the retried reply", WAIT, |screen| {
         screen.shows("Second answer")
     })
@@ -1193,19 +1332,22 @@ fn a_recorded_clip_keeps_its_text_when_its_take_is_cleared() {
     app.press("role:button[Speech]").unwrap();
     app.wait_for("role:button[LoRA Recording Studio]").unwrap();
     app.press("role:button[LoRA Recording Studio]").unwrap();
-    app.wait_for("text:my-voice").unwrap();
-    app.press("label:my-voice").unwrap();
     app.wait_for("text:Hello there.").unwrap();
-    // The booth shows the clip (the first without a take, here the only one)
-    // with the web's record button, the take's quality, and the ways on.
-    app.wait_for("text:1 / 1").unwrap();
+    // The booth shows the clip (the only one) with the web's record button,
+    // its word over the meter, the take's quality and player, and the ways on.
+    assert_eq!(app.screen().count("text:Hello there.").unwrap(), 2);
     app.wait_until("the delivery's tip", WAIT, |screen| {
         shows_containing_screen(screen, "Tip: Speak naturally")
     })
     .unwrap();
     app.wait_for("role:button[Record Clip (Space)]").unwrap();
+    app.wait_for("text:Ready (16-bit WAV)").unwrap();
     app.wait_for("text:Quality: recorded").unwrap();
-    app.wait_for("role:button[Next unrecorded →]").unwrap();
+    // The web's `<audio controls>`: where the clip is and how long.
+    app.wait_for("text:0:00 / 0:00").unwrap();
+    app.wait_for("role:button[Next Unrecorded]").unwrap();
+    app.wait_for("role:button[← Prev]").unwrap();
+    app.wait_for("role:button[Next →]").unwrap();
     app.press("role:button[Clear Take]").unwrap();
     wait_for_request(&mut app, "the take cleared on the server", |request| {
         request.starts_with("DELETE ") && request.ends_with("/clips/c1/audio")
@@ -1246,14 +1388,22 @@ fn the_recording_studio_opens_a_dataset_and_adds_clips() {
     app.press("role:button[Speech]").unwrap();
     app.wait_for("role:button[LoRA Recording Studio]").unwrap();
     app.press("role:button[LoRA Recording Studio]").unwrap();
-    app.wait_for("text:Datasets").unwrap();
-    app.wait_for("text:my-voice").unwrap();
-    app.press("label:my-voice").unwrap();
+    // The toolbar's select names the dataset opened by itself with the
+    // web's figures.
     app.wait_for("text:Hello there.").unwrap();
-    app.type_text("text:Text to add as clips", "Another line.")
+    app.wait_until("the dataset is named in the toolbar", WAIT, |screen| {
+        shows_containing_screen(screen, "my-voice (0/2 · 0s)")
+    })
+    .unwrap();
+    app.type_text(
+        "text:Paste lines (auto-splits by punctuation)…",
+        "Another line.",
+    )
+    .unwrap();
+    app.wait_for("text:Add Custom Script").unwrap();
+    app.press("role:button[Add]").unwrap();
+    app.press("role:button[Export 16 kHz LoRA Dataset]")
         .unwrap();
-    app.press("role:button[Add clips]").unwrap();
-    app.press("role:button[Export for training]").unwrap();
     app.wait_until("the export", WAIT, |screen| {
         shows_containing_screen(screen, "Exported 2 clips")
     })
@@ -1276,12 +1426,12 @@ fn a_dual_transcript_lists_the_words_the_two_texts_differ_by() {
         vec![],
         vec![("POST http://127.0.0.1:8420/v1/audio/transcribe/dual", dual)],
     );
-    app.on_pick_paths(vec![file]).unwrap();
-    app.press("role:button[ASR]").unwrap();
+    app.on_open_dialog(vec![file]).unwrap();
+    app.press("role:button[Transcribe]").unwrap();
     app.press("role:button[Choose a file]").unwrap();
     app.wait_for("text:tensa-studio-flow-diff.wav").unwrap();
     app.press("role:button[Run Dual CutDesk Diff]").unwrap();
-    app.wait_for("text:As said and as written").unwrap();
+    app.wait_for("text:Clean Transcript").unwrap();
     // The web's interactive diff: its title and legend, the removed filler
     // and the kept words as buttons to play from, the normalized word a tag.
     app.wait_for("text:Verbatim vs Clean Interactive Diff (click any word to seek)")
@@ -1338,22 +1488,25 @@ fn a_realtime_call_without_its_models_says_so_on_the_timeline() {
     // A server may well be running on this machine: point the client at a
     // port nothing answers, so the call fails the same way everywhere.
     app.press("role:button[Chat]").unwrap();
-    app.press("role:button[Settings]").unwrap();
+    app.press("role:button[Toggle parameters drawer]").unwrap();
     app.wait_for("label:Server").unwrap();
     app.type_text("label:Server", "http://127.0.0.1:9").unwrap();
-    app.press("role:button[Save]").unwrap();
+    app.press("role:button[Close parameters]").unwrap();
     app.press("role:button[Realtime]").unwrap();
     app.wait_for("role:button[Start Full-Duplex Call]").unwrap();
     app.press("role:button[Start Full-Duplex Call]").unwrap();
-    // Nothing answers the websocket: the call ends, and the timeline says why.
+    // Nothing answers the websocket: the call ends, and the timeline says
+    // why in the web's rows — its socket error, then the closing.
     app.wait_until("the failure on the timeline", WAIT, |screen| {
-        screen.shows("Call Failed")
+        screen.shows("WebSocket Error")
     })
     .unwrap();
-    app.wait_until("the socket's reason", WAIT, |screen| {
-        shows_containing_screen(screen, "could not open /v1/realtime")
+    app.wait_until("the socket's word", WAIT, |screen| {
+        shows_containing_screen(screen, "Connection to /v1/realtime failed")
     })
     .unwrap();
+    app.wait_for("text:Disconnected").unwrap();
+    app.wait_for("text:Realtime voice session closed").unwrap();
     app.wait_for("text:DISCONNECTED").unwrap();
     app.wait_for("role:button[Start Full-Duplex Call]").unwrap();
 }
@@ -1385,14 +1538,14 @@ fn a_video_request_carries_what_the_web_studio_sends() {
         vec![],
     );
     app.press("role:button[Video]").unwrap();
-    app.wait_for("text:LTX-2.5 Video Studio").unwrap();
+    app.wait_for("text:Video Studio").unwrap();
     // Cinema brings its size, both stages, the slow second one and a long context.
     app.press("role:button[Quality Cinema]").unwrap();
     app.wait_for("text:1536×1024 · 49f (2.0s) · 3-step S2 · ctx 1024")
         .unwrap();
     app.press("role:combobox[Frames @ 24 fps]").unwrap();
-    app.wait_for("role:option[121 (5.0 s)]").unwrap();
-    app.press("role:option[121 (5.0 s)]").unwrap();
+    app.wait_for("role:option[121 (5.0s)]").unwrap();
+    app.press("role:option[121 (5.0s)]").unwrap();
     app.press("role:button[Orbital Sunrise]").unwrap();
     app.press("role:button[Generate Video]").unwrap();
     wait_for_request(&mut app, "the video request", |request| {
@@ -1406,7 +1559,7 @@ fn a_video_request_carries_what_the_web_studio_sends() {
     assert_eq!(body["stage1Height"], 512);
     assert_eq!(body["numFrames"], 121);
     assert_eq!(body["frameRate"], 24.0);
-    assert_eq!(body["seed"], 10);
+    assert_eq!(body["seed"], 42);
     assert_eq!(body["twoStage"], true);
     assert_eq!(body["fastStage2"], false);
     assert_eq!(body["textContextLen"], 1024);
@@ -1443,20 +1596,31 @@ fn the_video_gallery_lists_kept_clips_and_one_starts_another() {
         vec![],
     );
     app.press("role:button[Video]").unwrap();
-    app.wait_for("text:LTX-2.5 Video Studio").unwrap();
+    app.wait_for("text:Video Studio").unwrap();
     app.wait_until("the gallery", WAIT, |screen| {
         shows_containing_screen(screen, "Gallery (1)")
     })
     .unwrap();
-    // Shown at once, with what the server noted of it.
-    assert!(shows_containing(
-        &app,
-        "768×512 · 97f @ 24fps · seed 77 · 31.4s · Silent · Metal 4 NAX"
-    ));
+    // Shown at once, with what the server noted of it: the web's chips,
+    // one text each.
+    for chip in [
+        "ltx-2.5",
+        "768×512",
+        "97f @ 24fps",
+        "seed 77",
+        "31.4s",
+        "Silent",
+        "Metal 4 NAX",
+    ] {
+        assert!(shows_containing(&app, chip), "{chip} is not shown");
+    }
+    // No chip for a first frame, as there was none (the form's own label
+    // says `I2V` too: the chip would be a text of its own).
+    assert!(!app.screen().shows("I2V"));
     // The gallery card leads with the web's size, frames and time, then the
-    // title and its seed, kind and age.
+    // title and the model that made it.
     assert!(app.screen().shows("768×512 · 97f · 31.4s"));
-    assert!(shows_containing(&app, "seed 77 · Video ·"));
+    assert!(app.screen().shows("ltx-2.5"));
     // Reuse Seed puts the clip's frames, stages and context back into the form.
     app.press("role:button[Reuse Seed]").unwrap();
     app.wait_for("text:768×512 · 97f (4.0s) · 3-step S2 · ctx 512")
@@ -1488,12 +1652,11 @@ fn a_videos_progress_names_the_stage_it_is_on() {
         )],
     );
     app.press("role:button[Video]").unwrap();
-    app.wait_for("text:LTX-2.5 Video Studio").unwrap();
+    app.wait_for("text:Video Studio").unwrap();
     app.press("role:button[Generate Video]").unwrap();
     app.wait_for("role:button[Cancel the render]").unwrap();
-    // Stage A is ticked, Stage B is the one on, Stage C still to come.
-    app.wait_for("text:✓ Stage A · Gemma 4 12B").unwrap();
-    assert!(app.screen().count("text:Stage B · 22B DiT").unwrap() >= 1);
-    assert_eq!(app.screen().count("text:✓ Stage B · 22B DiT").unwrap(), 0);
-    assert_eq!(app.screen().count("text:✓ Stage C · VAE & MP4").unwrap(), 0);
+    // The three stages are named, as the web's tiles are, while it renders.
+    app.wait_for("text:Stage A · Gemma 4 12B").unwrap();
+    app.wait_for("text:Stage B · 22B DiT").unwrap();
+    app.wait_for("text:Stage C · VAE & MP4").unwrap();
 }

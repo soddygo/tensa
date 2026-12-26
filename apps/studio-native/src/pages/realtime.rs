@@ -4,35 +4,65 @@
 
 use std::rc::Rc;
 
-use nsh_base::{button, theme};
+use nsh_base::button;
 use nsh_core::prelude::*;
 
 use crate::{
     api::dto::{ModelSnapshot, ModelState},
-    store::realtime::{self, CallState, EventKind},
+    store::realtime::{self, CallState},
     ui::{
-        controls::{primary_button, secondary_button},
-        form::{bound_area, bound_field},
+        area::{AreaStyle, area},
         icons::{IconName, Tint, icon},
         palette,
-        parts::{MONO, bar},
+        parts::MONO,
         web,
     },
 };
 
-/// Emerald, as the web Studio's `text-emerald-700` / `text-emerald-300`.
-fn emerald() -> AdaptiveColor {
-    AdaptiveColor::rgb(0x0005_9669, 0x006e_e7b7)
+/// Sky at five hundred (`border-sky-500/25`, `bg-sky-500/10`).
+fn sky_500() -> AdaptiveColor {
+    AdaptiveColor::rgb(0x000E_A5E9, 0x000E_A5E9)
 }
 
-/// Amber, as `text-amber-700` / `text-amber-300`.
-fn amber() -> AdaptiveColor {
-    AdaptiveColor::rgb(0x00b4_5309, 0x00fc_d34d)
+/// The ink at a share of itself, as the page draws its faint cards and
+/// pills with it: black by day, white at night (`border-black/10`,
+/// `dark:border-white/10`).
+fn ink(light: f32, dark: f32) -> AdaptiveColor {
+    AdaptiveColor {
+        light: Hsla::black().opacity(light),
+        dark: Hsla::white().opacity(dark),
+    }
 }
 
-/// Sky, as `text-sky-700` / `text-sky-300`.
-fn sky() -> AdaptiveColor {
-    AdaptiveColor::rgb(0x0003_69a1, 0x007d_d3fc)
+/// The page's card: a hairline of the ink over a wash of it (`rounded-2xl
+/// border border-black/10 bg-black/[0.02] dark:border-white/10
+/// dark:bg-white/[0.03]`), its corners `corner` points — 12 for a model's
+/// tile, 16 for a card.
+fn faint_card(corner: f32) -> View {
+    view()
+        .rounded(px(corner))
+        .border_1()
+        .border_color(ink(0.1, 0.1))
+        .bg(ink(0.02, 0.03))
+}
+
+/// The microphone's level, as the web's bar: 144 by 10, a tenth of the ink
+/// for its track, emerald up to the last peak.
+fn level_bar(level: impl Fn() -> f32 + 'static) -> impl IntoElement {
+    const WIDTH: f32 = 144.0;
+    view()
+        .w(px(WIDTH))
+        .h(px(10.0))
+        .rounded(px(5.0))
+        .overflow_hidden()
+        .bg(ink(0.1, 0.1))
+        .child(
+            view()
+                .h_full()
+                .rounded(px(5.0))
+                .bg(palette::emerald())
+                .w(move || px(WIDTH * level().clamp(0.0, 1.0))),
+        )
 }
 
 /// Red, as `text-red-700` / `text-red-300`.
@@ -54,69 +84,83 @@ fn hang_up_red_pressed() -> AdaptiveColor {
 pub fn realtime_page() -> impl IntoElement {
     realtime::load();
     view().flex_1().min_h_0().child(
+        // The web's: `px-6 py-6` on the scroller, the column `mx-auto
+        // max-w-5xl` inside it, as wide as the room leaves.
         scroll().flex_1().child(
-            view().flex_1().flex_col().items_center().child(
-                view()
-                    .w_full()
-                    .max_w(px(1024.0))
-                    .flex_col()
-                    .gap_6()
-                    .px_5()
-                    .py_6()
-                    .child(header())
-                    .child(model_cards())
-                    .child(call_card())
-                    .child(reasoning_card())
-                    .child(timeline()),
-            ),
+            view()
+                .w_full()
+                .px_6()
+                .py_6()
+                .flex_col()
+                .items_center()
+                .child(
+                    view()
+                        .w_full()
+                        .max_w(px(1024.0))
+                        .flex_col()
+                        .gap_6()
+                        .child(header())
+                        .child(model_cards())
+                        .child(call_card())
+                        .child(reasoning_card())
+                        .child(timeline()),
+                ),
         ),
     )
 }
 
-/// The title, the models it runs on, and where the call is.
+/// The title, the models it runs on, and where the call is: the web's head,
+/// `items-center justify-between gap-4 border-b pb-4`.
 fn header() -> impl IntoElement {
     view()
         .flex_row()
-        .items_start()
+        .flex_wrap()
+        .items_center()
         .justify_between()
         .gap_4()
         .pb_4()
         .border_b_1()
         .border_b_color(palette::border())
         .child(
-            view().flex_col().gap_1().items_start().child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        icon()
-                            .name(IconName::Radio)
-                            .size(18.0)
-                            .tint(move || Tint::from(palette::accent())),
+            view()
+                .flex_col()
+                .items_start()
+                // The web's: the title on a 28-point line beside the mark,
+                // `mt-1` under the row its line on a 20-point one, from the
+                // mark's own edge.
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2p5()
+                        .child(
+                            icon()
+                                .name(IconName::Radio)
+                                .size(20.0)
+                                .tint(move || Tint::from(palette::accent())),
+                        )
+                        .child(web::heading(
+                            text("Realtime Voice (Full-Duplex)")
+                                .text_size(px(20.0))
+                                .line_height(px(28.0))
+                                .letter_spacing(px(-0.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette::text()),
+                        )),
+                )
+                .child(
+                    text(
+                        "Fish Realtime1-Mini ATD (320 ms) + Thinker (35B-A3B Speech-In) + VoxCPM2 \
+                         Streaming TTS",
                     )
-                    .child(
-                        view()
-                            .flex_col()
-                            .gap_0p5()
-                            .items_start()
-                            .child(
-                                text("Realtime Voice (Full-Duplex)")
-                                    .text_size(px(20.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(palette::text()),
-                            )
-                            .child(
-                                text(
-                                    "Fish Realtime1-Mini ATD (320 ms) + Thinker (35B-A3B \
-                                     Speech-In) + VoxCPM2 Streaming TTS",
-                                )
-                                .text_size(px(12.0))
-                                .text_color(palette::text_muted()),
-                            ),
-                    ),
-            ),
+                    .mt_1()
+                    .text_sm()
+                    .line_height(px(20.0))
+                    .text_color(move || palette::text().opacity(0.65)),
+                ),
         )
+        // The web's pill says where the call is in the ink at three fifths,
+        // whatever state it names.
         .child(
             view()
                 .flex_row()
@@ -126,18 +170,19 @@ fn header() -> impl IntoElement {
                 .py_1()
                 .rounded(px(999.0))
                 .border_1()
-                .border_color(move || state_color(call_state()).opacity(0.3))
-                .bg(move || state_color(call_state()).opacity(0.12))
+                .border_color(ink(0.1, 0.1))
+                .bg(ink(0.05, 0.1))
                 .child(
                     icon()
-                        .name(IconName::AudioLines)
+                        .name(IconName::Activity)
                         .size(14.0)
-                        .tint(move || Tint::from(theme().primary)),
+                        .tint(move || Tint::from(ink(0.6, 0.6))),
                 )
                 .child(
                     text(move || call_state().label())
                         .text_xs()
-                        .text_color(move || state_color(call_state())),
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || ink(0.6, 0.6)),
                 ),
         )
 }
@@ -147,49 +192,41 @@ fn call_state() -> CallState {
     realtime::realtime().with(|state| state.call)
 }
 
-/// The colour of a call state.
-fn state_color(state: CallState) -> AdaptiveColor {
-    match state {
-        CallState::UserSpeaking => emerald(),
-        CallState::AssistantSpeaking => amber(),
-        CallState::Idle => sky(),
-        CallState::Connecting | CallState::Disconnected => theme().muted_foreground,
-    }
-}
-
 /// The three models a call needs, as the runtime last described them. They
 /// sit side by side and stack on a narrow window (the web's
 /// `grid-cols-1 sm:grid-cols-3`).
 fn model_cards() -> impl IntoElement {
     view().flex_row().flex_wrap().gap_3().children(
         [
-            ("Turn Detection (ATD)", "fish-atd"),
-            ("Speech Brain (Thinker)", "fish-thinker"),
-            ("Streaming Voice (Talker)", "voxcpm"),
+            ("Turn Detection (ATD)", "fish-atd", "fish-atd"),
+            ("Speech Brain (Thinker)", "fish-thinker", "fish-thinker"),
+            ("Streaming Voice (Talker)", "voxcpm", "voxcpm2"),
         ]
         .into_iter()
-        .map(|(label, family)| model_card(label, family)),
+        .map(|(label, family, fallback)| model_card(label, family, fallback)),
     )
 }
 
-/// One model: its name and whether it is ready.
-fn model_card(label: &'static str, family: &'static str) -> impl IntoElement {
+/// One model: its name (the web's stand-in while none is listed) and whether
+/// it is ready.
+fn model_card(
+    label: &'static str,
+    family: &'static str,
+    fallback: &'static str,
+) -> impl IntoElement {
     let model = move || realtime::model_of(family);
-    view()
+    faint_card(12.0)
         .flex_col()
         .gap_1()
         .items_start()
         .flex_1()
         .min_w(px(220.0))
-        .p_3()
-        .rounded(move || theme().radius)
-        .border_1()
-        .border_color(palette::border())
-        .bg(palette::aside())
+        .p_3p5()
         .child(
             text(label)
                 .text_xs()
-                .text_color(move || theme().muted_foreground),
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || palette::text().opacity(0.6)),
         )
         .child(
             view()
@@ -200,12 +237,12 @@ fn model_card(label: &'static str, family: &'static str) -> impl IntoElement {
                 .w_full()
                 .child(
                     text(move || {
-                        model().map_or_else(|| family.to_owned(), |model| model.descriptor.id)
+                        model().map_or_else(|| fallback.to_owned(), |model| model.descriptor.id)
                     })
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
                     .number_of_lines(1)
-                    .text_color(move || theme().foreground),
+                    .text_color(palette::text()),
                 )
                 .child(state_pill(model)),
         )
@@ -221,10 +258,12 @@ fn state_pill(model: impl Fn() -> Option<ModelSnapshot> + 'static) -> impl IntoE
         .px_2()
         .py_0p5()
         .rounded(px(999.0))
+        // Ready in the success's green at a seventh; a state of its own in
+        // the ink; none in the danger's red (`bg-black/8`, `bg-red-500/15`).
         .bg(move || match bg_model().map(|model| model.state) {
-            Some(ModelState::Ready) => emerald().opacity(0.15),
-            Some(_) => palette::track(),
-            None => red().opacity(0.15),
+            Some(ModelState::Ready) => palette::emerald().opacity(0.15),
+            Some(_) => ink(0.08, 0.1),
+            None => palette::danger_deep().opacity(0.15),
         })
         .child(
             text(move || match text_model() {
@@ -232,9 +271,10 @@ fn state_pill(model: impl Fn() -> Option<ModelSnapshot> + 'static) -> impl IntoE
                 None => "not configured".to_owned(),
             })
             .text_size(px(11.0))
+            .font_weight(FontWeight::MEDIUM)
             .text_color(move || match tint_model().map(|model| model.state) {
-                Some(ModelState::Ready) => emerald(),
-                Some(_) => theme().foreground.opacity(0.7),
+                Some(ModelState::Ready) => palette::emerald(),
+                Some(_) => ink(0.7, 0.7),
                 None => red(),
             }),
         )
@@ -243,16 +283,13 @@ fn state_pill(model: impl Fn() -> Option<ModelSnapshot> + 'static) -> impl IntoE
 /// The call itself: start it or hang up, cut the reply, how loud the
 /// microphone is, what the assistant is told, and what it is saying.
 fn call_card() -> impl IntoElement {
-    view()
+    faint_card(16.0)
         .flex_col()
-        .gap_3()
+        .items_start()
         .p_5()
-        .rounded(move || theme().radius)
-        .border_1()
-        .border_color(palette::border())
-        .bg(palette::aside())
         .child(
             view()
+                .w_full()
                 .flex_row()
                 .items_center()
                 .justify_between()
@@ -281,49 +318,70 @@ fn call_card() -> impl IntoElement {
                     view()
                         .flex_row()
                         .items_center()
-                        .gap_2()
+                        .gap_2p5()
                         .child(
                             icon()
                                 .name(IconName::Mic)
                                 .size(16.0)
-                                .tint(move || Tint::from(theme().muted_foreground)),
+                                .tint(move || Tint::from(palette::text().opacity(0.6))),
                         )
-                        .child(bar(144.0, move || {
+                        .child(level_bar(move || {
                             realtime::realtime().with(|state| state.mic_level)
                         })),
                 ),
         )
-        .child(view().w_full().child(bound_area(
-            realtime::realtime,
-            "System Instructions",
-            56.0,
-            |state| state.instructions.clone(),
-            |state, value| state.instructions = value,
-        )))
+        // The web's: `mt-4`, the name above, the field `mt-1.5` under it on
+        // a line of the card's text, which leaves 6 under it.
+        .child(
+            view()
+                .w_full()
+                .flex_col()
+                .gap_1p5()
+                .mt_4()
+                .child(web::form_label("System Instructions", || {
+                    palette::text().opacity(0.65)
+                }))
+                .child(
+                    area(
+                        realtime::realtime,
+                        "System Instructions",
+                        AreaStyle::INSTRUCTIONS,
+                        2,
+                        |state| state.instructions.clone(),
+                        |state, value| state.instructions = value,
+                    )
+                    .mb(px(6.0)),
+                ),
+        )
         .child(when(
             move || !realtime::realtime().with(|state| state.live_transcript.is_empty()),
             || {
+                // The web's: amber at five hundred by a quarter for its
+                // line and a tenth for its wash, `mt-4`.
                 view()
                     .flex_row()
                     .items_start()
-                    .gap_2()
+                    .gap_2p5()
+                    .w_full()
+                    .mt_4()
                     .p_3()
-                    .rounded(move || theme().radius)
+                    .rounded(px(12.0))
                     .border_1()
-                    .border_color(move || amber().opacity(0.25))
-                    .bg(move || amber().opacity(0.1))
+                    .border_color(move || palette::warn_wash().opacity(0.25))
+                    .bg(move || palette::warn_wash().opacity(0.1))
                     .child(
                         icon()
-                            .name(IconName::AudioLines)
+                            .name(IconName::Volume)
                             .size(16.0)
-                            .tint(move || Tint::from(amber())),
+                            // `text-amber-600`, `amber-400` at night.
+                            .tint(move || Tint::from(AdaptiveColor::rgb(0x00D9_7706, 0x00FB_BF24))),
                     )
                     .child(
                         text(move || {
                             realtime::realtime().with(|state| state.live_transcript.clone())
                         })
                         .text_sm()
-                        .text_color(move || theme().foreground),
+                        .text_color(palette::text),
                     )
             },
         ))
@@ -343,11 +401,13 @@ fn call_in_progress() -> impl IntoElement {
             hang_up_red_pressed(),
             realtime::stop_call,
         ))
-        .child(web::border_button(
+        .child(web::shaped_button(
+            web::Shape::Big,
+            web::Look::Plain,
             "Interrupt",
             Some(IconName::Square),
-            realtime::interrupt,
             || false,
+            realtime::interrupt,
         ))
 }
 
@@ -375,27 +435,60 @@ fn call_button(
             icon()
                 .name(glyph)
                 .size(16.0)
-                .tint(move || Tint::from(palette::segment())),
+                .tint(move || Tint::from(palette::on_accent())),
         )
         .child(
             text(label)
                 .text_sm()
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(palette::segment()),
+                .text_color(palette::on_accent()),
+        )
+}
+
+/// The web's picker over its hidden file input: `inline-flex items-center
+/// gap-2 rounded-xl border border-black/15 px-3.5 py-2 text-xs
+/// font-medium`, 34 tall.
+fn upload_button(
+    label: &'static str,
+    busy: impl Fn() -> bool + 'static,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    button()
+        .on_press(on_press)
+        // The web's file input behind its label: inert while the thinker
+        // runs, and looking the same as ever.
+        .disabled(busy)
+        .accessibility_label(label)
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .h(px(34.0))
+        .px_3p5()
+        .rounded(px(12.0))
+        .border_1()
+        .border_color(ink(0.15, 0.15))
+        .hover(|style| style.bg(ink(0.05, 0.1)))
+        .child(
+            icon()
+                .name(IconName::Upload)
+                .size(14.0)
+                .tint(move || Tint::from(palette::text())),
+        )
+        .child(
+            text(label)
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette::text()),
         )
 }
 
 /// The one-shot test: a WAV goes to the thinker, which answers with its
 /// thinking and any tool calls.
 fn reasoning_card() -> impl IntoElement {
-    view()
+    faint_card(16.0)
         .flex_col()
         .gap_3()
         .p_5()
-        .rounded(move || theme().radius)
-        .border_1()
-        .border_color(palette::border())
-        .bg(palette::aside())
         .child(
             view()
                 .flex_row()
@@ -411,7 +504,7 @@ fn reasoning_card() -> impl IntoElement {
                             text("Direct Speech-In Reasoning Test (WAV → Thinker)")
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(move || theme().foreground),
+                                .text_color(palette::text),
                         )
                         .child(
                             text(
@@ -419,66 +512,57 @@ fn reasoning_card() -> impl IntoElement {
                                  trace, and tool calls without ASR.",
                             )
                             .text_xs()
-                            .text_color(move || theme().muted_foreground),
+                            .text_color(move || palette::text().opacity(0.6)),
                         ),
                 )
+                // As the web's picker: a bordered button with the upload
+                // mark, saying the thinker runs while it does (and inert).
                 .child(when(
                     move || !realtime::realtime().with(|state| state.chat_busy),
-                    || secondary_button("Upload WAV", realtime::pick_wav),
+                    || upload_button("Upload WAV", || false, realtime::pick_wav),
                 ))
                 .child(when(
                     move || realtime::realtime().with(|state| state.chat_busy),
-                    || {
-                        secondary_button("Running Thinker...", || {
-                            // Busy: the pick waits, as the web's input is disabled.
-                        })
-                    },
+                    || upload_button("Running Thinker...", || true, || {}),
                 )),
         )
-        .child(bound_field(
-            realtime::realtime,
-            "Optional trailing instruction (e.g. Answer in one sentence)",
-            |state| state.chat_prompt.clone(),
-            |state, value| state.chat_prompt = value,
-        ))
-        .child(when(
-            move || realtime::realtime().with(|state| state.wav.is_some()),
-            || {
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        text(move || {
-                            realtime::realtime().with(|state| {
-                                state
-                                    .wav
-                                    .as_ref()
-                                    .map_or_else(String::new, |(name, _)| name.clone())
-                            })
-                        })
-                        .text_sm()
-                        .number_of_lines(1)
-                        .text_color(move || theme().foreground),
-                    )
-                    .child(view().flex_1())
-                    .child(when(
-                        move || !realtime::realtime().with(|state| state.chat_busy),
-                        // The pick already ran the thinker once; this runs
-                        // it again (as the web's file input does when the
-                        // same clip is chosen).
-                        || primary_button("Run Thinker", realtime::run_audio_chat),
-                    ))
-            },
-        ))
+        // As the web's: the field's words are its placeholder alone, and
+        // the WAV picked runs the thinker at once (no file shown, no second
+        // button). Its box is `px-3 py-2 text-xs rounded-xl` on the card's
+        // white at four fifths.
+        .child(
+            web::small_field(
+                realtime::realtime,
+                "Optional trailing instruction (e.g. Answer in one sentence)",
+                false,
+                |state| state.chat_prompt.clone(),
+                |state, value| state.chat_prompt = value,
+            )
+            .h(px(34.0))
+            .px_3()
+            .rounded(px(12.0))
+            .border_color(ink(0.1, 0.1))
+            .bg(palette::veiled()),
+        )
         .child(when(
             move || realtime::realtime().with(|state| state.chat_error.is_some()),
             || {
-                text(move || {
-                    realtime::realtime().with(|state| state.chat_error.clone().unwrap_or_default())
-                })
-                .text_xs()
-                .text_color(red)
+                // The web's: red at five hundred by a third for its line
+                // and a tenth for its wash, its words in the danger's.
+                view()
+                    .p_3()
+                    .rounded(px(12.0))
+                    .border_1()
+                    .border_color(move || palette::danger_deep().opacity(0.3))
+                    .bg(move || palette::danger_deep().opacity(0.1))
+                    .child(
+                        text(move || {
+                            realtime::realtime()
+                                .with(|state| state.chat_error.clone().unwrap_or_default())
+                        })
+                        .text_xs()
+                        .text_color(red),
+                    )
             },
         ))
         .child(when(
@@ -510,36 +594,39 @@ fn chat_result() -> impl IntoElement {
 fn thinking_box(
     result: impl Fn() -> crate::api::realtime::AudioChatResult + 'static,
 ) -> impl IntoElement {
-    view()
+    // The web's: the ink's hairline over a wash of it, the whole at four
+    // fifths, its name at seven tenths.
+    faint_card(12.0)
         .flex_col()
         .gap_1()
         .items_start()
         .p_3()
-        .rounded(move || theme().radius)
-        .border_1()
-        .border_color(palette::border())
-        .bg(move || theme().muted.opacity(0.3))
+        .border_color(ink(0.1, 0.1))
+        .bg(ink(0.03, 0.04))
+        .opacity(0.8)
         .child(
             view()
                 .flex_row()
                 .items_center()
                 .gap_1p5()
+                .opacity(0.875)
                 .child(
                     icon()
                         .name(IconName::Sparkles)
                         .size(14.0)
-                        .tint(move || Tint::from(theme().muted_foreground)),
+                        .tint(move || Tint::from(palette::text())),
                 )
                 .child(
                     text("Thinking")
                         .text_xs()
-                        .text_color(move || theme().muted_foreground),
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette::text()),
                 ),
         )
         .child(
             text(move || result().reasoning_content)
                 .text_xs()
-                .text_color(move || theme().foreground),
+                .text_color(palette::text()),
         )
 }
 
@@ -550,19 +637,21 @@ fn answer_box(
     let result = Rc::new(result);
     let words = result.clone();
     let meta = result;
+    // The web's: emerald at five hundred by a quarter for its line and a
+    // tenth for its wash.
     view()
         .flex_col()
         .gap_1()
         .items_start()
         .p_3()
-        .rounded(move || theme().radius)
+        .rounded(px(12.0))
         .border_1()
-        .border_color(move || emerald().opacity(0.25))
-        .bg(move || emerald().opacity(0.1))
+        .border_color(move || palette::emerald().opacity(0.25))
+        .bg(move || palette::emerald().opacity(0.1))
         .child(
             text(move || words().content)
                 .text_sm()
-                .text_color(move || theme().foreground),
+                .text_color(palette::text()),
         )
         .child(
             text(move || {
@@ -570,7 +659,7 @@ fn answer_box(
                 format!("{} · {} tokens", result.model, result.generated_tokens)
             })
             .text_size(px(11.0))
-            .text_color(move || theme().muted_foreground),
+            .text_color(move || palette::text().opacity(0.6)),
         )
 }
 
@@ -583,10 +672,10 @@ fn tool_calls_box(
         .gap_1()
         .items_start()
         .p_3()
-        .rounded(move || theme().radius)
+        .rounded(px(12.0))
         .border_1()
-        .border_color(move || sky().opacity(0.25))
-        .bg(move || sky().opacity(0.1))
+        .border_color(move || sky_500().opacity(0.25))
+        .bg(move || sky_500().opacity(0.1))
         .child(
             view()
                 .flex_row()
@@ -596,38 +685,36 @@ fn tool_calls_box(
                     icon()
                         .name(IconName::Sliders)
                         .size(14.0)
-                        .tint(move || Tint::from(theme().foreground)),
+                        .tint(move || Tint::from(palette::text())),
                 )
                 .child(
                     text("Tool Calls")
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || theme().foreground),
+                        .text_color(palette::text()),
                 ),
         )
         .child(
             text(move || serde_json::to_string_pretty(&result().tool_calls).unwrap_or_default())
                 .text_xs()
                 .font_family(MONO)
-                .text_color(move || theme().foreground),
+                .text_color(palette::text()),
         )
 }
 
 /// The events as they happen, newest first.
 fn timeline() -> impl IntoElement {
-    view()
+    // The web's: the title, its line `mt-2` under it, and the rows `mt-3`
+    // under that, 8 apart.
+    faint_card(16.0)
         .flex_col()
-        .gap_3()
+        .gap_2()
         .p_5()
-        .rounded(move || theme().radius)
-        .border_1()
-        .border_color(palette::border())
-        .bg(palette::aside())
         .child(
             text("Duplex Event Timeline")
                 .text_sm()
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().foreground),
+                .text_color(palette::text()),
         )
         .child(when(
             move || realtime::realtime().with(|state| state.timeline.is_empty()),
@@ -637,10 +724,10 @@ fn timeline() -> impl IntoElement {
                      transcripts.",
                 )
                 .text_xs()
-                .text_color(move || theme().muted_foreground)
+                .text_color(move || palette::text().opacity(0.55))
             },
         ))
-        .child(each(
+        .child(view().flex_col().gap_2().mt_1().child(each(
             || {
                 realtime::realtime().with(|state| {
                     state
@@ -652,7 +739,7 @@ fn timeline() -> impl IntoElement {
             },
             Clone::clone,
             |id, _| timeline_row(id),
-        ))
+        )))
 }
 
 /// One event: its label, its detail, and when.
@@ -666,6 +753,9 @@ fn timeline_row(id: ReadSignal<u64>) -> impl IntoElement {
                 .cloned()
         })
     };
+    // The web's row: `rounded-lg border border-black/5 bg-white/60`, the
+    // label in the page's words, what happened at three quarters, the time
+    // at a little under half.
     view()
         .flex_row()
         .items_start()
@@ -673,10 +763,13 @@ fn timeline_row(id: ReadSignal<u64>) -> impl IntoElement {
         .gap_3()
         .px_3()
         .py_2()
-        .rounded(move || theme().radius)
+        .rounded(px(8.0))
         .border_1()
-        .border_color(palette::border_soft())
-        .bg(move || theme().background.opacity(0.6))
+        .border_color(ink(0.05, 0.05))
+        .bg(AdaptiveColor {
+            light: Hsla::white().opacity(0.6),
+            dark: Hsla::black().opacity(0.2),
+        })
         .child(
             view()
                 .flex_row()
@@ -688,32 +781,24 @@ fn timeline_row(id: ReadSignal<u64>) -> impl IntoElement {
                     text(move || item().map_or_default(|item| item.label))
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || {
-                            item().map_or_else(|| theme().foreground, |item| kind_color(item.kind))
-                        }),
+                        .flex_shrink_0()
+                        .text_color(palette::text()),
                 )
+                // What happened, wrapped in the room the label and the time
+                // leave, as the web's does: a failure's reason is long.
                 .child(
-                    text(move || item().map_or_default(|item| item.detail))
-                        .text_xs()
-                        .number_of_lines(3)
-                        .text_color(move || theme().muted_foreground),
+                    view().flex_1().min_w_0().child(
+                        text(move || item().map_or_default(|item| item.detail))
+                            .text_xs()
+                            .text_color(move || palette::text().opacity(0.75)),
+                    ),
                 ),
         )
         .child(
             text(move || item().map_or_default(|item| item.at.clone()))
                 .text_size(px(11.0))
                 .font_family(MONO)
-                .text_color(move || theme().muted_foreground.opacity(0.7)),
+                .flex_shrink_0()
+                .text_color(move || palette::text().opacity(0.45)),
         )
-}
-
-/// The colour of an event's kind.
-fn kind_color(kind: EventKind) -> AdaptiveColor {
-    match kind {
-        EventKind::System => theme().muted_foreground,
-        EventKind::User => emerald(),
-        EventKind::Assistant => amber(),
-        EventKind::Tool => sky(),
-        EventKind::Error => red(),
-    }
 }

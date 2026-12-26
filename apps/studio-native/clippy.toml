@@ -1,0 +1,15 @@
+# The client's whole clippy configuration: clippy reads the `clippy.toml`
+# nearest the workspace and none above it, so the repository root's is not
+# read for this one. Its allowances for tests are kept here as they are
+# there.
+allow-expect-in-tests = true
+allow-unwrap-in-tests = true
+allow-dbg-in-tests = true
+allow-print-in-tests = true
+
+# A field is made through `ui::controls::typed_input`, which keeps what was
+# typed as typed (a browser never corrects, quotes or dashes a prompt); a
+# page that calls `input` itself is a field that forgot.
+disallowed-methods = [
+  { path = "nsh_core::element::input", reason = "a field is made through `ui::controls::typed_input`, which keeps what was typed as typed" },
+]

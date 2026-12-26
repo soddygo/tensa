@@ -4,7 +4,7 @@
 use serde_json::{Value, json};
 
 use super::{
-    dto::{ChatMessage, ReasoningEffort, ToolCall},
+    dto::{ChatMessage, ReasoningEffort, Role, ToolCall},
     sse::{SseEvent, StreamRequest},
     stream::{RequestOptions, StreamEvent, frame, json_schema, kind, number, piece},
 };
@@ -21,6 +21,18 @@ pub fn build_request(
     let input: Vec<Value> = history
         .iter()
         .map(|message| {
+            // An image the user attached makes the content parts: the image
+            // by its data URL, then the text (the web Studio's).
+            if message.role == Role::User && !message.images.is_empty() {
+                let mut parts = Vec::new();
+                for image in &message.images {
+                    parts.push(json!({ "type": "input_image", "image_url": image }));
+                }
+                if !message.content.is_empty() {
+                    parts.push(json!({ "type": "input_text", "text": message.content }));
+                }
+                return json!({ "type": "message", "role": message.role, "content": parts });
+            }
             json!({
                 "type": "message",
                 "role": message.role,
@@ -39,7 +51,9 @@ pub fn build_request(
         "stream": true,
         "store": true,
     });
-    if !options.prefill
+    // A saved state holds the system prompt already, as the web Studio's
+    // continuation sends none; a prefill continuation sends the history whole.
+    if options.base_state_id.is_none()
         && let Some(system) = options
             .system
             .as_deref()
@@ -104,6 +118,8 @@ pub fn reduce(event: &SseEvent) -> Vec<StreamEvent> {
                     stop_reason: response["status"].as_str().map(str::to_owned),
                     state_id: response["state_id"].as_str().map(str::to_owned),
                     response_id: response["id"].as_str().map(str::to_owned),
+                    input_tokens: None,
+                    cached_tokens: None,
                 },
                 StreamEvent::Started {
                     input_tokens: number(response, &["usage", "input_tokens"]),
@@ -177,6 +193,8 @@ mod tests {
                     stop_reason: Some("completed".to_owned()),
                     state_id: Some("s2".to_owned()),
                     response_id: Some("r1".to_owned()),
+                    input_tokens: None,
+                    cached_tokens: None,
                 },
                 StreamEvent::Started {
                     input_tokens: 4,
@@ -208,16 +226,45 @@ mod tests {
                 reasoning_effort: ReasoningEffort::Low,
                 save_state: false,
                 json_schema: None,
-                base_state_id: Some("resp_1".to_owned()),
-                prefill: false,
+                base_state_id: None,
             },
         );
         let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
         assert_eq!(body["input"][0]["type"], "message");
         assert_eq!(body["instructions"], "Be brief.");
         assert_eq!(body["reasoning"]["effort"], "low");
-        assert_eq!(body["previous_response_id"], "resp_1");
+        assert!(body["previous_response_id"].is_null());
         assert_eq!(body["max_output_tokens"], 1024);
+    }
+
+    #[test]
+    fn test_should_send_no_instructions_with_a_previous_response() {
+        let request = build_request(
+            "http://127.0.0.1:8420/v1/responses",
+            Vec::new(),
+            &[ChatMessage::new(
+                "u".to_owned(),
+                super::super::dto::Role::User,
+                "Hi",
+            )],
+            &RequestOptions {
+                model: "qwen4-instant".to_owned(),
+                max_tokens: 1024,
+                temperature: 0.2,
+                top_p: 0.9,
+                presence_penalty: 0.0,
+                frequency_penalty: 0.0,
+                system: Some("Be brief.".to_owned()),
+                reasoning_effort: ReasoningEffort::Low,
+                save_state: false,
+                json_schema: None,
+                base_state_id: Some("resp_1".to_owned()),
+            },
+        );
+        let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["previous_response_id"], "resp_1");
+        // The response before holds the instructions already.
+        assert!(body.get("instructions").is_none(), "{body}");
     }
 
     #[test]
@@ -263,6 +310,38 @@ mod tests {
                 r#"{"type":"response.failed","response":{"error":{"message":"boom"}}}"#
             )),
             vec![StreamEvent::Failed("boom".to_owned())]
+        );
+    }
+
+    #[test]
+    fn test_should_send_an_attached_image_as_an_input_image_before_the_text() {
+        let mut user = ChatMessage::new("u".to_owned(), Role::User, "What is this?");
+        user.images = vec!["data:image/webp;base64,UklGR".to_owned()];
+        let request = build_request(
+            "http://127.0.0.1:8420/v1/responses",
+            Vec::new(),
+            &[user],
+            &RequestOptions {
+                model: "qwen4-instant".to_owned(),
+                max_tokens: 2048,
+                temperature: 0.2,
+                top_p: 0.9,
+                presence_penalty: 0.0,
+                frequency_penalty: 0.0,
+                system: None,
+                reasoning_effort: ReasoningEffort::Auto,
+                save_state: false,
+                json_schema: None,
+                base_state_id: None,
+            },
+        );
+        let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            body["input"][0]["content"],
+            json!([
+                { "type": "input_image", "image_url": "data:image/webp;base64,UklGR" },
+                { "type": "input_text", "text": "What is this?" },
+            ])
         );
     }
 }

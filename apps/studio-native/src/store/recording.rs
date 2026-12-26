@@ -10,6 +10,7 @@ impl Default for RecordingState {
             active: None,
             new_name: String::new(),
             // The web's checkbox is ticked: the 70 curated prompts are seeded.
+            new_open: false,
             new_seed: true,
             new_text: String::new(),
             style: DEFAULT_STYLE.to_owned(),
@@ -17,10 +18,7 @@ impl Default for RecordingState {
             status_filter: StatusFilter::All,
             error: None,
             recording_clip: None,
-            recording: false,
-            level: 0.0,
-            peak: 0.0,
-            elapsed_ms: 0,
+            meter: MicMeter::default(),
             exported: None,
             selected: None,
             auto_replay: true,
@@ -33,14 +31,11 @@ impl Default for RecordingState {
 /// Studio's `bulkStyle`.
 pub const DEFAULT_STYLE: &str = "natural";
 
-use std::{cell::RefCell, rc::Rc};
-
 use nsh_core::prelude::*;
 
 use crate::{
     api::speech::{self, base64},
-    audio::recorder::Recorder,
-    store::media as runner,
+    store::{Microphone, media as runner, mic::MicMeter},
 };
 
 /// The deliveries a clip is said in, as `(value, label)`.
@@ -53,11 +48,11 @@ pub const STYLES: [(&str, &str); 4] = [
 
 /// The style filter of the clip list (`all`, or a style's id).
 pub const STYLE_FILTERS: [(&str, &str); 5] = [
-    ("all", "all"),
-    ("natural", "natural"),
-    ("podcast", "podcast"),
-    ("energetic", "energetic"),
-    ("calm", "calm"),
+    ("all", "All"),
+    ("natural", "Natural"),
+    ("podcast", "Podcast"),
+    ("energetic", "Energetic"),
+    ("calm", "Calm"),
 ];
 
 /// Which clips the list shows by their take, as the web Studio's status
@@ -143,6 +138,8 @@ pub struct RecordingState {
     pub datasets: Vec<speech::DatasetSummary>,
     /// The dataset shown, with its clips.
     pub active: Option<speech::DatasetRecord>,
+    /// Whether the new dataset's row shows under the toolbar.
+    pub new_open: bool,
     /// The name typed for a new dataset.
     pub new_name: String,
     /// Whether a new dataset is seeded with the 70 curated prompts.
@@ -160,16 +157,8 @@ pub struct RecordingState {
     pub error: Option<String>,
     /// The clip the microphone is recording, when one is.
     pub recording_clip: Option<String>,
-    /// Whether the microphone records.
-    pub recording: bool,
-    /// How loud the microphone is while it records, 0..1: the chunk's RMS
-    /// as the web's bar scales it (`rms × 3.5`, at most 1).
-    pub level: f32,
-    /// The loudest sample the microphone got during the recording, 0..1 (a
-    /// take clips at [`crate::audio::recorder::CLIP_LEVEL`]).
-    pub peak: f32,
-    /// How long the recording has run, in milliseconds.
-    pub elapsed_ms: u64,
+    /// The microphone's meter while it records.
+    pub meter: MicMeter,
     /// What exporting the dataset gave, once done.
     pub exported: Option<speech::DatasetExport>,
     /// The clip the booth shows (the web Studio's teleprompter), when one is.
@@ -181,6 +170,12 @@ pub struct RecordingState {
 }
 
 impl RecordingState {
+    /// Whether the microphone records.
+    #[must_use]
+    pub fn recording(&self) -> bool {
+        self.meter.recording
+    }
+
     /// Whether `clip` passes the style and status filters, as the web Studio
     /// filters its list (`Needs Check`: a take that is not graded `good`).
     #[must_use]
@@ -248,6 +243,24 @@ impl RecordingState {
     }
 }
 
+/// How far the open dataset is, as the web Studio's tab shows it
+/// (`3/12`); nothing when none is open.
+#[must_use]
+pub fn open_dataset_progress() -> String {
+    recording()
+        .with(|state| {
+            let summary = state
+                .datasets
+                .iter()
+                .find(|dataset| Some(dataset.name.as_str()) == state.active_name())?;
+            Some(format!(
+                "{}/{}",
+                summary.recorded_clips, summary.total_clips
+            ))
+        })
+        .unwrap_or_default()
+}
+
 /// The recording studio's state.
 #[must_use]
 pub fn recording() -> Signal<RecordingState> {
@@ -264,10 +277,32 @@ pub fn load() {
     runner::root_spawn(async move { load_datasets().await });
 }
 
-/// Reads the datasets.
+/// Reads the datasets, and opens the first when none is open or the open
+/// one is gone (a dataset deleted, the studio just opened), as the web
+/// Studio's refresh does.
 pub async fn load_datasets() {
-    match speech::datasets().await {
-        Ok(datasets) => update(move |state| state.datasets = datasets),
+    let datasets = match speech::datasets().await {
+        Ok(datasets) => datasets,
+        Err(error) => return update(move |state| state.error = Some(error.to_string())),
+    };
+    let first = datasets.first().map(|dataset| dataset.name.clone());
+    let to_open = recording().with(|state| {
+        state
+            .active_name()
+            .is_none_or(|name| !datasets.iter().any(|dataset| dataset.name == name))
+    });
+    update(move |state| state.datasets = datasets);
+    if !to_open {
+        return;
+    }
+    let Some(first) = first else {
+        return;
+    };
+    match speech::dataset(&first).await {
+        Ok(dataset) => update(move |state| {
+            state.selected = None;
+            state.active = Some(dataset);
+        }),
         Err(error) => update(move |state| state.error = Some(error.to_string())),
     }
 }
@@ -295,9 +330,21 @@ pub fn filter_style(style: &str) {
     update(move |state| state.style_filter = style);
 }
 
+/// Has the clips added from now on said in `style` (an id of [`STYLES`]).
+pub fn pick_style(style: &SharedString) {
+    let style = style.to_string();
+    update(move |state| state.style = style);
+}
+
 /// Shows the clips whose take is `filter`.
 pub fn filter_status(filter: StatusFilter) {
     update(move |state| state.status_filter = filter);
+}
+
+/// Shows or hides the new dataset's row, or flips it with `None` (the
+/// web's `New Dataset` button).
+pub fn show_new_form(open: Option<bool>) {
+    update(move |state| state.new_open = open.unwrap_or(!state.new_open));
 }
 
 /// Creates a dataset under the name typed, slugified as the web Studio does
@@ -316,6 +363,7 @@ pub fn create() -> bool {
         match speech::create_dataset(&slug, Some(&display), seed).await {
             Ok(()) => {
                 update(|state| {
+                    state.new_open = false;
                     state.new_name.clear();
                     state.error = None;
                 });
@@ -342,10 +390,17 @@ pub fn select_clip(id: &str) {
     update(move |state| state.selected = Some(id));
 }
 
-/// Moves the booth to the clip `steps` away in the list, wrapping around.
+/// Moves the booth to the clip `steps` away in the list, wrapping around:
+/// the list as filtered, or the whole dataset when the filter shows none.
 pub fn navigate_clip(steps: i64) {
     let target = recording().with(|state| {
-        let shown = state.filtered_clips();
+        let mut shown = state.filtered_clips();
+        if shown.is_empty() {
+            shown = state
+                .active
+                .as_ref()
+                .map_or_else(Vec::new, |dataset| dataset.clips.iter().collect());
+        }
         if shown.is_empty() {
             return String::new();
         }
@@ -366,21 +421,23 @@ pub fn navigate_clip(steps: i64) {
     }
 }
 
-/// Moves the booth to the next clip in the list without a take, around from
-/// the first.
+/// Moves the booth to the first clip of the dataset without a take, other
+/// than the one shown; nothing when there is none.
 pub fn jump_next_unrecorded() {
     let target = recording().with(|state| {
-        let shown = state.filtered_clips();
-        let len = shown.len();
-        let current = shown
-            .iter()
-            .position(|clip| state.booth_clip().is_some_and(|booth| booth.id == clip.id))
-            .unwrap_or(0);
-        (1..=len)
-            .map(|step| shown[(current + step) % len])
-            .find(|clip| !clip.recorded)
-            .or_else(|| shown.first().copied())
-            .map_or_else(String::new, |clip| clip.id.clone())
+        state
+            .active
+            .as_ref()
+            .and_then(|dataset| {
+                dataset
+                    .clips
+                    .iter()
+                    .find(|clip| {
+                        !clip.recorded && state.booth_clip().is_none_or(|booth| booth.id != clip.id)
+                    })
+                    .map(|clip| clip.id.clone())
+            })
+            .unwrap_or_default()
     });
     if !target.is_empty() {
         select_clip(&target);
@@ -405,14 +462,18 @@ pub fn take_path(dataset: &str, clip_id: &str) -> String {
 
 /// Plays the booth's clip's saved take again, as the web's R does.
 pub fn replay_clip() {
-    let Some((name, id)) = recording().with(|state| {
+    // Only a clip with a saved take has something to play, as the web's R.
+    let Some((name, id, text)) = recording().with(|state| {
         let name = state.active_name().map(str::to_owned)?;
-        let clip = state.booth_clip()?;
-        Some((name, clip.id.clone()))
+        let clip = state.booth_clip().filter(|clip| clip.recorded)?;
+        Some((name, clip.id.clone(), clip.text.clone()))
     }) else {
         return;
     };
-    crate::audio::playback::play(&format!("take-{id}"), &take_url(&name, &id), None);
+    crate::audio::playback::play(
+        &crate::audio::playback::Clip::new(format!("take-{id}"), take_url(&name, &id), text),
+        None,
+    );
 }
 
 /// Toggles whether a saved take plays back by itself.
@@ -434,7 +495,6 @@ pub fn open(name: &str) {
             Ok(dataset) => update(move |state| {
                 state.selected = None;
                 state.active = Some(dataset);
-                state.exported = None;
                 state.error = None;
             }),
             Err(error) => update(move |state| state.error = Some(error.to_string())),
@@ -451,6 +511,8 @@ pub fn delete_dataset(name: &str) {
                 update(move |state| {
                     if state.active_name() == Some(name.as_str()) {
                         state.active = None;
+                        // The export's note went with the dataset.
+                        state.exported = None;
                     }
                 });
                 load_datasets().await;
@@ -525,50 +587,27 @@ pub fn clear_take(clip_id: &str) {
     });
 }
 
-/// The microphone while a clip is recorded.
-#[derive(Debug, Default)]
-struct Microphone(Rc<RefCell<Option<Recorder>>>);
-
 /// Records the microphone for the clip `clip_id`; the level follows it.
 pub fn start_recording(clip_id: &str) {
-    if recording().with(|state| state.recording) {
+    if recording().with(RecordingState::recording) {
         return;
     }
     let clip_id = clip_id.to_owned();
     runner::root_spawn(async move {
-        let opened = super::off_thread(Recorder::start).await;
+        let opened = Microphone::open().await;
         match opened {
             Ok(recorder) => {
-                global::<Microphone>().with(|microphone| microphone.0.replace(Some(recorder)));
+                Microphone::hold(recorder);
                 update(move |state| {
-                    state.recording = true;
+                    state.meter = MicMeter::started();
                     state.recording_clip = Some(clip_id);
-                    state.elapsed_ms = 0;
-                    state.level = 0.0;
-                    state.peak = 0.0;
                     state.error = None;
                 });
-                // The meter eases toward each chunk's loudness frame by frame.
-                let mut smoothed = 0.0_f32;
-                loop {
-                    timer(super::asr::METER_FRAME).await;
-                    let live =
-                        global::<Microphone>().with(|microphone| {
-                            microphone.0.borrow().as_ref().map(|recorder| {
-                                (recorder.level(), recorder.peak(), recorder.elapsed())
-                            })
-                        });
-                    let Some((rms, peak, elapsed)) = live else {
-                        break;
-                    };
-                    smoothed += (super::asr::meter_level(rms) - smoothed) * super::asr::METER_EASE;
-                    update(move |state| {
-                        state.level = smoothed;
-                        state.peak = state.peak.max(peak);
-                        state.elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
-                    });
-                }
-                update(|state| state.recording = false);
+                super::mic::follow(|noted| update(move |state| state.meter = noted)).await;
+                update(|state| {
+                    state.meter.recording = false;
+                    state.recording_clip = None;
+                });
             }
             Err(error) => update(move |state| state.error = Some(error)),
         }
@@ -577,16 +616,18 @@ pub fn start_recording(clip_id: &str) {
 
 /// Stops the recording and saves it as the clip's audio.
 pub fn stop_recording() {
-    let Some(recorder) = global::<Microphone>().with(|microphone| microphone.0.borrow_mut().take())
-    else {
-        update(|state| state.recording = false);
+    let Some(recorder) = Microphone::take() else {
+        update(|state| {
+            state.meter.recording = false;
+            state.recording_clip = None;
+        });
         return;
     };
     let clip_id = recording().with(|state| state.recording_clip.clone());
     runner::root_spawn(async move {
         let stopped = super::off_thread(move || recorder.stop()).await;
         update(|state| {
-            state.recording = false;
+            state.meter.recording = false;
             state.recording_clip = None;
         });
         let clip = match stopped {
@@ -610,12 +651,13 @@ pub fn stop_recording() {
                 crate::api::download::bust(&take_url(&name, &clip_id));
                 reload_active().await;
                 load_datasets().await;
-                // The web's booth: a take plays back by itself, and the
-                // booth moves on to the next clip without one.
+                // The booth stays on the take just made, as the web's does
+                // (it shows the take's quality); a take plays back by itself
+                // and the booth moves on only when asked to.
+                select_clip(&clip_id);
                 let (replay, advance) =
                     recording().with(|state| (state.auto_replay, state.auto_advance));
                 if replay {
-                    select_clip(&clip_id);
                     replay_clip();
                 }
                 if advance {

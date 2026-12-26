@@ -7,8 +7,9 @@ use serde_json::{Value, json};
 
 use super::{
     dto::{ChatMessage, Role, ToolCall},
+    image_part,
     sse::{SseEvent, StreamRequest},
-    stream::{RequestOptions, StreamEvent, frame, json_schema, kind, number, piece, text},
+    stream::{RequestOptions, StreamEvent, count, frame, json_schema, kind, number, piece, text},
 };
 
 /// A `tool_use` block being streamed: named when it starts, its arguments
@@ -33,6 +34,11 @@ impl Reducer {
     /// nothing here reads as nothing.
     #[must_use]
     pub fn push(&mut self, event: &SseEvent) -> Vec<StreamEvent> {
+        // Some servers end the stream with `[DONE]`, as the `OpenAI` ones
+        // do: the reply ended, as the web's reader takes it.
+        if event.data.trim() == "[DONE]" {
+            return vec![StreamEvent::Done];
+        }
         let parsed = frame(event);
         let frame: Value = match parsed {
             Ok(frame) => frame,
@@ -91,6 +97,8 @@ impl Reducer {
                 stop_reason: text(&frame, &["delta", "stop_reason"]).map(str::to_owned),
                 state_id: text(&frame, &["state_id"]).map(str::to_owned),
                 response_id: None,
+                input_tokens: count(&frame, &["usage", "input_tokens"]),
+                cached_tokens: count(&frame, &["usage", "cache_read_input_tokens"]),
             }],
             "message_stop" => {
                 // A block that never said stop still made its call: it goes
@@ -163,6 +171,21 @@ pub fn build_request(
                 }
                 json!({ "role": "assistant", "content": blocks })
             }
+            // An image the user attached goes as a block of its base64
+            // bytes, before the text (the web Studio's).
+            Role::User if !message.images.is_empty() => {
+                let mut blocks = Vec::new();
+                for image in message.images.iter().filter_map(|uri| image_part(uri)) {
+                    blocks.push(json!({
+                        "type": "image",
+                        "source": { "type": "base64", "media_type": image.media_type, "data": image.data },
+                    }));
+                }
+                if !message.content.is_empty() {
+                    blocks.push(json!({ "type": "text", "text": message.content }));
+                }
+                json!({ "role": "user", "content": blocks })
+            }
             Role::User => json!({ "role": "user", "content": message.content }),
         })
         .collect();
@@ -188,7 +211,9 @@ pub fn build_request(
         "stream": true,
         "save_state": options.save_state,
     });
-    if !options.prefill
+    // A saved state holds the system prompt already, as the web Studio's
+    // continuation sends none; a prefill continuation sends the history whole.
+    if options.base_state_id.is_none()
         && let Some(system) = options
             .system
             .as_deref()
@@ -269,7 +294,7 @@ mod tests {
             ),
             sse(
                 "message_delta",
-                r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7},"state_id":"s1"}"#,
+                r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7,"input_tokens":13,"cache_read_input_tokens":4},"state_id":"s1"}"#,
             ),
             sse("message_stop", r#"{"type":"message_stop"}"#),
         ];
@@ -283,11 +308,14 @@ mod tests {
                 StreamEvent::Thinking("Let me ".to_owned()),
                 StreamEvent::Thinking("think.".to_owned()),
                 StreamEvent::Text("Hello".to_owned()),
+                // The usage said over at the end, as the web Studio reads it.
                 StreamEvent::Finished {
                     output_tokens: 7,
                     stop_reason: Some("end_turn".to_owned()),
                     state_id: Some("s1".to_owned()),
                     response_id: None,
+                    input_tokens: Some(13),
+                    cached_tokens: Some(4),
                 },
                 StreamEvent::Done,
             ]
@@ -386,8 +414,7 @@ mod tests {
             reasoning_effort: effort,
             save_state: false,
             json_schema: None,
-            base_state_id: Some("s0".to_owned()),
-            prefill: false,
+            base_state_id: None,
         }
     }
 
@@ -415,7 +442,7 @@ mod tests {
         assert_eq!(body["system"], "Be brief.");
         assert_eq!(body["stream"], true);
         assert_eq!(body["thinking"]["budget_tokens"], 2048);
-        assert_eq!(body["state_id"], "s0");
+        assert!(body["state_id"].is_null());
         assert_eq!(body["messages"][1]["content"][0]["type"], "thinking");
         assert_eq!(body["messages"][1]["content"][1]["text"], "Hello");
         assert_eq!(body["messages"][1]["content"][2]["type"], "tool_use");
@@ -430,6 +457,24 @@ mod tests {
         assert_eq!(header("anthropic-version"), Some("2023-06-01"));
         assert_eq!(header("Authorization"), Some("Bearer k"));
         assert_eq!(header("x-api-key"), Some("k"));
+    }
+
+    #[test]
+    fn test_should_send_no_system_prompt_with_a_saved_state() {
+        let pinned = RequestOptions {
+            base_state_id: Some("s0".to_owned()),
+            ..options(Effort::Auto)
+        };
+        let request = build_request(
+            "http://127.0.0.1:8420/v1/messages",
+            Vec::new(),
+            &[ChatMessage::new("u".to_owned(), Role::User, "Hi")],
+            &pinned,
+        );
+        let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["state_id"], "s0");
+        // The state holds the prompt already: it does not go again.
+        assert!(body.get("system").is_none(), "{body}");
     }
 
     #[test]
@@ -461,5 +506,40 @@ mod tests {
         assert_eq!(budget(Effort::Off), json!({ "type": "disabled" }));
         assert_eq!(budget(Effort::High)["budget_tokens"], 8192);
         assert_eq!(budget(Effort::Xhigh)["budget_tokens"], 16384);
+    }
+
+    #[test]
+    fn test_should_send_an_attached_image_as_a_block_before_the_text() {
+        let mut user = ChatMessage::new("u".to_owned(), Role::User, "What is this?");
+        user.images = vec![
+            "data:image/png;base64,iVBORw0KGgo=".to_owned(),
+            "data:image/bmp;base64,Qk0=".to_owned(),
+        ];
+        let request = build_request(
+            "http://127.0.0.1:8420/v1/messages",
+            Vec::new(),
+            &[user],
+            &options(Effort::Auto),
+        );
+        let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        // A kind the API does not take is left out, as the web Studio's leaves it.
+        assert_eq!(
+            body["messages"][0]["content"],
+            json!([
+                { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo=" } },
+                { "type": "text", "text": "What is this?" },
+            ])
+        );
+        // With nothing said, the blocks are the images alone.
+        let mut mute = ChatMessage::new("u".to_owned(), Role::User, "");
+        mute.images = vec!["data:image/png;base64,iVBORw0KGgo=".to_owned()];
+        let request = build_request(
+            "http://127.0.0.1:8420/v1/messages",
+            Vec::new(),
+            &[mute],
+            &options(Effort::Auto),
+        );
+        let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["messages"][0]["content"].as_array().unwrap().len(), 1);
     }
 }

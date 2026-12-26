@@ -651,7 +651,22 @@ impl ModelManager {
                     });
                 }
                 Action::Wait(notify) => {
-                    notify.notified().await;
+                    // Arm the notification before reading the state: a load that
+                    // ends between the read and the wait is not missed.
+                    let notified = notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    let still_waiting = {
+                        let guard = lock_or_recover(&self.inner.slots);
+                        guard.get(model_id).is_some_and(|slot| match slot.state {
+                            ModelState::Loading | ModelState::Unloading => true,
+                            ModelState::Ready => slot.instance.is_none(),
+                            ModelState::Unloaded => false,
+                        })
+                    };
+                    if still_waiting {
+                        notified.await;
+                    }
                     let guard = lock_or_recover(&self.inner.slots);
                     if let Some(slot) = guard.get(model_id)
                         && slot.state == ModelState::Unloaded
@@ -676,133 +691,13 @@ impl ModelManager {
                     started_at,
                     started_at_unix_ms,
                 } => {
-                    struct LoadCancelGuard<'a> {
-                        manager: &'a ModelManager,
-                        model_id: &'a str,
-                        notify: Arc<Notify>,
-                        active: bool,
-                    }
-                    impl Drop for LoadCancelGuard<'_> {
-                        fn drop(&mut self) {
-                            if !self.active {
-                                return;
-                            }
-                            {
-                                let mut guard = lock_or_recover(&self.manager.inner.slots);
-                                if let Some(slot) = guard.get_mut(self.model_id)
-                                    && slot.state == ModelState::Loading
-                                {
-                                    slot.state = ModelState::Unloaded;
-                                    slot.loading_started_at = None;
-                                    slot.loading_started_at_unix_ms = None;
-                                    slot.last_error = Some("model load cancelled".to_owned());
-                                }
-                            }
-                            self.notify.notify_waiters();
-                        }
-                    }
-
-                    let mut cancel_guard = LoadCancelGuard {
-                        manager: self,
-                        model_id,
-                        notify: Arc::clone(&notify),
-                        active: true,
-                    };
-
                     let _ = self.inner.events.send(RuntimeEvent::ModelLoading {
                         model_id: descriptor.id.clone(),
                         estimated_bytes: descriptor.estimated_bytes,
                         first_load,
                         started_at_unix_ms,
                     });
-
-                    let desc_for_task = descriptor.clone();
-                    let load_res =
-                        tokio::task::spawn_blocking(move || loader.load(&desc_for_task)).await;
-                    cancel_guard.active = false;
-                    let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(0);
-
-                    match load_res {
-                        Ok(Ok(boxed)) => {
-                            let allocated_bytes = boxed.memory_bytes();
-                            let arc_model: Arc<dyn LoadedModel> = Arc::from(boxed);
-                            let loaded_at = unix_now_s();
-                            {
-                                let mut guard = lock_or_recover(&self.inner.slots);
-                                if let Some(slot) = guard.get_mut(model_id) {
-                                    slot.instance = Some(Arc::clone(&arc_model));
-                                    slot.allocated_bytes = allocated_bytes;
-                                    slot.state = ModelState::Ready;
-                                    slot.active_leases = slot.active_leases.saturating_add(1);
-                                    slot.last_used_at = Instant::now();
-                                    slot.loaded_at_unix_s = Some(loaded_at);
-                                    slot.load_count = slot.load_count.saturating_add(1);
-                                    slot.loading_started_at = None;
-                                    slot.loading_started_at_unix_ms = None;
-                                    slot.last_error = None;
-                                }
-                            }
-                            let _ = self.inner.events.send(RuntimeEvent::ModelLoaded {
-                                model_id: model_id.to_owned(),
-                                allocated_bytes,
-                                device_allocated_bytes: self.inner.driver.current_allocated_bytes(),
-                                first_load,
-                                elapsed_ms,
-                            });
-                            notify.notify_waiters();
-                            return Ok(ModelLease {
-                                model_id: model_id.to_owned(),
-                                instance: arc_model,
-                                manager: self.clone(),
-                            });
-                        }
-                        Ok(Err(err)) => {
-                            let reason = err.to_string();
-                            {
-                                let mut guard = lock_or_recover(&self.inner.slots);
-                                if let Some(slot) = guard.get_mut(model_id) {
-                                    slot.state = ModelState::Unloaded;
-                                    slot.loading_started_at = None;
-                                    slot.loading_started_at_unix_ms = None;
-                                    slot.last_error = Some(reason.clone());
-                                }
-                            }
-                            let _ = self.inner.events.send(RuntimeEvent::ModelLoadFailed {
-                                model_id: model_id.to_owned(),
-                                reason: reason.clone(),
-                                first_load,
-                                elapsed_ms,
-                            });
-                            notify.notify_waiters();
-                            return Err(RuntimeError::LoadFailed {
-                                id: model_id.to_owned(),
-                                reason,
-                            });
-                        }
-                        Err(join_err) => {
-                            let reason = format!("loader task panicked: {join_err}");
-                            {
-                                let mut guard = lock_or_recover(&self.inner.slots);
-                                if let Some(slot) = guard.get_mut(model_id) {
-                                    slot.state = ModelState::Unloaded;
-                                    slot.loading_started_at = None;
-                                    slot.loading_started_at_unix_ms = None;
-                                    slot.last_error = Some(reason.clone());
-                                }
-                            }
-                            let _ = self.inner.events.send(RuntimeEvent::ModelLoadFailed {
-                                model_id: model_id.to_owned(),
-                                reason: reason.clone(),
-                                first_load,
-                                elapsed_ms,
-                            });
-                            notify.notify_waiters();
-                            return Err(RuntimeError::LoadFailed {
-                                id: model_id.to_owned(),
-                                reason,
-                            });
-                        }
-                    }
+                    self.spawn_load(model_id, descriptor, loader, notify, first_load, started_at);
                 }
             }
         }
@@ -875,6 +770,125 @@ impl ModelManager {
             leases.push(lease);
         }
         Ok(leases)
+    }
+
+    /// Loads `descriptor` in a task of its own and settles the slot when the
+    /// load ends, whoever asked and whoever is still waiting: a caller that
+    /// goes away mid-load (a closed connection, a client that gave up) must
+    /// not leave the slot `Loading` with no one to finish it. Waiters wake on
+    /// `notify` and read the outcome.
+    fn spawn_load(
+        &self,
+        model_id: &str,
+        descriptor: ModelDescriptor,
+        loader: Arc<dyn ModelLoader>,
+        notify: Arc<Notify>,
+        first_load: bool,
+        started_at: Instant,
+    ) {
+        let manager = self.clone();
+        let model_id = model_id.to_owned();
+        tokio::spawn(async move {
+            // The model's own code runs on the blocking pool, so a panic in it
+            // is a failed load (a join error), not a slot left `Loading`.
+            let load =
+                tokio::task::spawn_blocking(move || -> Result<(Box<dyn LoadedModel>, u64)> {
+                    let model = loader.load(&descriptor)?;
+                    let bytes = model.memory_bytes();
+                    Ok((model, bytes))
+                });
+            let (model, allocated_bytes) = match load.await {
+                Ok(Ok(loaded)) => loaded,
+                Ok(Err(error)) => {
+                    manager.settle_failed_load(
+                        &model_id,
+                        error.to_string(),
+                        first_load,
+                        started_at,
+                    );
+                    notify.notify_waiters();
+                    return;
+                }
+                Err(join_error) => {
+                    manager.settle_failed_load(
+                        &model_id,
+                        format!("loader task panicked: {join_error}"),
+                        first_load,
+                        started_at,
+                    );
+                    notify.notify_waiters();
+                    return;
+                }
+            };
+            let model: Arc<dyn LoadedModel> = Arc::from(model);
+            let settled = {
+                let mut guard = lock_or_recover(&manager.inner.slots);
+                // Only the slot this load is still filling: one registered anew
+                // meanwhile (another loader) is not handed this model.
+                match guard.get_mut(&model_id) {
+                    Some(slot) if slot.state == ModelState::Loading => {
+                        slot.instance = Some(Arc::clone(&model));
+                        slot.allocated_bytes = allocated_bytes;
+                        slot.state = ModelState::Ready;
+                        slot.last_used_at = Instant::now();
+                        slot.loaded_at_unix_s = Some(unix_now_s());
+                        slot.load_count = slot.load_count.saturating_add(1);
+                        slot.loading_started_at = None;
+                        slot.loading_started_at_unix_ms = None;
+                        slot.last_error = None;
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if !settled {
+                let driver = Arc::clone(&manager.inner.driver);
+                let _ = tokio::task::spawn_blocking(move || {
+                    driver.reclaim(Box::new(move || drop(model)));
+                })
+                .await;
+                notify.notify_waiters();
+                return;
+            }
+            let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(0);
+            let _ = manager.inner.events.send(RuntimeEvent::ModelLoaded {
+                model_id,
+                allocated_bytes,
+                device_allocated_bytes: manager.inner.driver.current_allocated_bytes(),
+                first_load,
+                elapsed_ms,
+            });
+            notify.notify_waiters();
+        });
+    }
+
+    /// Settles a failed load of `model_id`: its slot is `Unloaded` again, with
+    /// why it failed, and the runtime's event says so.
+    fn settle_failed_load(
+        &self,
+        model_id: &str,
+        reason: String,
+        first_load: bool,
+        started_at: Instant,
+    ) {
+        {
+            let mut guard = lock_or_recover(&self.inner.slots);
+            if let Some(slot) = guard.get_mut(model_id)
+                && slot.state == ModelState::Loading
+            {
+                slot.state = ModelState::Unloaded;
+                slot.loading_started_at = None;
+                slot.loading_started_at_unix_ms = None;
+                slot.last_error = Some(reason.clone());
+            }
+        }
+        let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(0);
+        let _ = self.inner.events.send(RuntimeEvent::ModelLoadFailed {
+            model_id: model_id.to_owned(),
+            reason,
+            first_load,
+            elapsed_ms,
+        });
     }
 
     /// Borrows a [`ModelLease`] ONLY if `model_id` is already resident in GPU memory, returning
@@ -1287,6 +1301,58 @@ mod tests {
         assert!(manager.unload("m1").await?);
         assert_eq!(driver.current_allocated_bytes(), 0);
         assert_eq!(driver.reclaim_calls.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_should_finish_a_load_whose_caller_went_away_and_leave_it_ready()
+    -> anyhow::Result<()> {
+        let driver = Arc::new(MockDriver::new());
+        let load_calls = Arc::new(AtomicUsize::new(0));
+        let manager = ModelManager::new(
+            driver.clone(),
+            RuntimeConfig {
+                memory_budget_bytes: Some(10_000),
+                ..RuntimeConfig::default()
+            },
+        );
+        manager.register_model(
+            desc("m1", 2_000),
+            Arc::new(FakeLoader {
+                allocated: Arc::clone(&driver.allocated),
+                load_calls: Arc::clone(&load_calls),
+                delay: Duration::from_millis(80),
+            }),
+        );
+
+        // The caller goes away in the middle of the load, as a client whose
+        // request timed out or disconnected does.
+        {
+            let mut load = Box::pin(manager.acquire("m1", AcquireOptions::default()));
+            let _ = tokio::time::timeout(Duration::from_millis(15), load.as_mut()).await;
+        }
+        assert_eq!(manager.list_models()[0].state, ModelState::Loading);
+
+        // The load still finishes: the model is ready for the next caller, and
+        // unload does not refuse it as busy.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while manager.list_models()[0].state != ModelState::Ready {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the load never finished: {:?}",
+                manager.list_models()[0].state
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let lease = tokio::time::timeout(
+            Duration::from_secs(2),
+            manager.acquire("m1", AcquireOptions::default()),
+        )
+        .await
+        .expect("a later acquire is answered")?;
+        assert_eq!(load_calls.load(Ordering::Relaxed), 1);
+        drop(lease);
+        assert!(manager.unload("m1").await?);
         Ok(())
     }
 

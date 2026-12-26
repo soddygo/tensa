@@ -42,9 +42,9 @@ fn reply_to(prompt: &str, messages: Vec<Vec<Line>>, routes: Vec<(&str, StubRespo
     let mut app = start_with(messages, routes);
     app.type_text("text:How can I help you today?", prompt)
         .unwrap();
-    app.press("role:button[Send]").unwrap();
+    app.press("role:button[Send message]").unwrap();
     app.wait_until("the reply done", WAIT, |screen| {
-        screen.matches("role:button[Send]").unwrap()
+        screen.matches("role:button[Send message]").unwrap()
     })
     .unwrap();
     app
@@ -124,7 +124,8 @@ fn two_identical_blocks_run_at_once_and_each_shows_its_own_output() {
     );
     // Clear output acts on its block: the first's output goes, the second's
     // stays.
-    app.press("role:button[Clear output] >> nth=0").unwrap();
+    app.press("role:button[Clear sandbox output] >> nth=0")
+        .unwrap();
     app.wait_until("one cleared", WAIT, |screen| {
         texts_with(screen, "exit 0") == 1 && texts_with(screen, "python3") == 1
     })
@@ -151,7 +152,7 @@ fn only_runnable_languages_offer_run_and_only_javascript_the_runtime() {
         "python and js run, json does not"
     );
     assert_eq!(
-        count(app.screen(), "role:button[Download]"),
+        count(app.screen(), "role:button[Download file]"),
         2,
         "the web's: download for previewable or runnable"
     );
@@ -189,7 +190,7 @@ fn a_block_offers_no_run_while_its_reply_streams() {
     let mut app = start_with(one_reply("```python\nprint('later')\n```", false), vec![]);
     app.type_text("text:How can I help you today?", "stream a block")
         .unwrap();
-    app.press("role:button[Send]").unwrap();
+    app.press("role:button[Send message]").unwrap();
     // The card is there with its language; Run waits for the reply's end.
     app.wait_for("text:python").unwrap();
     app.wait(Duration::from_millis(300)).unwrap();
@@ -220,7 +221,7 @@ fn a_browser_run_without_the_web_view_lands_its_failure_and_never_reaches_the_se
     // Nothing went to the server's sandbox for it.
     assert!(last_request_body(&mut app, "/v1/sandbox/run").is_none());
     // The web's Clear output empties the block's panel.
-    app.press("role:button[Clear output]").unwrap();
+    app.press("role:button[Clear sandbox output]").unwrap();
     app.wait_until("cleared", WAIT, |screen| {
         !shows_containing_screen(screen, "JavaScript needs the web view")
     })

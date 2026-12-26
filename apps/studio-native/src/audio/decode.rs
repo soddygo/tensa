@@ -297,7 +297,7 @@ pub fn mono_wav(samples: &[f32], rate: u32) -> Vec<u8> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     #![allow(
         clippy::disallowed_types,
@@ -469,7 +469,9 @@ mod tests {
 
     /// Converts `input` to an AAC `.m4a` with macOS's `afconvert`; `None`
     /// when it is absent or fails.
-    fn afconvert_to_m4a(input: &Path, output: &Path) -> Option<()> {
+    /// `input` as AAC in an `.m4a` by way of macOS's `afconvert`; `None`
+    /// when it is absent or fails.
+    pub(crate) fn afconvert_to_m4a(input: &Path, output: &Path) -> Option<()> {
         let status = Command::new("/usr/bin/afconvert")
             .args(["-f", "m4af", "-d", "aac"])
             .arg(input)

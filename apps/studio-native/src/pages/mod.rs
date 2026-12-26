@@ -9,4 +9,7 @@ pub mod recording;
 pub mod runtime;
 pub mod speech;
 pub mod svg;
+pub mod train;
+pub mod train_lab;
+pub mod train_wizard;
 pub mod video;

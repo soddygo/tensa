@@ -22,7 +22,7 @@ pub enum ApiError {
     #[error("network: {0}")]
     Network(String),
     /// The server answered with an error status.
-    #[error("HTTP {status}: {body}")]
+    #[error("{}", explain(status, body))]
     Http {
         /// The status code.
         status: u16,
@@ -39,6 +39,32 @@ pub enum ApiError {
 
 /// The result of a call.
 pub type ApiResult<T> = Result<T, ApiError>;
+
+/// What the server said in refusing, for the page to show: the `error` of a
+/// JSON body, or its `message` behind the status, as the web Studio reads it;
+/// else the status with the body as it came.
+#[must_use]
+pub fn explain(status: &u16, body: &str) -> String {
+    server_error(status, body).unwrap_or_else(|| format!("HTTP {status}: {body}"))
+}
+
+/// The error a JSON body carries: `{"error": "…"}`, the platform's envelope,
+/// or `{"error": {"message": "…"}}`, the chat APIs' envelope, with the status
+/// before it; `None` when the body says none.
+#[must_use]
+pub fn server_error(status: &u16, body: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let error = value.get("error")?;
+    let said = |text: &str| (!text.trim().is_empty()).then(|| text.to_owned());
+    if let Some(message) = error.as_str().and_then(said) {
+        return Some(message);
+    }
+    error
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .and_then(said)
+        .map(|message| format!("{status}: {message}"))
+}
 
 pub(crate) fn request(method: &str, path: &str) -> HttpRequest {
     let mut request = HttpRequest::new(method, store::url(path));
@@ -342,4 +368,53 @@ pub async fn runtime_models() -> ApiResult<Vec<ModelSnapshot>> {
     get::<RuntimeModelsResponse>("/v1/runtime/models")
         .await
         .map(|response| response.models)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::{ApiError, explain};
+
+    #[test]
+    fn test_should_read_the_servers_error_out_of_a_json_body() {
+        // The platform's envelope, as the web's pages read it.
+        assert_eq!(
+            explain(
+                &503,
+                r#"{"error":"no video model is registered","code":"video_model_unavailable"}"#,
+            ),
+            "no video model is registered"
+        );
+        // The chat APIs' envelope, the status before it, as the web's.
+        assert_eq!(
+            explain(
+                &400,
+                r#"{"error":{"message":"prompt is too long","type":"invalid_request_error"}}"#,
+            ),
+            "400: prompt is too long"
+        );
+        // The error shows as the page does.
+        let error = ApiError::Http {
+            status: 409,
+            body: r#"{"error":"model busy"}"#.to_owned(),
+        };
+        assert_eq!(error.to_string(), "model busy");
+    }
+
+    #[test]
+    fn test_should_fall_back_to_the_status_and_the_body_when_the_server_said_nothing_usable() {
+        assert_eq!(
+            explain(&404, "<html>Not found</html>"),
+            "HTTP 404: <html>Not found</html>"
+        );
+        assert_eq!(
+            explain(&500, r#"{"detail":"boom"}"#),
+            "HTTP 500: {\"detail\":\"boom\"}"
+        );
+        assert_eq!(
+            explain(&503, r#"{"error":""}"#),
+            "HTTP 503: {\"error\":\"\"}"
+        );
+    }
 }

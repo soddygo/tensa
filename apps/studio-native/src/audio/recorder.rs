@@ -290,7 +290,7 @@ fn open_input(
         .ok_or_else(|| "no microphone: this machine has no input device".to_owned())?;
     let supported = device
         .default_input_config()
-        .map_err(|error| format!("could not open the microphone: {error}"))?;
+        .map_err(|error| refused(&error))?;
     let config: cpal::StreamConfig = supported.into();
     let stream = match supported.sample_format() {
         cpal::SampleFormat::I8 => stream_of::<i8>(&device, config, samples, level, peak),
@@ -303,8 +303,18 @@ fn open_input(
             ));
         }
     }
-    .map_err(|error| format!("could not open the microphone: {error}"))?;
+    .map_err(|error| refused(&error))?;
     Ok((stream, config))
+}
+
+/// Why the microphone stays closed, as the page says it: what the system
+/// answered, and what to look at for it. Every way into the microphone says
+/// it so.
+pub(crate) fn refused(error: &impl std::fmt::Display) -> String {
+    format!(
+        "the microphone could not be opened ({error}); allow Tensa Studio to use it in the \
+         system's privacy settings, and check that no other app is recording"
+    )
 }
 
 /// Keeps every sample and the chunk's loudness: its RMS for the meter, its

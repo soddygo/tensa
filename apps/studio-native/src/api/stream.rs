@@ -115,6 +115,11 @@ pub enum StreamEvent {
         state_id: Option<String>,
         /// The Responses API's response id.
         response_id: Option<String>,
+        /// The prompt's size as the protocol says it again at the end
+        /// (Anthropic's `message_delta`), when it does.
+        input_tokens: Option<u64>,
+        /// The prompt tokens read from the cache, as said at the end.
+        cached_tokens: Option<u64>,
     },
     /// The reply is complete.
     Done,
@@ -137,7 +142,8 @@ pub struct RequestOptions {
     pub presence_penalty: f64,
     /// The frequency penalty.
     pub frequency_penalty: f64,
-    /// The system prompt, when the conversation starts.
+    /// The system prompt, when no saved state is continued (the state holds
+    /// it already, as the web Studio's continuation sends none).
     pub system: Option<String>,
     /// How much to think.
     pub reasoning_effort: ReasoningEffort,
@@ -147,16 +153,15 @@ pub struct RequestOptions {
     pub json_schema: Option<Value>,
     /// The state a fresh turn continues from, when the server saved one.
     pub base_state_id: Option<String>,
-    /// Whether this is a prefill continuation of a reply that ran out of
-    /// tokens: the whole history goes, as the system prompt does not.
-    pub prefill: bool,
 }
 
 impl RequestOptions {
     /// The options for a reply in `conversation` under `settings`. A fresh
-    /// turn continues the conversation's saved state; a prefill continuation
-    /// (`continuing`) sends the history instead. `max_tokens` is clamped so
-    /// the prompt plus the reply fits the context, as the web Studio does.
+    /// turn continues the conversation's saved state (and sends neither the
+    /// history before it nor the system prompt); a prefill continuation
+    /// (`continuing`) sends the whole history with the system prompt.
+    /// `max_tokens` is clamped so the prompt plus the reply fits the context,
+    /// as the web Studio does.
     #[must_use]
     pub fn new(conversation: &Conversation, settings: &ChatSettings, continuing: bool) -> Self {
         Self::for_history(
@@ -207,7 +212,6 @@ impl RequestOptions {
             } else {
                 conversation.active_state_id.clone()
             },
-            prefill: continuing,
         }
     }
 }
@@ -266,6 +270,11 @@ pub(super) fn number(frame: &Value, path: &[&str]) -> u64 {
         .fold(frame, |value, key| &value[*key])
         .as_u64()
         .unwrap_or_default()
+}
+
+/// A number at `path` in `frame`, when there is one.
+pub(super) fn count(frame: &Value, path: &[&str]) -> Option<u64> {
+    path.iter().fold(frame, |value, key| &value[*key]).as_u64()
 }
 
 /// A string at `path` in `frame`, when there is one.

@@ -12,18 +12,21 @@ use nsh_core::{keymap::When, prelude::*};
 use crate::{
     api::{
         dto::{JobState, format_bytes},
-        media::{MusicMode, SavedSong, music_audio_path},
+        media::{MusicMode, SavedSong, music_audio_path, music_audio_url},
     },
+    audio::playback::Clip,
     store::music::{self, MusicState, RecentSong},
     ui::{
+        area::{AreaStyle, area},
+        controls::{CheckLabel, check_row_as},
         icons::{IconName, Tint, icon},
         palette,
         parts::{MONO, SERIF, time_ago, waveform},
-        playback::{fraction_of, is_playing, progress_of, restart, seek_to, timecode_of},
+        playback::{audio_controls_known, fraction_of, is_playing, restart, seek_to, timecode_of},
         web::{
-            Dot, Segment, accent_button, big_accent_button, border_button, card, card_title, chip,
-            copy_button, field_label, figure, icon_ghost, icon_square, inner_box, mono_badge,
-            mono_chip, segmented, small_area, small_choice, small_field, text_mono,
+            self, Dot, Segment, big_accent_button, card, card_title, chip, copy_button,
+            field_label, figure, icon_ghost, icon_square, inner_box, mono_badge, mono_chip,
+            small_choice, small_field, text_mono,
         },
     },
 };
@@ -34,14 +37,18 @@ pub fn music_page() -> impl IntoElement {
     // The tab lives in the store, where a Remix from the Library can set it.
     let in_library = move || music::music().with(|state| state.in_library);
     // Space plays or pauses the song, as the web's player does, while no
-    // text box has the keyboard.
+    // text box has the keyboard; the Library has no player to play.
     on_key_with(
         "space",
         KeyOptions {
             when: When::NotEditing,
             ..Default::default()
         },
-        move |_| music::toggle_latest(),
+        move |_| {
+            if !in_library() {
+                music::toggle_latest();
+            }
+        },
     );
     view()
         .flex_1()
@@ -66,7 +73,7 @@ pub fn music_page() -> impl IntoElement {
 /// The band over both views: the title, and Studio or Library.
 fn header() -> impl IntoElement {
     let in_library = move || music::music().with(|state| state.in_library);
-    let count = move || format!("({})", music::library().with(Vec::len));
+    let count = move || music::library().with(Vec::len).to_string();
     view()
         .flex_row()
         .items_center()
@@ -82,30 +89,19 @@ fn header() -> impl IntoElement {
                 .flex_row()
                 .items_center()
                 .gap_3()
-                .child(
-                    view()
-                        .size(px(32.0))
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(12.0))
-                        .bg(palette::accent().opacity(0.15))
-                        .child(
-                            icon()
-                                .name(IconName::Music)
-                                .size(16.0)
-                                .tint(move || Tint::from(palette::accent())),
-                        ),
-                )
+                .child(web::head_icon(IconName::Music, 32.0, 16.0, 0.15))
                 .child(
                     view()
                         .flex_col()
-                        .child(
+                        .child(web::heading(
+                            // The web's: `text-base leading-tight`.
                             text("ACE-Music Studio")
                                 .text_size(px(16.0))
+                                .line_height(px(20.0))
                                 .font_family(SERIF)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(palette::text()),
-                        )
+                        ))
                         .child(
                             text(
                                 "ACE-Music-V1-Flash · -16 LUFS · 24-bit · 48 kHz Stereo Mastering",
@@ -115,7 +111,9 @@ fn header() -> impl IntoElement {
                         ),
                 ),
         )
-        .child(segmented(
+        // The web's segments touch in their track.
+        .child(web::segmented_as(
+            web::SegmentSize::Flush,
             vec![
                 Segment::new("Studio", false).icon(IconName::Disc),
                 Segment::new("Library", true)
@@ -132,8 +130,10 @@ fn header() -> impl IntoElement {
 /// The left column: the presets, the words, the advanced settings, the one
 /// action.
 fn composer() -> impl IntoElement {
+    // The web's first track is `minmax(400px, 470px)`: 470 wherever the two
+    // columns stand side by side.
     view()
-        .w(px(440.0))
+        .w(px(470.0))
         .flex_shrink_0()
         .min_h_0()
         .bg(palette::aside())
@@ -177,13 +177,8 @@ fn composer() -> impl IntoElement {
                             })
                         },
                         "Compose Music",
-                        move || {
-                            if music::music().with(MusicState::busy) {
-                                IconName::Refresh
-                            } else {
-                                IconName::Sparkles
-                            }
-                        },
+                        || IconName::Sparkles,
+                        move || music::music().with(MusicState::busy),
                         || {
                             let _ = music::generate();
                         },
@@ -340,19 +335,23 @@ fn describe() -> impl IntoElement {
                 )
                 .child(byte_count()),
         )
-        .child(small_area(
-            music::music,
-            "Genre, instruments, mood, tempo feel, production aesthetic…",
-            78.0,
-            false,
-            |state| state.prompt.clone(),
-            |state, value| state.prompt = value,
-        ))
-        .child(segmented(
-            vec![
-                Segment::new("Instrumental", false),
-                Segment::new("With Lyrics", true),
-            ],
+        // A bare `<textarea>` stands on a line of the card's text in the
+        // browser, which leaves 6 under it.
+        .child(
+            crate::ui::web::takes_page_shortcut(area(
+                music::music,
+                "Genre, instruments, mood, tempo feel, production aesthetic…",
+                AreaStyle::CREAM_RELAXED,
+                4,
+                |state| state.prompt.clone(),
+                |state, value| state.prompt = value,
+            ))
+            .mb(px(6.0)),
+        )
+        // The web's: two equal columns in a bordered track.
+        .child(web::two_way_switch(
+            "Instrumental",
+            "With Lyrics",
             move || music::music().with(|state| state.with_lyrics),
             music::set_with_lyrics,
         ))
@@ -381,11 +380,11 @@ fn describe() -> impl IntoElement {
                                 )
                         }),
                     ))
-                    .child(small_area(
+                    .child(area(
                         music::music,
                         "[Verse]\nNeon lights along the wet street...",
-                        78.0,
-                        true,
+                        AreaStyle::CREAM_MONO,
+                        4,
                         |state| state.lyrics.clone(),
                         |state, value| state.lyrics = value,
                     ))
@@ -642,36 +641,32 @@ fn advanced_body() -> impl IntoElement {
                     || false,
                 )),
         )
-        .child(check_row(
+        .child(check_row_as(
+            CheckLabel::Body,
             "Enable ABC symbolic notation intermediate stage",
             move || music::music().with(|state| state.use_abc),
             music::set_use_abc,
         ))
 }
 
-/// What the advanced settings hold, in a line (`Auto` when nothing).
 fn advanced_summary() -> String {
     music::music().with(|state| {
         let mut parts = Vec::new();
-        if let Ok(bpm) = state.bpm.trim().parse::<u16>() {
+        // As the web's: the tempo as typed, the mode by its id, the seed as
+        // typed, then the notation stage.
+        let bpm = state.bpm.trim();
+        if !bpm.is_empty() {
             parts.push(format!("{bpm} BPM"));
         }
-        if !state.seed.trim().is_empty() {
-            parts.push(format!("seed {}", state.seed.trim()));
+        if state.mode != MusicMode::Streamed {
+            parts.push(state.mode.id().to_owned());
+        }
+        let seed = state.seed.trim();
+        if !seed.is_empty() {
+            parts.push(format!("seed {seed}"));
         }
         if state.use_abc {
             parts.push("ABC".to_owned());
-        }
-        if state.mode != MusicMode::Streamed {
-            parts.push(
-                state
-                    .mode
-                    .label()
-                    .split(' ')
-                    .next()
-                    .unwrap_or("")
-                    .to_owned(),
-            );
         }
         if parts.is_empty() {
             "Auto".to_owned()
@@ -679,64 +674,6 @@ fn advanced_summary() -> String {
             parts.join(" · ")
         }
     })
-}
-
-/// A checkbox and its words, as the web Studio's.
-fn check_row(
-    label: &'static str,
-    on: impl Fn() -> bool + 'static,
-    set: impl Fn(bool) + 'static,
-) -> impl IntoElement {
-    let on = Rc::new(on);
-    let border_on = on.clone();
-    let fill_on = on.clone();
-    let tick_on = on.clone();
-    let press_on = on.clone();
-    let text_on = on;
-    button()
-        .on_press(move || set(!press_on()))
-        .accessibility_label(label)
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .child(
-            view()
-                .size(px(14.0))
-                .items_center()
-                .justify_center()
-                .rounded(px(3.0))
-                .border_1()
-                .border_color(move || {
-                    if border_on() {
-                        palette::accent()
-                    } else {
-                        palette::border()
-                    }
-                })
-                .bg(move || {
-                    if fill_on() {
-                        palette::accent()
-                    } else {
-                        palette::card()
-                    }
-                })
-                .child(when(
-                    move || tick_on(),
-                    || {
-                        icon()
-                            .name(IconName::Check)
-                            .size(10.0)
-                            .tint(move || Tint::from(palette::segment()))
-                    },
-                )),
-        )
-        .child(text(label).text_xs().text_color(move || {
-            if text_on() {
-                palette::text()
-            } else {
-                palette::text_body()
-            }
-        }))
 }
 
 // --- The studio: the right column --------------------------------------------
@@ -763,42 +700,11 @@ fn stage() -> impl IntoElement {
     )
 }
 
-/// Which of the four stages the job is on (1..4, or 4 once done), from its
-/// stage and phase as the web Studio reads them.
+/// Which of the four stages the job is on: 0 for the first, 4 once done, or
+/// 0 with no job.
 fn active_step() -> usize {
-    music::music().with(|state| {
-        let Some(job) = &state.job else {
-            return 0;
-        };
-        if job.state.is_terminal() {
-            return if job.state == JobState::Completed {
-                4
-            } else {
-                0
-            };
-        }
-        let phase = job
-            .metadata
-            .get("phase")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-        let words = format!("{} {phase}", job.stage).to_ascii_lowercase();
-        let rendering = ["dit", "vae", "render", "decode"]
-            .iter()
-            .any(|w| words.contains(w));
-        let planning = ["lm", "token", "music"].iter().any(|w| words.contains(w));
-        if words.contains("completed") || words.contains("done") {
-            4
-        } else if words.contains("master") {
-            3
-        } else if rendering {
-            2
-        } else {
-            usize::from(planning)
-        }
-    })
+    music::music().with(|state| state.job.as_ref().map_or(0, music::stage_step))
 }
-
 /// 3. Generation Pipeline: the four stages, how far, the figures, the plan.
 fn pipeline_card() -> impl IntoElement {
     let job = Rc::new(move || music::music().with(|state| state.job.clone()));
@@ -1002,11 +908,13 @@ fn stage_box(index: usize, label: &'static str) -> impl IntoElement {
         .px_3()
         .py_1p5()
         .items_center()
+        // As the web's: the step is 0 for the first stage, 4 once done, so
+        // a stage before it is done and the one it names is on.
         .border_color(move || {
             let (step, running) = (active_step(), running());
-            if step == 4 || step > index + 1 {
+            if step > index {
                 palette::ok().opacity(0.35)
-            } else if running && step == index + 1 {
+            } else if running && step == index {
                 palette::accent()
             } else {
                 palette::border()
@@ -1014,9 +922,9 @@ fn stage_box(index: usize, label: &'static str) -> impl IntoElement {
         })
         .bg(move || {
             let (step, running) = (active_step(), running());
-            if step == 4 || step > index + 1 {
+            if step > index {
                 palette::ok().opacity(0.1)
-            } else if running && step == index + 1 {
+            } else if running && step == index {
                 palette::accent().opacity(0.12)
             } else {
                 palette::inner()
@@ -1029,9 +937,9 @@ fn stage_box(index: usize, label: &'static str) -> impl IntoElement {
                 .text_center()
                 .text_color(move || {
                     let (step, running) = (active_step(), running());
-                    if step == 4 || step > index + 1 {
+                    if step > index {
                         palette::ok()
-                    } else if running && step == index + 1 {
+                    } else if running && step == index {
                         palette::accent_deep()
                     } else {
                         palette::text_subtle()
@@ -1079,32 +987,38 @@ fn meta_number(key: &str) -> Option<u64> {
     })
 }
 
-/// `{elapsed}s / ~{eta}s` while the song is made, a dash otherwise.
 fn elapsed_text() -> String {
-    let job = music::music().with(|state| state.job.clone());
-    job.filter(|job| !job.state.is_terminal()).map_or_else(
-        || "—".to_owned(),
-        |job| {
-            let elapsed = job
-                .created_at_unix_s
-                .map_or(0, |created| crate::api::dto::unix_millis() / 1000 - created);
-            let eta = if job.progress > 0.08 && job.progress < 0.99 {
+    music::music().with(|state| {
+        let job = state.job.clone();
+        // Once the song ended the clock stands where it stopped, as the
+        // web's state does; before that it follows the server's clock.
+        let elapsed_ms = match (&job, state.ended_elapsed_ms) {
+            (Some(job), Some(ended)) if job.state.is_terminal() => ended,
+            (Some(job), _) => music::elapsed_ms_of(job),
+            _ => return "—".to_owned(),
+        };
+        #[allow(clippy::cast_precision_loss)]
+        // milliseconds, small against a double
+        let elapsed = f64::from(u32::try_from(elapsed_ms).unwrap_or(u32::MAX)) / 1000.0;
+        if elapsed < 0.05 {
+            return "—".to_owned();
+        }
+        let eta = job
+            .filter(|job| !job.state.is_terminal() && job.progress > 0.08 && job.progress < 0.99)
+            .map(|job| {
                 #[allow(
                     clippy::cast_precision_loss,
                     clippy::cast_possible_truncation,
                     clippy::cast_sign_loss
                 )]
-                // seconds over a share, both small and positive
-                Some(((elapsed as f64 / job.progress) * (1.0 - job.progress)).round() as u64)
-            } else {
-                None
-            };
-            match eta {
-                Some(eta) => format!("{elapsed}s / ~{eta}s"),
-                None => format!("{elapsed}s"),
-            }
-        },
-    )
+                // seconds over a share, small and positive
+                (((elapsed / job.progress) * (1.0 - job.progress)).round() as u64).max(1)
+            });
+        match eta {
+            Some(eta) => format!("{elapsed:.1}s / ~{eta}s"),
+            None => format!("{elapsed:.1}s"),
+        }
+    })
 }
 
 /// The plan the model wrote: its tempo, key, time and words, and its score.
@@ -1133,7 +1047,7 @@ fn plan_box() -> impl IntoElement {
                 .child(figure(
                     move || {
                         SharedString::from(
-                            plan_number("bpm").map_or_else(String::new, |bpm| format!("{bpm} BPM")),
+                            plan_text("bpm").map_or_else(String::new, |bpm| format!("{bpm} BPM")),
                         )
                     },
                     palette::accent().opacity(0.15),
@@ -1185,20 +1099,16 @@ fn plan_box() -> impl IntoElement {
         ))
 }
 
-/// A word of the plan (`caption`, `keyscale`...).
+/// A word of the plan (`caption`, `keyscale`...), or its tempo as the
+/// server wrote the figure.
 fn plan_text(key: &str) -> Option<String> {
     music::music().with(MusicState::plan).and_then(|plan| {
-        plan.get(key)
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned)
+        plan.get(key).and_then(|value| match value {
+            serde_json::Value::String(text) => Some(text.clone()),
+            serde_json::Value::Number(number) => Some(number.to_string()),
+            _ => None,
+        })
     })
-}
-
-/// A figure of the plan (`bpm`).
-fn plan_number(key: &str) -> Option<u64> {
-    music::music()
-        .with(MusicState::plan)
-        .and_then(|plan| plan.get(key).and_then(serde_json::Value::as_u64))
 }
 
 /// Audition & Export (the web's step 4): the song as a waveform, to play,
@@ -1251,6 +1161,8 @@ struct Shown {
     id: Rc<dyn Fn() -> String>,
     /// Its WAV's URL.
     url: Rc<dyn Fn() -> String>,
+    /// What it is called, as the system's media controls call it.
+    title: Rc<dyn Fn() -> String>,
     /// The download button's words (`Download WAV (24.7 MiB)`), empty without a song.
     label: Rc<dyn Fn() -> String>,
     /// How long the song runs, in milliseconds; 0 before its WAV was read.
@@ -1295,9 +1207,8 @@ impl Shown {
 
     /// Seeks the song to a share of the way in.
     fn seek(&self) -> impl Fn(f32) + 'static {
-        let id = self.id.clone();
-        let url = self.url.clone();
-        move |fraction: f32| seek_to(&id(), &url(), fraction)
+        let (id, url, title) = (self.id.clone(), self.url.clone(), self.title.clone());
+        move |fraction: f32| seek_to(&Clip::new(id(), url(), title()), fraction)
     }
 
     /// Whether the song is playing.
@@ -1334,10 +1245,15 @@ fn shown() -> Shown {
         let shown = shown.clone();
         move || shown().map_or(0.0, |song| song.duration_ms)
     });
+    let title = Rc::new({
+        let shown = shown.clone();
+        move || shown().map_or_else(String::new, |song| song.title)
+    });
     Shown {
         has,
         id,
         url,
+        title,
         label,
         duration_ms,
     }
@@ -1361,9 +1277,8 @@ fn audition_controls(song: &Shown) -> impl IntoElement {
         move || SharedString::from(if playing() { "Pause" } else { "Play" })
     };
     let restart_song = {
-        let id = song.id.clone();
-        let url = song.url.clone();
-        move || restart(&id(), &url())
+        let (id, url, title) = (song.id.clone(), song.url.clone(), song.title.clone());
+        move || restart(&Clip::new(id(), url(), title()))
     };
     let timecode = song.timecode();
     let no_song = {
@@ -1406,13 +1321,13 @@ fn audition_controls(song: &Shown) -> impl IntoElement {
                             icon()
                                 .name(glyph)
                                 .size(14.0)
-                                .tint(move || Tint::from(palette::segment())),
+                                .tint(move || Tint::from(palette::on_accent())),
                         )
                         .child(
                             text(word)
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette::segment),
+                                .text_color(palette::on_accent),
                         ),
                 )
                 .child(icon_ghost(
@@ -1473,11 +1388,12 @@ fn save_row() -> impl IntoElement {
             |state| state.title.clone(),
             |state, value| state.title = value,
         )))
-        .child(accent_button(
+        .child(web::card_button(
+            web::Look::Fill,
             "Save to Library",
             Some(IconName::Bookmark),
-            music::save_latest,
             move || music::music().with(|state| state.saving || state.title.trim().is_empty()),
+            music::save_latest,
         ))
         .child(when(
             move || music::music().with(|state| state.saved_notice.is_some()),
@@ -1561,25 +1477,52 @@ fn recent_card() -> impl IntoElement {
             move || !music::music().with(|state| state.recent_songs().is_empty()),
             {
                 move || {
-                    view().flex_row().flex_wrap().gap_2().child(each(
-                        || {
-                            music::music().with(|state| {
-                                state
-                                    .recent_songs()
-                                    .iter()
-                                    .map(|song| song.id.clone())
-                                    .collect::<Vec<_>>()
-                            })
-                        },
-                        Clone::clone,
-                        move |id, _| recent_row(id, shown_id),
-                    ))
+                    // The web's grid (`grid-cols-1 xl:grid-cols-2`): a card
+                    // takes the column's whole width until two of the web's
+                    // narrowest fit side by side, then half of it.
+                    let card_width = signal(RECENT_CARD_WIDTH);
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap_2()
+                        .w_full()
+                        .on_layout(move |bounds: &Bounds<Points>| {
+                            let width = bounds.size.width.0;
+                            card_width.set(if width >= 2.0 * RECENT_NARROWEST + RECENT_GAP {
+                                (width - RECENT_GAP) / 2.0
+                            } else {
+                                width
+                            });
+                        })
+                        .child(each(
+                            || {
+                                music::music().with(|state| {
+                                    state
+                                        .recent_songs()
+                                        .iter()
+                                        .map(|song| song.id.clone())
+                                        .collect::<Vec<_>>()
+                                })
+                            },
+                            Clone::clone,
+                            move |id, _| recent_row(id, shown_id, card_width),
+                        ))
                 }
             },
         ))
 }
 
-/// A small square of one glyph for a row's secondary action.
+/// A recent generation's card until the column is measured.
+const RECENT_CARD_WIDTH: f32 = 430.0;
+/// The gap between two cards of recent generations, as the web's `gap-2`.
+const RECENT_GAP: f32 = 8.0;
+/// The narrowest a card of recent generations is laid out side by side
+/// with another: the web's two columns from a 1280 viewport on (`xl`),
+/// where each is 327.
+const RECENT_NARROWEST: f32 = 327.0;
+
+/// A small square of one glyph for a row's secondary action, as the web's
+/// `rounded p-1` round 14 points: 22 on a side.
 fn ghost_small(
     name: IconName,
     label: &'static str,
@@ -1588,10 +1531,10 @@ fn ghost_small(
     button()
         .on_press(on_press)
         .accessibility_label(label)
-        .size(px(26.0))
+        .size(px(22.0))
         .items_center()
         .justify_center()
-        .rounded(px(6.0))
+        .rounded(px(4.0))
         .active(|s| s.bg(palette::track()))
         .child(
             icon()
@@ -1605,6 +1548,7 @@ fn ghost_small(
 fn recent_row(
     id: ReadSignal<String>,
     shown_id: impl Fn() -> Option<String> + 'static,
+    card_width: Signal<f32>,
 ) -> impl IntoElement {
     let shown_id = Rc::new(shown_id);
     let song = move || {
@@ -1623,7 +1567,7 @@ fn recent_row(
     let fill_selected = selected.clone();
     let base_selected = selected;
     view()
-        .w(px(430.0))
+        .w(move || px(card_width.get()))
         .flex_row()
         .items_center()
         .gap_2()
@@ -1662,11 +1606,17 @@ fn recent_row(
                     .number_of_lines(1)
                     .text_color(palette::text()),
                 )
-                .child(text_mono(
-                    move || SharedString::from(recent_meta(song().as_ref())),
-                    10.0,
-                    palette::text_subtle,
-                )),
+                // The web's: `mt-0.5 font-mono text-[10px]` under `text-xs`.
+                .child(
+                    view().mt_0p5().child(
+                        text_mono(
+                            move || SharedString::from(recent_meta(song().as_ref())),
+                            10.0,
+                            palette::text_subtle,
+                        )
+                        .line_height(px(13.0)),
+                    ),
+                ),
         )
         .child(ghost_small(IconName::Trash, "Delete", move || {
             music::delete_recent(id.get_untracked().as_str());
@@ -1681,7 +1631,8 @@ fn recent_meta(song: Option<&RecentSong>) -> String {
     };
     let mut parts = Vec::new();
     if let Some(bpm) = song.metadata.get("bpm").and_then(serde_json::Value::as_f64) {
-        parts.push(format!("{} BPM", bpm.round()));
+        // As the web's card words it: the figure the server noted.
+        parts.push(format!("{bpm} BPM"));
     }
     if let Some(secs) = song
         .metadata
@@ -1703,7 +1654,8 @@ fn recent_meta(song: Option<&RecentSong>) -> String {
 
 /// The songs kept, to search, play, take back into the studio or drop.
 fn library() -> impl IntoElement {
-    let columns = signal(2_u8);
+    // How wide a card is in the row's columns, the web's `grid` share.
+    let share = signal(540.0_f32);
     // The songs the search leaves, as the web Studio's `filteredLibrary`: the
     // empty card shows for a library without songs and for a search that
     // finds none alike.
@@ -1725,7 +1677,19 @@ fn library() -> impl IntoElement {
                 .gap_4()
                 .p_5()
                 .on_layout(move |b: &Bounds<Points>| {
-                    columns.set(if b.size.width.0 >= 1100.0 { 3 } else { 2 });
+                    // The web's `grid-cols-1 md:grid-cols-2 xl:grid-cols-3`:
+                    // three columns from a 1280 window on and two from a
+                    // 768 one (1172 and 660 inside the page's own 20 and 20,
+                    // a point less here for the sandbox's view), one under.
+                    let inside = b.size.width.0 - 40.0;
+                    let count = if inside >= 1170.0 {
+                        3.0
+                    } else if inside >= 659.0 {
+                        2.0
+                    } else {
+                        1.0
+                    };
+                    share.set((inside - 16.0 * (count - 1.0)) / count);
                 })
                 .child(
                     view()
@@ -1757,9 +1721,12 @@ fn library() -> impl IntoElement {
                                     |state, value| state.query = value,
                                 ))),
                         )
-                        .child(border_button(
+                        // `rounded-xl border px-3 py-2 text-xs font-medium`.
+                        .child(web::border_button_working(
+                            web::Shape::PanelTall,
                             "Refresh",
                             Some(IconName::Refresh),
+                            || false,
                             music::refresh_library,
                             || false,
                         )),
@@ -1789,7 +1756,7 @@ fn library() -> impl IntoElement {
                         view().flex_row().flex_wrap().gap_4().child(each(
                             visible_ids,
                             Clone::clone,
-                            move |id, _| library_card(id, columns),
+                            move |id, _| library_card(id, share),
                         ))
                     },
                 )),
@@ -1798,13 +1765,15 @@ fn library() -> impl IntoElement {
 }
 
 /// A saved song: its name, its figures, its words, and what to do with it.
-fn library_card(id: ReadSignal<String>, columns: Signal<u8>) -> impl IntoElement {
+fn library_card(id: ReadSignal<String>, share: Signal<f32>) -> impl IntoElement {
     let song: Rc<dyn Fn() -> Option<SavedSong>> = Rc::new(move || {
         music::library().with(|songs| songs.iter().find(|song| song.id == id.get()).cloned())
     });
-    let width = move || px(if columns.get() == 3 { 420.0 } else { 540.0 });
     view()
-        .w(width)
+        // The grid's column: the share the row was cut into, so exactly
+        // that many fit, and one card alone keeps the column's width.
+        .w(move || px(share.get()))
+        .flex_shrink_0()
         .flex_col()
         .justify_between()
         .gap_3()
@@ -1834,14 +1803,19 @@ fn library_head(
                 .items_start()
                 .justify_between()
                 .gap_2()
+                // `font-serif-editorial text-base font-semibold`, on 24-point
+                // lines, wrapping in what the row leaves it.
                 .child(
                     text(move || {
                         SharedString::from(title_song().map_or_else(String::new, |song| song.title))
                     })
                     .text_size(px(16.0))
+                    .line_height(px(24.0))
                     .font_family(SERIF)
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(palette::text()),
+                    .text_color(palette::text())
+                    .flex_1()
+                    .min_w_0(),
                 )
                 .child(ghost_small(
                     IconName::Trash,
@@ -1907,7 +1881,8 @@ fn figure_chips(song: Rc<dyn Fn() -> Option<SavedSong>>) -> impl IntoElement {
                         palette::track()
                     }
                 })
-                .child(text_mono(text, 11.0, move || {
+                // The web's chips: `px-2 py-0.5 text-[10px] font-mono`.
+                .child(text_mono(text, 10.0, move || {
                     if accent() {
                         palette::accent_deep()
                     } else {
@@ -1928,22 +1903,34 @@ fn library_actions(id: ReadSignal<String>) -> impl IntoElement {
                 .map_or_else(String::new, |song| song.title.clone())
         })
     };
+    // What the system's media controls call the song.
+    let named = title();
+    // How long the song runs, as the server measured it: the web's
+    // `<audio preload>` shows a file's length before it plays.
+    #[allow(clippy::cast_precision_loss)] // a song's length in seconds, turned to milliseconds
+    let known_ms = move || {
+        music::library().with(|songs| {
+            songs
+                .iter()
+                .find(|song| song.id == id.get())
+                .map(|song| f64::from(song.duration_secs) * 1000.0)
+        })
+    };
     view()
         .flex_col()
         .gap_2p5()
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .child(accent_button(
-                    "Play",
-                    Some(IconName::Play),
-                    move || music::toggle_song(id.get_untracked().as_str()),
-                    || false,
-                ))
-                .child(progress_of(id.get_untracked().as_str(), 360.0)),
-        )
+        // The web's `<audio controls>`, the card's whole width: play, a
+        // track that seeks, and how far it is.
+        .child(view().w_full().child(audio_controls_known(
+            Clip::new(
+                id.get_untracked().clone(),
+                music_audio_url(id.get_untracked().as_str()),
+                named,
+            ),
+            known_ms,
+            // The web's: `<audio controls class="h-9 w-full">`.
+            36.0,
+        )))
         .child(
             view()
                 .flex_row()
@@ -1952,9 +1939,11 @@ fn library_actions(id: ReadSignal<String>) -> impl IntoElement {
                 .child(remix_button(move || {
                     music::remix_song(id.get_untracked().as_str());
                 }))
-                .child(border_button(
+                .child(web::card_button(
+                    web::Look::Plain,
                     "WAV",
                     Some(IconName::Download),
+                    || false,
                     move || {
                         let path = music_audio_path(id.get_untracked().as_str());
                         // The web's download attribute: the song's title.
@@ -1963,7 +1952,6 @@ fn library_actions(id: ReadSignal<String>) -> impl IntoElement {
                             music::update(move |state| state.error = Some(error));
                         });
                     },
-                    || false,
                 )),
         )
 }
@@ -1973,8 +1961,10 @@ fn remix_button(on_press: impl Fn() + 'static) -> impl IntoElement {
     button()
         .on_press(on_press)
         .accessibility_label("Remix in Studio")
+        // `flex-1 ... rounded-lg border py-1.5 px-3.5 text-xs font-medium
+        // gap-1.5`: 30 tall.
         .flex_1()
-        .h(px(32.0))
+        .h(px(30.0))
         .flex_row()
         .items_center()
         .justify_center()
@@ -1986,7 +1976,7 @@ fn remix_button(on_press: impl Fn() + 'static) -> impl IntoElement {
         .active(|s| s.bg(palette::accent().opacity(0.2)))
         .child(
             icon()
-                .name(IconName::Refresh)
+                .name(IconName::RotateCcw)
                 .size(14.0)
                 .tint(move || Tint::from(palette::accent_deep())),
         )

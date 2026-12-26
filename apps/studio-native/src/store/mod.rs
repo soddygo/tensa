@@ -6,14 +6,51 @@
 //! it when a user is chosen and writes it back after each change.
 
 pub mod asr;
+pub mod chance;
 pub mod decide;
 pub mod media;
+pub mod mic;
 pub mod music;
 pub mod realtime;
 pub mod recording;
 pub mod speech;
 pub mod svg;
+pub mod train;
+pub mod train_lab;
+pub mod train_wizard;
 pub mod video;
+
+use std::{
+    cell::{Cell, RefCell},
+    collections::{HashMap, HashSet},
+    fmt,
+    future::Future,
+    rc::Rc,
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
+
+use nsh_core::{
+    element::codes,
+    file_dialog::{FileDialog, FileFilter},
+    prelude::*,
+    storage::Storage,
+};
+use tokio::sync::mpsc;
+
+use crate::{
+    api::{
+        self,
+        dto::{
+            ApiMode, ChatMessage, ChatSettings, Conversation, Health, JobRecord, JobState,
+            ModelAliasInfo, ModelSnapshot, ModelState, Role, RuntimeEventPayload, RuntimeSnapshot,
+            StateHandle, StudioUser,
+        },
+        sse::{SharedEventSource, SseError, SseEvent, StreamRequest},
+        stream::{self, RequestOptions, StreamEvent, is_truncated},
+    },
+    audio::recorder::Recorder,
+};
 
 /// Runs `f` on the runtime's blocking threads and gives its answer; a task
 /// that ended without one is an error.
@@ -25,29 +62,90 @@ pub(crate) async fn off_thread<T: Send + 'static>(
         .unwrap_or_else(|joined| Err(format!("the task ended: {joined}")))
 }
 
-use std::{
-    cell::{Cell, RefCell},
-    collections::HashMap,
-    fmt,
-    future::Future,
-    rc::Rc,
-    sync::OnceLock,
-    time::{Duration, Instant},
-};
+/// Asks for one file of the kinds `filter` offers, as the web Studio's file
+/// input does; none when the user cancels, or when the dialog could not
+/// open (its trouble is logged under `what`).
+pub(crate) async fn ask_for_file(
+    what: &'static str,
+    filter: FileFilter,
+) -> Option<std::path::PathBuf> {
+    file_dialog()
+        .filter(filter)
+        .open_file()
+        .await
+        .unwrap_or_else(|error| {
+            log::warn!("{what}: {error}");
+            None
+        })
+}
 
-use nsh_core::{element::codes, prelude::*, storage::Storage};
-use tokio::sync::mpsc;
+/// Asks for files of the kinds `filter` offers, as many as the user picks;
+/// none when the user cancels or picks nothing, or when the dialog could
+/// not open (its trouble is logged under `what`).
+pub(crate) async fn ask_for_files(
+    what: &'static str,
+    filter: FileFilter,
+) -> Option<Vec<std::path::PathBuf>> {
+    let paths = file_dialog()
+        .filter(filter)
+        .open_files()
+        .await
+        .unwrap_or_else(|error| {
+            log::warn!("{what}: {error}");
+            Vec::new()
+        });
+    (!paths.is_empty()).then_some(paths)
+}
 
-use crate::api::{
-    self,
-    dto::{
-        ApiMode, ChatMessage, ChatSettings, Conversation, Health, JobRecord, JobState,
-        ModelAliasInfo, ModelSnapshot, ModelState, Role, RuntimeEventPayload, RuntimeSnapshot,
-        StateHandle, StudioUser,
-    },
-    sse::{SharedEventSource, SseEvent, StreamRequest},
-    stream::{self, RequestOptions, StreamEvent, is_truncated},
-};
+/// Shows the save dialog `dialog` was built as (the name offered, the kind
+/// of file, its title) and gives where the user chose to save; none when
+/// the user cancels, or when the dialog could not open (its trouble is
+/// logged under `what`).
+pub(crate) async fn ask_where_to_save(
+    what: &'static str,
+    dialog: FileDialog,
+) -> Option<std::path::PathBuf> {
+    dialog.save_file().await.unwrap_or_else(|error| {
+        log::warn!("{what}: {error}");
+        None
+    })
+}
+
+/// The microphone while a page records it: opened off the engine thread,
+/// read live until the page stops it. One microphone serves every page that
+/// records, as one device serves them.
+#[derive(Debug, Default)]
+pub(crate) struct Microphone(Rc<RefCell<Option<Recorder>>>);
+
+impl Microphone {
+    /// Opens the microphone, unless another page records it already.
+    pub(crate) async fn open() -> Result<Recorder, String> {
+        if global::<Self>().with(|held| held.0.borrow().is_some()) {
+            return Err("The microphone is recording on another page.".to_owned());
+        }
+        off_thread(Recorder::start).await
+    }
+
+    /// Holds `recorder` as the one recording.
+    pub(crate) fn hold(recorder: Recorder) {
+        global::<Self>().with(|held| held.0.replace(Some(recorder)));
+    }
+
+    /// Its loudness, its peak and how long it has run, while it records.
+    pub(crate) fn live() -> Option<(f32, f32, Duration)> {
+        global::<Self>().with(|held| {
+            held.0
+                .borrow()
+                .as_ref()
+                .map(|recorder| (recorder.level(), recorder.peak(), recorder.elapsed()))
+        })
+    }
+
+    /// Takes the recorder recording, to stop it; `None` when none is.
+    pub(crate) fn take() -> Option<Recorder> {
+        global::<Self>().with(|held| held.0.borrow_mut().take())
+    }
+}
 
 /// The server a `tensa serve` with no arguments listens on.
 pub const DEFAULT_SERVER: &str = "http://127.0.0.1:8420";
@@ -62,6 +160,17 @@ const THEME_KEY: &str = "tensa_studio_theme_v1";
 /// How long a model's pill glows after it became ready, as the web's
 /// `animate-model-ready`.
 pub const READY_GLOW_MS: u64 = 2600;
+
+/// The notice clock's tick: half a second.
+const NOTICE_TICK_MS: u64 = 500;
+
+/// Whether the keyboard focus is in the text box that takes ⌘+Enter on the
+/// page shown: the web Studio's textareas bind the shortcut themselves, so
+/// it generates only from there, never from another field.
+#[must_use]
+pub fn page_text_focused() -> Signal<bool> {
+    global()
+}
 
 /// How many replies a single send may stitch on when each runs out of tokens.
 const MAX_AUTO_CONTINUES: usize = 3;
@@ -168,15 +277,28 @@ pub fn auth_headers() -> Vec<(String, String)> {
     })
 }
 
-/// Sets the server's base URL and key (the settings panel).
-pub fn set_server(base_url: &str, api_key: &str) {
+/// Sets the server's base URL and key (the settings panel); `true` when
+/// either changed from what was in use.
+#[must_use]
+pub fn set_server(base_url: &str, api_key: &str) -> bool {
     let base_url = base_url.trim_end_matches('/');
+    let mut changed = false;
     config().update(|config| {
-        config.base_url.clear();
-        config.base_url.push_str(base_url);
-        config.api_key.clear();
-        config.api_key.push_str(api_key);
+        if config.base_url != base_url {
+            base_url.clone_into(&mut config.base_url);
+            changed = true;
+        }
+        if config.api_key != api_key {
+            api_key.clone_into(&mut config.api_key);
+            changed = true;
+        }
     });
+    changed
+}
+
+/// Sets the key every call bears, as typed: the next call carries it.
+pub fn set_api_key(api_key: &str) {
+    config().update(|config| api_key.clone_into(&mut config.api_key));
 }
 
 /// Runs `future` as the app's own, not as the control that asked for it: a
@@ -188,7 +310,7 @@ pub(crate) fn spawn_app<T: 'static>(future: impl Future<Output = T> + 'static) {
 }
 
 /// [`spawn_app`] with the task returned, to cancel it later.
-fn spawn_app_task<T: 'static>(future: impl Future<Output = T> + 'static) -> Spawned<T> {
+pub(crate) fn spawn_app_task<T: 'static>(future: impl Future<Output = T> + 'static) -> Spawned<T> {
     Owner::detached().run(|| spawn(future))
 }
 
@@ -229,13 +351,15 @@ pub enum Tab {
     Video,
     /// Image to SVG.
     Svg,
+    /// Fine-tuning.
+    Train,
     /// Models and memory.
     Runtime,
 }
 
 impl Tab {
     /// Every tab, in the rail's order.
-    pub const ALL: [Tab; 9] = [
+    pub const ALL: [Tab; 10] = [
         Tab::Chat,
         Tab::Realtime,
         Tab::Decide,
@@ -244,6 +368,7 @@ impl Tab {
         Tab::Music,
         Tab::Video,
         Tab::Svg,
+        Tab::Train,
         Tab::Runtime,
     ];
 
@@ -255,10 +380,11 @@ impl Tab {
             Tab::Realtime => "Realtime",
             Tab::Decide => "Decide",
             Tab::Speech => "Speech",
-            Tab::Transcribe => "ASR",
+            Tab::Transcribe => "Transcribe",
             Tab::Music => "Music",
             Tab::Video => "Video",
             Tab::Svg => "SVG",
+            Tab::Train => "Train",
             Tab::Runtime => "Runtime",
         }
     }
@@ -276,6 +402,7 @@ impl Tab {
                 | Tab::Music
                 | Tab::Video
                 | Tab::Svg
+                | Tab::Train
                 | Tab::Runtime
         )
     }
@@ -327,18 +454,25 @@ pub fn select(next: Tab) {
     mounted().update(|mounted| *mounted = mounted.mount(next));
 }
 
-/// The appearance the app asks for.
-#[must_use]
-pub fn appearance() -> Signal<Appearance> {
-    global()
+/// The appearance the app asks for, as it is kept: the one the user chose
+/// last time, read as it is first asked for — the web Studio's key keeps
+/// `light` or `dark`, and with nothing there (the first launch) the app
+/// follows the system. Seeded so, nothing is written as the app starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChosenAppearance(pub Appearance);
+
+impl Default for ChosenAppearance {
+    fn default() -> Self {
+        Self(appearance_from_saved(
+            Storage::get_item(THEME_KEY).as_deref(),
+        ))
+    }
 }
 
-/// The theme the user chose, read at startup: the web Studio's key keeps
-/// `light` or `dark`; with nothing there (the first launch) the app follows
-/// the system.
+/// The appearance the app asks for.
 #[must_use]
-pub fn saved_appearance() -> Appearance {
-    appearance_from_saved(Storage::get_item(THEME_KEY).as_deref())
+pub fn appearance() -> Signal<ChosenAppearance> {
+    global()
 }
 
 /// The appearance a saved theme stands for: `light` or `dark` as the web
@@ -363,12 +497,9 @@ fn toggled_appearance(shown_dark: bool) -> Appearance {
     }
 }
 
-/// Shows the theme the user chose last time, or the system's, as the app
-/// starts.
+/// Asks the platform for the appearance kept, as the app starts.
 pub fn start_appearance() {
-    let saved = saved_appearance();
-    appearance().set(saved);
-    set_color_scheme(saved);
+    set_color_scheme(appearance().with(|chosen| chosen.0));
 }
 
 /// The theme to keep for `next`, as the web Studio writes it; nothing for
@@ -384,7 +515,7 @@ fn saved_theme(next: Appearance) -> Option<&'static str> {
 
 /// Asks for `next` and keeps the choice, so the next launch shows it too.
 pub fn set_appearance(next: Appearance) {
-    appearance().set(next);
+    appearance().set(ChosenAppearance(next));
     if let Some(saved) = saved_theme(next)
         && let Err(error) = Storage::set_item(THEME_KEY, saved)
     {
@@ -534,8 +665,12 @@ pub fn next_avatar_color() -> &'static str {
     AVATAR_PALETTE[(users().with(Vec::len) + 1) % AVATAR_PALETTE.len()]
 }
 
-/// The color the new-user form starts on: the web Studio's second.
-pub const NEW_USER_COLOR: &str = AVATAR_PALETTE[1];
+/// The color the new-user form holds for the user to come: the web
+/// Studio's second at first, then the one after each made.
+#[must_use]
+pub fn new_user_color() -> Signal<String> {
+    global()
+}
 
 /// Renames any user, not only the one shown.
 pub fn rename_user(id: &str, name: &str) {
@@ -604,25 +739,76 @@ pub fn models() -> Signal<Vec<ModelAliasInfo>> {
     global()
 }
 
+/// Whether the conversation's model is served by the Gemma 4 engine, as the
+/// web Studio reads it off the alias's owner or descriptor.
+fn gemma4_speaks(conversation_id: &str) -> bool {
+    let model = chat().with(|chat| {
+        chat.conversations
+            .iter()
+            .find(|conversation| conversation.id == conversation_id)
+            .map(|conversation| conversation.model.clone())
+    });
+    model.is_some_and(|model| {
+        models().with(|models| {
+            models
+                .iter()
+                .any(|entry| entry.id == model && entry.is_gemma4())
+        })
+    })
+}
+
 /// The `max_tokens` the web Studio had before it raised it, upgraded on load
 /// so HTML and code replies are not cut.
 const LEGACY_MAX_TOKENS: u32 = 2048;
 
-/// Reads the settings of the active user, keeping the key this device has.
+/// Reads the settings of the active user, keeping the key this device has:
+/// first what this device kept of them (as the web Studio reads its
+/// localStorage on starting), then what the server keeps over it.
 pub async fn load_settings() {
+    if let Some(kept) = load_local_settings() {
+        settings().set(raised_max_tokens(kept));
+    }
     match api::client::settings().await {
-        Ok(Some(saved)) => {
-            settings().set(match saved {
-                saved if saved.max_tokens == LEGACY_MAX_TOKENS => ChatSettings {
-                    max_tokens: ChatSettings::default().max_tokens,
-                    ..saved
-                },
-                saved => saved,
-            });
-        }
+        Ok(Some(saved)) => settings().set(raised_max_tokens(saved)),
         Ok(None) => {}
         Err(error) => log::warn!("settings: {error}"),
     }
+}
+
+/// The settings as read, with the `max_tokens` the web Studio had before it
+/// raised it raised, so HTML and code replies are not cut.
+fn raised_max_tokens(saved: ChatSettings) -> ChatSettings {
+    match saved {
+        saved if saved.max_tokens == LEGACY_MAX_TOKENS => ChatSettings {
+            max_tokens: ChatSettings::default().max_tokens,
+            ..saved
+        },
+        saved => saved,
+    }
+}
+
+/// Where the active user's settings stay on this device, as the web Studio's
+/// localStorage keeps them.
+fn local_settings_key(user: &str) -> String {
+    format!("tensa.settings.{user}")
+}
+
+/// Keeps the active user's settings on this device (the key aside): what a
+/// start falls back on when the server keeps none.
+fn save_local_settings(saved: &ChatSettings) {
+    let user = config().with(|config| config.user_id.clone());
+    let Ok(json) = serde_json::to_string(saved) else {
+        return;
+    };
+    if let Err(error) = Storage::set_item(local_settings_key(&user), json) {
+        log::warn!("settings on this device: {error}");
+    }
+}
+
+/// The settings kept on this device for the active user, if any read back.
+fn load_local_settings() -> Option<ChatSettings> {
+    let user = config().with(|config| config.user_id.clone());
+    Storage::get_item(&local_settings_key(&user)).and_then(|json| serde_json::from_str(&json).ok())
 }
 
 /// Reads the model aliases; an empty list keeps the web Studio's own three,
@@ -694,8 +880,19 @@ fn watch_models() -> Spawned<()> {
 /// moment later, so typing does not send a request per keystroke.
 pub fn update_settings(change: impl FnOnce(&mut ChatSettings) + 'static) {
     settings().update(|settings| change(settings));
-    // Saved to the server once the edits settle for 300 ms — the last of a
-    // run of changes saves, as the web's timer does.
+    save_settings_soon();
+}
+
+/// Puts every parameter back to its default, as the web Studio's reset does
+/// (the key stays where it is, on this device).
+pub fn reset_settings() {
+    settings().set(ChatSettings::default());
+    save_settings_soon();
+}
+
+/// Saves the settings once the edits settle for 300 ms — the last of a run
+/// of changes saves, as the web's timer does.
+fn save_settings_soon() {
     let ticket = SETTINGS_EDITS.with(|edits| {
         let next = edits.get().wrapping_add(1);
         edits.set(next);
@@ -707,6 +904,7 @@ pub fn update_settings(change: impl FnOnce(&mut ChatSettings) + 'static) {
         }
         spawn(async move {
             let to_save = settings().with(Clone::clone);
+            save_local_settings(&to_save);
             if let Err(error) = api::client::save_settings(&to_save).await {
                 raise_notice(format!("Could not save the settings: {error}"));
             }
@@ -825,7 +1023,7 @@ pub const ALL_MODELS: &str = "__all__";
 #[must_use]
 pub fn runtime_busy(id: &str) -> bool {
     runtime().with(|state| {
-        matches!(state.busy_id.as_deref(), Some(busy) if busy == id || busy == ALL_MODELS)
+        matches!(state.busy_id.as_deref(), Some(busy) if busy == id)
             || state.models.iter().any(|model| {
                 model.descriptor.id == id
                     && matches!(model.state, ModelState::Loading | ModelState::Unloading)
@@ -1062,7 +1260,8 @@ pub fn apply_runtime_event(payload: &RuntimeEventPayload) {
                 model.state = ModelState::Unloaded;
                 model.loading_started_at_unix_ms = None;
             });
-            state.last_error = Some(format!("{model_id}: {reason}"));
+            // The failure is the notice's to tell, as the web's page error
+            // is its actions' alone.
         }
     });
 }
@@ -1152,36 +1351,57 @@ pub fn dismiss_notice(model_id: &str) {
     });
 }
 
-/// Whether the notices' ticker has been started.
-static NOTICE_TICKER: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+// Whether the notices' ticker has been started for the app on this thread:
+// once for the app, since its timer runs while the owner that started it
+// lives, and a second start would be owned by a pill.
+thread_local! {
+    static NOTICE_TICKER: Cell<bool> = const { Cell::new(false) };
+}
 
-/// The tick the notices and the header's pills count by: it moves twice a
-/// second while a model loads, unloads or has just become ready, so the
-/// elapsed time in a notice and a pill keeps up.
+/// Starts the clock the notices and the header's pills count by
+/// ([`notice_clock`]). The shell starts it once as it opens: the timer runs
+/// while the owner that started it lives, which is the shell's, the app's
+/// own. Started by the first pill to read the clock instead, it would stop
+/// with that pill's owner, at its first redraw, and never start again.
+pub fn start_notice_clock() {
+    let tick: Signal<NoticeTick> = global();
+    if NOTICE_TICKER.with(|started| !started.replace(true)) {
+        drop(set_interval(
+            Duration::from_millis(NOTICE_TICK_MS),
+            move || {
+                let now = api::dto::unix_millis();
+                // Two ticks past a glow's end as well: a pill reads the
+                // moment off this clock, and left at the last tick inside
+                // the glow it would stay glowing.
+                let glowing = |ready_at: &u64| {
+                    now.saturating_sub(*ready_at) < READY_GLOW_MS + 2 * NOTICE_TICK_MS
+                };
+                let moving = runtime().with(|state| {
+                    state
+                        .notices
+                        .iter()
+                        .any(|notice| notice.phase == NoticePhase::Loading)
+                        || state.models.iter().any(|model| {
+                            matches!(model.state, ModelState::Loading | ModelState::Unloading)
+                        })
+                        || state.ready_at_ms.values().any(glowing)
+                });
+                if moving {
+                    tick.set(NoticeTick(now));
+                }
+            },
+        ));
+    }
+}
+
+/// The tick the notices and the header's pills count by: the system's time
+/// in milliseconds at the ticker's last tick, which moves twice a second
+/// while a model loads, unloads or has just become ready, so the elapsed
+/// time in a notice and a pill keeps up, and stands still otherwise.
+/// Started by [`start_notice_clock`].
 #[must_use]
 pub fn notice_clock() -> Memo<u64> {
     let tick: Signal<NoticeTick> = global();
-    if NOTICE_TICKER.set(()).is_ok() {
-        drop(set_interval(Duration::from_millis(500), move || {
-            let now = api::dto::unix_millis();
-            let moving = runtime().with(|state| {
-                state
-                    .notices
-                    .iter()
-                    .any(|notice| notice.phase == NoticePhase::Loading)
-                    || state.models.iter().any(|model| {
-                        matches!(model.state, ModelState::Loading | ModelState::Unloading)
-                    })
-                    || state
-                        .ready_at_ms
-                        .values()
-                        .any(|ready_at| now.saturating_sub(*ready_at) < READY_GLOW_MS)
-            });
-            if moving {
-                tick.set(NoticeTick(now));
-            }
-        }));
-    }
     computed(move || tick.get().0)
 }
 
@@ -1217,17 +1437,43 @@ pub fn load_model(model_id: &str, pin: bool) {
         pin,
         keep_alive_s,
     };
+    // The pin is shown as asked at once, and put back should the server
+    // refuse it; its own word arrives with the next snapshot.
+    let was_pinned = runtime().with(|state| {
+        state
+            .models
+            .iter()
+            .find(|model| model.descriptor.id == model_id)
+            .is_some_and(|model| model.pinned)
+    });
     runtime().update(|state| {
         edit_model(state, model_id, |model| model.pinned = pin);
         state.last_error = None;
         state.busy_id = Some(model_id.to_owned());
     });
+    let model_id = model_id.to_owned();
     spawn_app(async move {
         let outcome = api::client::load_model(&request).await;
+        let mut error = outcome.err();
+        if error.is_some() {
+            // A cold load can outlast the request (minutes, past the platform's
+            // idle timeout): the snapshot says the load is still going on the
+            // server, so it is no failure here; the events bring it home.
+            refresh_snapshot().await;
+            if runtime().with(|state| {
+                state.models.iter().any(|model| {
+                    model.descriptor.id == model_id
+                        && matches!(model.state, ModelState::Loading | ModelState::Ready)
+                })
+            }) {
+                error = None;
+            }
+        }
         runtime().update(|state| {
             state.busy_id = None;
-            if let Err(error) = outcome {
+            if let Some(error) = error {
                 state.last_error = Some(error.to_string());
+                edit_model(state, &model_id, |model| model.pinned = was_pinned);
             }
         });
         refresh_after_event().await;
@@ -1281,18 +1527,24 @@ pub fn unload_model(model_id: Option<&str>) {
     });
 }
 
+/// Reads the server's saved states again: the count the sidebar shows
+/// follows a reply that saved one, a fork, or one freed.
+async fn refresh_states() {
+    match api::client::states().await {
+        Ok(states) => info().update(|info| {
+            info.state_count = Some(states.len());
+            info.states = states;
+        }),
+        Err(error) => log::debug!("states: {error}"),
+    }
+}
+
 /// Frees a saved state on the server, and reads the states again.
 pub fn delete_state(state_id: &str) {
     let state_id = state_id.to_owned();
     spawn_app(async move {
         match api::client::delete_state(&state_id).await {
-            Ok(()) => match api::client::states().await {
-                Ok(states) => info().update(|info| {
-                    info.state_count = Some(states.len());
-                    info.states = states;
-                }),
-                Err(error) => log::debug!("states: {error}"),
-            },
+            Ok(()) => refresh_states().await,
             Err(error) => raise_notice(format!("Could not free the state: {error}")),
         }
     });
@@ -1320,9 +1572,11 @@ pub fn start_background() {
 }
 
 /// Asks the server the settings name for its models, users, conversations
-/// and settings again (after the settings changed it).
+/// and settings again, as the drawer names another server or key. Detached
+/// from the drawer that asked: it closes as it applies, and a task under a
+/// control ends when the control goes.
 pub fn reload_account() {
-    drop(spawn(load_account()));
+    spawn_app(load_account());
 }
 
 /// Reads what the server knows of this account: its models, its users, the
@@ -1344,17 +1598,12 @@ async fn load_account() {
 }
 
 /// Reads the server's status, models, states and jobs again (the Runtime
-/// page's Refresh).
+/// page's Refresh). The app's own task: a load asked for from a model's row
+/// reads again when the row may be gone.
 pub fn refresh_runtime() {
-    spawn(async move {
+    spawn_app(async move {
         refresh_snapshot().await;
-        match api::client::states().await {
-            Ok(states) => info().update(|info| {
-                info.state_count = Some(states.len());
-                info.states = states;
-            }),
-            Err(error) => log::debug!("states: {error}"),
-        }
+        refresh_states().await;
         match api::client::jobs().await {
             Ok(list) => jobs().set(list),
             Err(error) => log::debug!("jobs: {error}"),
@@ -1368,6 +1617,7 @@ fn watch_runtime() -> Spawned<()> {
         let source = api::event_source();
         let mut pause = Pause::default();
         loop {
+            let opened_for = connection();
             let request = StreamRequest::get(url("/v1/runtime/events"), stream_headers());
             let mut events = source.open(request);
             runtime().update(|state| {
@@ -1375,21 +1625,55 @@ fn watch_runtime() -> Spawned<()> {
                 // The stream is back: whatever it said when it went is old.
                 state.last_error = None;
             });
-            while let Some(item) = events.recv().await {
-                match item {
-                    Ok(event) => handle_runtime_event(&event),
-                    Err(error) => {
-                        log::warn!("runtime events: {error}");
-                        runtime().update(|state| {
-                            state.stream = StreamState::Reconnecting;
-                            state.last_error = Some(error.to_string());
-                        });
+            loop {
+                tokio::select! {
+                    item = events.recv() => {
+                        let Some(item) = item else {
+                            break;
+                        };
+                        match item {
+                            Ok(event) => handle_runtime_event(&event),
+                            Err(error) => {
+                                log::warn!("runtime events: {error}");
+                                // The stream's own trouble is not the page's error,
+                                // as the web's keeps its error for actions.
+                                runtime().update(|state| state.stream = StreamState::Reconnecting);
+                            }
+                        }
+                    }
+                    () = timer(Duration::from_secs(1)) => {
+                        // The server, the key or the user changed while the
+                        // stream was open, as the drawer names another: an
+                        // open stream is the former's, and goes for one of
+                        // the present's.
+                        if connection() != opened_for {
+                            break;
+                        }
                     }
                 }
             }
+            drop(events);
             runtime().update(|state| state.stream = StreamState::Reconnecting);
+            if connection() != opened_for {
+                // At once, with no pause: what the stream put in place is the
+                // former's, and the new one's first snapshot replaces it.
+                refresh_snapshot().await;
+                continue;
+            }
             timer(pause.next()).await;
         }
+    })
+}
+
+/// What a stream is opened for: the server, the key and the user, as the
+/// config names them.
+fn connection() -> (String, String, String) {
+    config().with(|config| {
+        (
+            config.base_url.clone(),
+            config.api_key.clone(),
+            config.user_id.clone(),
+        )
     })
 }
 
@@ -1406,10 +1690,10 @@ async fn refresh_snapshot() {
     };
     match result {
         Ok(snapshot) => apply_snapshot(snapshot),
-        Err(error) => runtime().update(|state| {
-            state.stream = StreamState::Failed;
-            state.last_error = Some(error.to_string());
-        }),
+        Err(error) => {
+            log::debug!("runtime snapshot: {error}");
+            runtime().update(|state| state.stream = StreamState::Failed);
+        }
     }
 }
 
@@ -1473,17 +1757,11 @@ fn watch_jobs() -> Spawned<()> {
 fn watch_info() -> Spawned<()> {
     spawn(async move {
         loop {
+            // As the web Studio reads it: the health it could not read is
+            // none, and the server then shows as offline.
             let health = api::client::health().await.ok();
-            let states = api::client::states().await.ok();
-            info().update(|info| {
-                if health.is_some() {
-                    info.health = health;
-                }
-                if let Some(states) = states {
-                    info.state_count = Some(states.len());
-                    info.states = states;
-                }
-            });
+            info().update(|info| info.health = health);
+            refresh_states().await;
             timer(Duration::from_secs(10)).await;
         }
     })
@@ -1528,6 +1806,9 @@ pub struct ChatState {
     /// What is typed in each conversation's composer, by conversation id
     /// (the web Studio's `draftsByConv`); a draft stays with its own.
     pub drafts: Vec<(String, String)>,
+    /// The images attached to each conversation's composer, by conversation
+    /// id (the web Studio's `draftImagesByConv`), as `data:` URLs.
+    pub draft_images: Vec<(String, Vec<String>)>,
     /// The conversations a reply streams into.
     pub streaming: Vec<String>,
     /// The conversations a reply finished in while they were not the one
@@ -1535,8 +1816,6 @@ pub struct ChatState {
     pub unread_done: Vec<String>,
     /// Whether the server keeps conversations (so they are saved to it).
     pub persistent: bool,
-    /// The last error of a load, if any.
-    pub error: Option<String>,
 }
 
 impl Default for ChatState {
@@ -1545,10 +1824,10 @@ impl Default for ChatState {
             conversations: Vec::new(),
             active: None,
             drafts: Vec::new(),
+            draft_images: Vec::new(),
             streaming: Vec::new(),
             unread_done: Vec::new(),
             persistent: true,
-            error: None,
         }
     }
 }
@@ -1568,6 +1847,171 @@ pub fn draft_of(id: &str) -> String {
             .find(|(owner, _)| owner == id)
             .map_or_else(String::new, |(_, draft)| draft.clone())
     })
+}
+
+/// How many images a message may carry, and how large each may be, as the
+/// web Studio's composer has them.
+pub const MAX_DRAFT_IMAGES: usize = 4;
+/// The most one attached image may weigh, in bytes.
+pub const MAX_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// An image on its way into a composer's draft: its type, its size, and its
+/// bytes (none for one too large to be read).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageFile {
+    /// Its MIME type (`image/png`).
+    pub mime: String,
+    /// Its size in bytes.
+    pub len: u64,
+    /// Its bytes.
+    pub data: Vec<u8>,
+}
+
+impl From<PastedFile> for ImageFile {
+    fn from(file: PastedFile) -> Self {
+        Self {
+            mime: file.mime,
+            len: file.len,
+            data: file.data,
+        }
+    }
+}
+
+/// Whether an image's type is one every chat API takes.
+fn is_attached_image(mime: &str) -> bool {
+    matches!(
+        mime.to_ascii_lowercase().as_str(),
+        "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+    )
+}
+
+/// The images attached to conversation `id`'s composer, in the order they
+/// were attached.
+#[must_use]
+pub fn draft_images_of(id: &str) -> Vec<String> {
+    chat().with(|chat| {
+        chat.draft_images
+            .iter()
+            .find(|(owner, _)| owner == id)
+            .map_or_else(Vec::new, |(_, images)| images.clone())
+    })
+}
+
+/// Attaches `files` to conversation `id`'s composer as the web Studio does:
+/// only a PNG, JPEG, WebP or GIF; at most [`MAX_DRAFT_IMAGES`] of them; one
+/// over [`MAX_IMAGE_BYTES`] is said and left out.
+pub fn attach_images(id: &str, files: Vec<ImageFile>) {
+    let oversized = files
+        .iter()
+        .any(|file| file.len > MAX_IMAGE_BYTES && is_attached_image(&file.mime));
+    chat().update(|chat| {
+        if !chat.draft_images.iter().any(|(owner, _)| owner == id) {
+            chat.draft_images.push((id.to_owned(), Vec::new()));
+        }
+        if let Some((_, images)) = chat.draft_images.iter_mut().find(|(owner, _)| owner == id) {
+            for file in files {
+                if file.len > MAX_IMAGE_BYTES || images.len() >= MAX_DRAFT_IMAGES {
+                    continue;
+                }
+                if is_attached_image(&file.mime) {
+                    let mime = file.mime.to_ascii_lowercase();
+                    images.push(format!(
+                        "data:{mime};base64,{}",
+                        api::speech::base64(&file.data)
+                    ));
+                }
+            }
+        }
+    });
+    if oversized {
+        raise_notice("Each attached image must be <= 16 MiB.".to_owned());
+    }
+}
+
+/// Drops the `index`th image attached to conversation `id`'s composer.
+pub fn remove_draft_image(id: &str, index: usize) {
+    chat().update(|chat| {
+        if let Some((_, images)) = chat.draft_images.iter_mut().find(|(owner, _)| owner == id)
+            && index < images.len()
+        {
+            images.remove(index);
+        }
+        chat.draft_images.retain(|(_, images)| !images.is_empty());
+    });
+}
+
+/// The image type of the file at `path`, by its extension, when it is one
+/// every chat API takes.
+fn image_mime_of(path: &std::path::Path) -> Option<&'static str> {
+    match path
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("png") => Some("image/png"),
+        Some("webp") => Some("image/webp"),
+        Some("gif") => Some("image/gif"),
+        Some("jpg" | "jpeg") => Some("image/jpeg"),
+        _ => None,
+    }
+}
+
+/// Reads the image files at `paths` and attaches them to conversation `id`'s
+/// composer.
+async fn attach_paths(id: String, paths: Vec<std::path::PathBuf>) {
+    let mut files = Vec::new();
+    for path in paths {
+        let Some(mime) = image_mime_of(&path) else {
+            continue;
+        };
+        let Some(bytes) = tokio::fs::read(&path).await.ok() else {
+            continue;
+        };
+        files.push(ImageFile {
+            mime: mime.to_owned(),
+            len: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+            data: bytes,
+        });
+    }
+    attach_images(&id, files);
+}
+
+/// Asks for image files to attach to the conversation shown.
+pub fn pick_images() {
+    let Some(id) = chat().with(|chat| chat.active.clone()) else {
+        return;
+    };
+    spawn(async move {
+        let Some(paths) = ask_for_files(
+            "chat images",
+            FileFilter::new("Images", ["png", "jpg", "jpeg", "webp", "gif"]),
+        )
+        .await
+        else {
+            return;
+        };
+        attach_paths(id, paths).await;
+    });
+}
+
+/// Attaches what a paste into conversation `id`'s composer brought, as the
+/// web Studio's does: an image on the clipboard (a screenshot, an image
+/// copied from a page or an app), and image files copied in a file manager.
+pub fn attach_pasted(id: &str, paste: &PasteEvent) {
+    let mut files: Vec<ImageFile> = paste.files.iter().cloned().map(ImageFile::from).collect();
+    // One too large to read is said, as one too large to attach is.
+    files.extend(paste.too_large.iter().cloned().map(ImageFile::from));
+    attach_images(id, files);
+    let paths: Vec<std::path::PathBuf> = paste
+        .uris
+        .iter()
+        .filter_map(|uri| nsh_core::access::file_url_path(uri))
+        .collect();
+    let has_paths = !paths.is_empty();
+    if has_paths {
+        spawn(attach_paths(id.to_owned(), paths));
+    }
 }
 
 /// Sets what is typed in conversation `id`'s composer; an empty draft is
@@ -1622,6 +2066,16 @@ fn is_current_user_load(ticket: u64) -> bool {
     global::<UserLoads>().with(|loads| loads.0.get() == ticket)
 }
 
+/// Forgets each conversation's saved state, as the web Studio does when it
+/// loads them: a state lives in the server's memory, and does not outlive the
+/// session that made it.
+fn forget_states(conversations: &mut [Conversation]) {
+    for conversation in conversations {
+        conversation.active_state_id = None;
+        conversation.state_encoded_message_count = None;
+    }
+}
+
 /// Reads the active user's conversations from the server and shows the first,
 /// or the one shown before.
 pub async fn load_conversations() {
@@ -1633,10 +2087,15 @@ pub async fn load_conversations() {
                 return;
             }
             let fresh = empty_conversation();
+            let deleted = deleted_conversations();
             chat().update(|chat| {
                 chat.persistent = response.persistent;
-                chat.error = None;
                 chat.conversations = response.conversations;
+                // One deleted this session stays deleted, though the
+                // server's copy may still be listed as its delete lands.
+                chat.conversations
+                    .retain(|conversation| !deleted.with(|set| set.0.contains(&conversation.id)));
+                forget_states(&mut chat.conversations);
                 if chat.conversations.is_empty() {
                     // An empty conversation at hand, as the web Studio starts with one.
                     chat.conversations.push(fresh);
@@ -1653,13 +2112,14 @@ pub async fn load_conversations() {
             if !is_current_user_load(ticket) {
                 return;
             }
+            log::debug!("conversations: {error}");
             let fresh = empty_conversation();
             // Without the server's store, the conversations stay on this
             // device, as the web Studio's localStorage keeps them.
-            let saved = load_local_conversations();
+            let mut saved = load_local_conversations();
+            forget_states(&mut saved);
             chat().update(|chat| {
                 chat.persistent = false;
-                chat.error = Some(error.to_string());
                 if !saved.is_empty() {
                     chat.conversations = saved;
                     chat.active = chat
@@ -1769,6 +2229,8 @@ pub fn new_conversation() {
         chat.conversations.insert(0, conversation);
         chat.active = Some(id);
     });
+    // The composer takes the keyboard, as the web Studio's does.
+    focus_composer();
 }
 
 /// Shows a conversation.
@@ -1777,6 +2239,8 @@ pub fn select_conversation(id: &str) {
         chat.active = Some(id.to_owned());
         chat.unread_done.retain(|unread| unread != id);
     });
+    // The composer takes the keyboard, as the web Studio's does.
+    focus_composer();
 }
 
 /// Renames a conversation.
@@ -1816,17 +2280,40 @@ pub fn delete_conversation(id: &str) {
             .find(|conversation| conversation.id == id)
             .cloned()
     });
+    // From here on nothing saves it, and a read from the server does not
+    // bring it back (the web Studio's `deletedConvIdsRef`).
+    deleted_conversations().update(|deleted| {
+        deleted.0.insert(id.to_owned());
+    });
+    // A save of it already in flight lands first: after the delete it would
+    // bring the conversation back on the server.
+    let saving = conversation_saves().with(|saves| saves.0.borrow_mut().remove(id));
     chat().update(|chat| {
         chat.conversations
             .retain(|conversation| conversation.id != id);
         chat.drafts.retain(|(owner, _)| owner != id);
+        chat.draft_images.retain(|(owner, _)| owner != id);
+        // The one shown now is read, as the web Studio's delete leaves the
+        // next one it shows.
+        chat.unread_done.retain(|owner| owner != id);
         if chat.active.as_deref() == Some(id) {
             chat.active = chat
                 .conversations
                 .first()
                 .map(|conversation| conversation.id.clone());
+            let shown = chat.active.clone();
+            chat.unread_done
+                .retain(|owner| Some(owner) != shown.as_ref());
         }
     });
+    // The last one gone: a fresh one at hand, as the web Studio's leaves.
+    if chat().with(|chat| chat.conversations.is_empty()) {
+        let fresh = empty_conversation();
+        chat().update(|chat| {
+            chat.active = Some(fresh.id.clone());
+            chat.conversations.push(fresh);
+        });
+    }
     if !chat().with(|chat| chat.persistent) {
         save_local_conversations();
         return;
@@ -1836,6 +2323,9 @@ pub fn delete_conversation(id: &str) {
     {
         let id = id.to_owned();
         spawn_app(async move {
+            if let Some(saving) = saving {
+                saving.await;
+            }
             if let Err(error) = api::client::delete_conversation(&id).await {
                 raise_notice(format!("Could not delete the conversation: {error}"));
             }
@@ -1843,8 +2333,9 @@ pub fn delete_conversation(id: &str) {
     }
 }
 
-/// Changes the model alias or the protocol a conversation uses. Another
-/// protocol cannot continue the pinned state, so the pin goes with it.
+/// Changes the model alias or the protocol a conversation uses. A protocol
+/// chosen drops the pinned state, the one shown too (as the web Studio's
+/// switch does): another cannot continue it, and the pin is the protocol's.
 pub fn set_conversation_mode(id: &str, model: Option<String>, api_mode: Option<ApiMode>) {
     chat().update(|chat| {
         edit_conversation(chat, id, |conversation| {
@@ -1852,10 +2343,8 @@ pub fn set_conversation_mode(id: &str, model: Option<String>, api_mode: Option<A
                 conversation.model = model;
             }
             if let Some(api_mode) = api_mode {
-                if conversation.api_mode != api_mode {
-                    conversation.active_state_id = None;
-                    conversation.state_encoded_message_count = None;
-                }
+                conversation.active_state_id = None;
+                conversation.state_encoded_message_count = None;
                 conversation.api_mode = api_mode;
             }
         });
@@ -1909,21 +2398,48 @@ pub fn fork_conversation(id: &str, message_id: &str) {
                     chat.active = Some(new_id.clone());
                 });
                 save_conversation(&new_id);
+                // The fork made a state: the sidebar's count follows.
+                refresh_states().await;
             }
-            Err(error) => raise_notice(format!("Could not fork: {error}")),
+            // Said as the web Studio's banner says it.
+            Err(error) => raise_notice(match error {
+                api::client::ApiError::Http { status, body } => {
+                    format!("Fork failed ({status}): {body}")
+                }
+                api::client::ApiError::Decode(message)
+                | api::client::ApiError::Network(message)
+                | api::client::ApiError::Encode(message) => message,
+            }),
         }
     });
 }
 
-/// Sends `text` as the user's next message in the conversation shown and
-/// streams the reply into it. `false` when nothing was sent: the text is
-/// blank, no conversation is shown, or a reply streams there already.
+/// Sends `text`, the conversation's draft, as the user's next message in the
+/// conversation shown and streams the reply into it; the draft goes with it.
+/// `false` when nothing was sent: the text is blank, no conversation is
+/// shown, or a reply streams there already.
 #[must_use]
 pub fn send(text: &str) -> bool {
     let Some(conversation_id) = chat().with(|chat| chat.active.clone()) else {
         return false;
     };
-    send_in(&conversation_id, text)
+    let sent = send_in(&conversation_id, text);
+    if sent {
+        set_draft(&conversation_id, "");
+    }
+    sent
+}
+
+/// Sends `text` as the user's next message in the conversation shown, as a
+/// starter does, and streams the reply into it; what is typed in the
+/// composer, and what is attached to it, stay as the draft, as the web
+/// Studio's starters leave them.
+#[must_use]
+pub fn send_starter(text: &str) -> bool {
+    let Some(conversation_id) = chat().with(|chat| chat.active.clone()) else {
+        return false;
+    };
+    send_message(&conversation_id, text, Vec::new())
 }
 
 /// What a turn asks the server for: the messages the API may take, the
@@ -1963,7 +2479,9 @@ fn add_turn(conversation_id: &str, user: ChatMessage, reply: &ChatMessage) {
     chat().update(|chat| {
         edit_conversation(chat, conversation_id, |conversation| {
             let fresh = conversation.messages.is_empty();
-            if fresh {
+            // The title is the first message's start; a message of images
+            // alone leaves the conversation its name.
+            if fresh && !user.content.is_empty() {
                 conversation.title = user.content.chars().take(42).collect();
             }
             conversation.messages.push(user);
@@ -1973,12 +2491,26 @@ fn add_turn(conversation_id: &str, user: ChatMessage, reply: &ChatMessage) {
     });
 }
 
-/// Sends `text` into `conversation_id`; as [`send`]. The conversation's
-/// draft goes with it.
+/// Sends `text` into `conversation_id`, with the images attached to its
+/// composer; as [`send`], the draft aside.
 #[must_use]
 pub fn send_in(conversation_id: &str, text: &str) -> bool {
+    let images = draft_images_of(conversation_id);
+    // The images go with the message, as the draft's words do.
+    chat().update(|chat| {
+        chat.draft_images
+            .retain(|(owner, _)| owner != conversation_id);
+    });
+    send_message(conversation_id, text, images)
+}
+
+/// Sends `text` and `images` as the user's next message in
+/// `conversation_id` and streams the reply into it; `false` when nothing is
+/// sent: nothing is said and nothing attached, or a reply streams there.
+#[must_use]
+fn send_message(conversation_id: &str, text: &str, images: Vec<String>) -> bool {
     let text = text.trim();
-    if text.is_empty() {
+    if text.is_empty() && images.is_empty() {
         return false;
     }
     // What the conversation holds before the message, read without changing it.
@@ -1990,7 +2522,8 @@ pub fn send_in(conversation_id: &str, text: &str) -> bool {
             .conversations
             .iter()
             .find(|conversation| conversation.id == conversation_id)?;
-        let user = ChatMessage::new(api::dto::make_id("msg"), Role::User, text);
+        let mut user = ChatMessage::new(api::dto::make_id("msg"), Role::User, text);
+        user.images = images;
         let reply = ChatMessage::new(api::dto::make_id("msg"), Role::Assistant, "");
         let mut messages = conversation.messages.clone();
         messages.push(user.clone());
@@ -2000,7 +2533,6 @@ pub fn send_in(conversation_id: &str, text: &str) -> bool {
         return false;
     };
     add_turn(conversation_id, user, &reply);
-    set_draft(conversation_id, "");
     let prepared = match prepare(&conversation, &messages, false) {
         Ok(prepared) => prepared,
         Err(message) => {
@@ -2213,22 +2745,18 @@ impl CodeRuntime {
             CodeRuntime::Server => "Node Sandbox",
         }
     }
-}
 
-/// The runtime chosen for the reply's JavaScript.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct CodeRuntimeChoice(pub CodeRuntime);
-
-/// The runtime chosen for the reply's JavaScript (the web's Execution
-/// runtime).
-#[must_use]
-pub fn code_runtime() -> Signal<CodeRuntimeChoice> {
-    global()
-}
-
-/// Chooses the runtime the reply's JavaScript runs in.
-pub fn set_code_runtime(runtime: CodeRuntime) {
-    code_runtime().set(CodeRuntimeChoice(runtime));
+    /// Where a block in `language` runs until another runtime is chosen for
+    /// it, as the web's `runTarget` opens: the browser's for a language it
+    /// runs, the server's sandbox otherwise.
+    #[must_use]
+    pub fn for_language(language: &str) -> CodeRuntime {
+        if api::sandbox::runs_in_browser(language) {
+            CodeRuntime::Browser
+        } else {
+            CodeRuntime::Server
+        }
+    }
 }
 
 /// How a code block's run stands.
@@ -2385,17 +2913,16 @@ pub fn clear_code_run(block_id: &str) {
     });
 }
 
-/// Runs the reply's code block `block_id` (the id the reply gave it) in the
-/// sandbox, as the web Studio's Run does; the result shows under the block.
-pub fn run_code(block_id: &str, block: &nsh_base::text_view::CodeBlock) {
+/// Runs the reply's code block `block_id` (the id the reply gave it) as the
+/// web Studio's Run does, in the `runtime` the block's Execution runtime
+/// chose for it; the result shows under the block.
+pub fn run_code(block_id: &str, block: &nsh_base::text_view::CodeBlock, runtime: CodeRuntime) {
     let language = block.language.clone().unwrap_or_default();
     let ticket = next_ticket(block_id);
     if api::sandbox::runs_in_browser(&language) {
         // The web's Execution runtime: JavaScript's browser choice (the
         // page's Worker) or Node in the server's sandbox.
-        if api::sandbox::chooses_runtime(&language)
-            && code_runtime().with(|choice| choice.0) == CodeRuntime::Server
-        {
+        if runtime == CodeRuntime::Server {
             run_on_server(block_id, ticket, &language, &block.code);
         } else {
             run_in_browser(block_id, ticket, &language, &block.code);
@@ -2636,16 +3163,17 @@ pub fn save_artifact_code(language: &str, code: &str) {
     let language = language.to_owned();
     let code = code.to_owned();
     spawn_app(async move {
-        let dialog = nsh_core::file_dialog::SaveDialog::new()
-            .file_name(format!(
-                "qwen4-artifact.{}",
-                api::sandbox::extension(&language)
-            ))
-            .title("Save the code");
-        let Some(path) = pick_save_path(dialog).await.unwrap_or_else(|error| {
-            log::warn!("save code: {error}");
-            None
-        }) else {
+        let Some(path) = ask_where_to_save(
+            "save code",
+            file_dialog()
+                .file_name(format!(
+                    "qwen4-artifact.{}",
+                    api::sandbox::extension(&language)
+                ))
+                .title("Save the code"),
+        )
+        .await
+        else {
             return;
         };
         if let Err(error) = tokio::fs::write(path, code).await {
@@ -2717,6 +3245,9 @@ pub fn stop(conversation_id: Option<&str>) {
 /// Saves a conversation to the server (the key aside), and the users' counts
 /// with it.
 fn save_conversation(id: &str) {
+    if deleted_conversations().with(|deleted| deleted.0.contains(id)) {
+        return;
+    }
     let Some(conversation) = chat().with(|chat| {
         chat.conversations
             .iter()
@@ -2731,13 +3262,40 @@ fn save_conversation(id: &str) {
     }
     // Detached: a save asked by Stop outlives the Stop button, which goes
     // the moment the reply stops streaming.
-    spawn_app(async move {
+    let saved = spawn_app_task(async move {
         if let Err(error) = api::client::save_conversation(&conversation).await {
             raise_notice(format!("Could not save the conversation: {error}"));
         } else {
             load_users().await;
         }
     });
+    conversation_saves().update(|saves| {
+        saves.0.borrow_mut().insert(id.to_owned(), saved);
+    });
+}
+
+/// The conversations deleted this session: none of them is saved again,
+/// and a read from the server does not bring one back, as the web Studio's
+/// `deletedConvIdsRef`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct DeletedConversations(HashSet<String>);
+
+fn deleted_conversations() -> Signal<DeletedConversations> {
+    global()
+}
+
+/// The save of each conversation in flight, for its delete to wait behind.
+#[derive(Clone, Default)]
+struct ConversationSaves(Rc<RefCell<HashMap<String, Spawned<()>>>>);
+
+impl fmt::Debug for ConversationSaves {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ConversationSaves(..)")
+    }
+}
+
+fn conversation_saves() -> Signal<ConversationSaves> {
+    global()
 }
 
 fn edit_conversation(chat: &mut ChatState, id: &str, edit: impl FnOnce(&mut Conversation)) {
@@ -2762,6 +3320,19 @@ fn edit_message(conversation_id: &str, reply_id: &str, edit: impl FnOnce(&mut Ch
             }
         });
     });
+}
+
+/// Why a reply's stream could not be read, as the page says it: a server
+/// without the chat routes (it runs with no chat model) says so and how to
+/// give it one; anything else, as it came.
+fn refused(error: SseError) -> String {
+    match error {
+        SseError::Http { status, .. } if matches!(status, 404 | 405) => format!(
+            "HTTP {status}: the server has no chat endpoint, as it runs without a chat model. \
+             Pull one (`tensa pull oq4e-mtp`) and restart `tensa serve`."
+        ),
+        error => error.to_string(),
+    }
 }
 
 /// Marks the reply failed; an error naming a state the server no longer has
@@ -2946,21 +3517,37 @@ async fn run_reply(job: Job) {
     edit_message(&conversation_id, &reply_id, |reply| {
         reply.stats = Some(stats);
     });
-    if let Some(state_id) = totals.state_id.as_deref() {
+    // The handle a reply is pinned by: its state, or under the Responses
+    // protocol the response itself when no state was saved (the web's
+    // `stateId ?? responseId`) — unless Gemma 4 speaks, whose response is
+    // no state of its own.
+    let handle = if mode == ApiMode::Responses && !gemma4_speaks(&conversation_id) {
+        totals
+            .state_id
+            .clone()
+            .or_else(|| totals.response_id.clone())
+    } else {
+        totals.state_id.clone()
+    };
+    if let Some(state_id) = handle {
         let encoded = chat().with(|chat| {
             chat.conversations
                 .iter()
                 .find(|conversation| conversation.id == conversation_id)
                 .map_or(0, |conversation| conversation.messages.len())
         });
-        chat().update(|chat| {
-            edit_conversation(chat, &conversation_id, |conversation| {
-                conversation.active_state_id = Some(state_id.to_owned());
+        let pinned = conversation_id.clone();
+        chat().update(move |chat| {
+            edit_conversation(chat, &pinned, |conversation| {
+                conversation.active_state_id = Some(state_id);
                 conversation.state_encoded_message_count = Some(encoded);
             });
         });
     }
     finish(&conversation_id);
+    // A reply may have saved a state: the sidebar's count follows, as the
+    // web Studio's does when a reply ends, asked for behind it.
+    drop(spawn(refresh_states()));
 }
 
 /// What a reply of one or more segments cost, stitched as the web Studio
@@ -3022,6 +3609,10 @@ async fn stream_segment(
     let mut stats = SegmentStats::default();
     let mut reducer = stream::Reducer::new(mode);
     let mut events = source.open(request);
+    // Whether the stream said the reply ended, as the web's
+    // `sawTerminalEvent`: its finish or its last event; a stream that
+    // closes without it failed.
+    let mut terminated = false;
     while let Some(item) = events.recv().await {
         match item {
             Ok(event) => {
@@ -3063,13 +3654,31 @@ async fn stream_segment(
                             stop_reason,
                             state_id,
                             response_id,
+                            input_tokens,
+                            cached_tokens,
                         } => {
+                            terminated = true;
+                            // Only what this event says: the usage chunk after
+                            // OpenAI's last choice says nothing of why the
+                            // reply ended, and what was said stands.
                             if output_tokens > 0 {
                                 stats.output_tokens = output_tokens;
                             }
-                            stats.stop_reason = stop_reason;
-                            stats.state_id = state_id;
-                            stats.response_id = response_id;
+                            if stop_reason.is_some() {
+                                stats.stop_reason = stop_reason;
+                            }
+                            if state_id.is_some() {
+                                stats.state_id = state_id;
+                            }
+                            if response_id.is_some() {
+                                stats.response_id = response_id;
+                            }
+                            if input_tokens.is_some() {
+                                stats.input_tokens = input_tokens.unwrap_or_default();
+                            }
+                            if cached_tokens.is_some() {
+                                stats.cached_tokens = cached_tokens.unwrap_or_default();
+                            }
                         }
                         StreamEvent::Failed(message) => {
                             fail(conversation_id, reply_id, message);
@@ -3080,20 +3689,22 @@ async fn stream_segment(
                 }
             }
             Err(error) => {
-                fail(conversation_id, reply_id, error.to_string());
+                fail(conversation_id, reply_id, refused(error));
                 return Err(());
             }
         }
     }
-    if stats.stop_reason.is_some() {
-        // A stream that closed after its finish, without a terminal event.
+    if terminated {
+        // A stream that closed after its finish, without its last event.
         return Ok(stats);
     }
-    fail(
-        conversation_id,
-        reply_id,
-        "Stream terminated unexpectedly before message completion".to_owned(),
-    );
+    // Each protocol's own word for it, as the web Studio's.
+    let unterminated = match mode {
+        ApiMode::Anthropic => "Stream terminated unexpectedly before message completion",
+        ApiMode::Chat => "Stream terminated unexpectedly before completion",
+        ApiMode::Responses => "Response stream terminated unexpectedly before completion",
+    };
+    fail(conversation_id, reply_id, unterminated.to_owned());
     Err(())
 }
 

@@ -40,7 +40,7 @@ pub struct MusicPreset {
 
 /// How the server schedules a song's work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[serde(rename_all = "camelCase")]
 pub enum MusicMode {
     /// Streams windows as the language model writes them: the first sound soonest.
     #[default]
@@ -62,6 +62,17 @@ impl MusicMode {
             MusicMode::Streamed => "Streamed (Recommended)",
             MusicMode::WholeSong => "Whole-Song (Global Coherence)",
             MusicMode::Staged => "Staged (Low Memory)",
+        }
+    }
+
+    /// The id the web Studio's switch and requests use (`wholeSong`,
+    /// `staged`): the request's `mode`.
+    #[must_use]
+    pub fn id(self) -> &'static str {
+        match self {
+            MusicMode::Streamed => "streamed",
+            MusicMode::WholeSong => "wholeSong",
+            MusicMode::Staged => "staged",
         }
     }
 
@@ -265,7 +276,7 @@ pub fn music_audio_path(id: &str) -> String {
 
 // --- Video -------------------------------------------------------------------
 
-/// The quality presets `POST /v1/videos/generations` takes.
+/// The quality presets `POST /v1/videos/generations` takes for `LTX-2.5`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum VideoQuality {
@@ -307,12 +318,41 @@ impl VideoQuality {
     }
 }
 
-/// The body of `POST /v1/videos/generations`.
+/// The body of `POST /v1/videos/generations`: what the clip shows, its seed
+/// and an optional first frame, then the knobs of the model asked of.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VideoRequest {
+    /// The model's id. Left out while the server lists no video model, and
+    /// it chooses itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     /// What the video shows, in words.
     pub prompt: String,
+    /// A seed for the same video again.
+    pub seed: u64,
+    /// The first frame to start from (image-to-video), as a data URL.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// What the model takes beyond these.
+    #[serde(flatten)]
+    pub engine: VideoEngine,
+}
+
+/// What a video model takes beyond the words, the seed and a first frame.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", untagged)]
+pub enum VideoEngine {
+    /// `LTX-2.5`: a quality preset, two stages and sound.
+    Ltx(LtxVideo),
+    /// `Wan 2.2`: a size, steps, guidance and a negative prompt.
+    Wan(WanVideo),
+}
+
+/// What `LTX-2.5` takes.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LtxVideo {
     /// How big and how many steps.
     pub quality: VideoQuality,
     /// The first stage's width, overriding the quality preset.
@@ -325,8 +365,6 @@ pub struct VideoRequest {
     pub num_frames: usize,
     /// Frames per second.
     pub frame_rate: f32,
-    /// A seed for the same video again.
-    pub seed: u64,
     /// Whether the second stage runs separately, when the quality allows it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub two_stage: Option<bool>,
@@ -338,15 +376,37 @@ pub struct VideoRequest {
     pub text_context_len: Option<usize>,
     /// Whether the clip carries sound.
     pub enable_audio: bool,
-    /// The first frame to start from (image-to-video), as a data URL.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub image: Option<String>,
     /// The last frame to end at, as a data URL.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_image: Option<String>,
     /// Anchors both ends to `image`, for a seamless loop.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub loop_image: Option<bool>,
+}
+
+/// What `Wan 2.2` takes, on its `I2V-A14B` model as on its `TI2V-5B` one.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WanVideo {
+    /// The clip's width in pixels: a multiple of 16, or of 32 on the `5B`.
+    pub width: usize,
+    /// Its height, on the same grid.
+    pub height: usize,
+    /// How many frames (`4 * k + 1`).
+    pub num_frames: usize,
+    /// Frames per second.
+    pub frame_rate: f32,
+    /// Denoising steps (`1..=100`: `8` with the distilled `LoRA`, `20` standard).
+    pub steps: usize,
+    /// Classifier-free guidance (`1.0` with the distilled `LoRA`, `3.5..=6.0`
+    /// standard).
+    pub guidance_scale: f32,
+    /// `FlowMatch` timestep shift (`5.0` usually).
+    pub shift: f32,
+    /// What to keep out of the clip; the model keeps its own prompt out when
+    /// this is left out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub negative_prompt: Option<String>,
 }
 
 /// `POST /v1/videos/generations`: starts a video; the job says how it goes.
@@ -541,7 +601,7 @@ pub fn svg_trace_event(event: &SseEvent) -> SvgTraceEvent {
             Err(error) => SvgTraceEvent::Failed(error.to_string()),
         },
         Some("error") => {
-            SvgTraceEvent::Failed(string("error").unwrap_or("the trace failed").to_owned())
+            SvgTraceEvent::Failed(string("error").unwrap_or("SVG tracing failed").to_owned())
         }
         _ => SvgTraceEvent::Other,
     }
@@ -576,9 +636,87 @@ mod tests {
         let json = serde_json::to_string(&request).unwrap();
         assert!(json.contains("\"prompt\":\"rainy lofi\""));
         assert!(json.contains("\"durationSecs\":10"));
-        assert!(json.contains("\"mode\":\"whole-song\""));
+        // The web's select values, as its request sends them.
+        assert!(json.contains("\"mode\":\"wholeSong\""));
         assert!(!json.contains("preset"));
         assert!(!json.contains("bpm"));
+    }
+
+    #[test]
+    fn test_should_write_a_wan_clip_as_the_web_studio_sends_it() {
+        let request = VideoRequest {
+            model: Some("wan-2.2-5b".to_owned()),
+            prompt: "A lantern".to_owned(),
+            seed: 7,
+            image: Some("data:image/png;base64,AA==".to_owned()),
+            engine: VideoEngine::Wan(WanVideo {
+                width: 768,
+                height: 512,
+                num_frames: 65,
+                frame_rate: 16.0,
+                steps: 8,
+                guidance_scale: 1.0,
+                shift: 5.0,
+                negative_prompt: None,
+            }),
+        };
+        // Wan's keys, flat beside the shared ones as the web's page sends
+        // them, and none of `LTX-2.5`'s.
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            serde_json::json!({
+                "model": "wan-2.2-5b",
+                "prompt": "A lantern",
+                "seed": 7,
+                "image": "data:image/png;base64,AA==",
+                "width": 768,
+                "height": 512,
+                "numFrames": 65,
+                "frameRate": 16.0,
+                "steps": 8,
+                "guidanceScale": 1.0,
+                "shift": 5.0,
+            })
+        );
+    }
+
+    #[test]
+    fn test_should_write_an_ltx_clip_without_wans_keys_and_leave_what_was_not_asked_out() {
+        let request = VideoRequest {
+            model: None,
+            prompt: "A lantern".to_owned(),
+            seed: 7,
+            image: None,
+            engine: VideoEngine::Ltx(LtxVideo {
+                quality: VideoQuality::Balanced,
+                stage1_width: Some(384),
+                stage1_height: Some(256),
+                num_frames: 49,
+                frame_rate: 24.0,
+                two_stage: Some(true),
+                fast_stage2: Some(true),
+                text_context_len: Some(256),
+                enable_audio: true,
+                last_image: None,
+                loop_image: None,
+            }),
+        };
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            serde_json::json!({
+                "prompt": "A lantern",
+                "seed": 7,
+                "quality": "balanced",
+                "stage1Width": 384,
+                "stage1Height": 256,
+                "numFrames": 49,
+                "frameRate": 24.0,
+                "twoStage": true,
+                "fastStage2": true,
+                "textContextLen": 256,
+                "enableAudio": true,
+            })
+        );
     }
 
     #[test]

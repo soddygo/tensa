@@ -9,10 +9,14 @@
 
 mod common;
 
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+};
 
 use common::*;
-use nsh_testing::{Headless, StubResponse};
+use nsh_testing::{Headless, StubResponse, StubRoute};
+use tensa_studio_native::api::sse::{EventRx, EventSource, SseEvent, StreamRequest};
 
 /// A `200` response whose body is `body`.
 fn ok(body: &str) -> StubResponse {
@@ -58,10 +62,18 @@ fn start_runtime(
         r#"{{"status":{STATUS},"models":[{}]}}"#,
         models.join(",")
     ));
-    let mut all: Vec<(String, StubResponse)> = vec![(
-        "GET http://127.0.0.1:8420/v1/runtime/models".to_owned(),
-        ok(&listed),
-    )];
+    // A test that wants the list read again to differ (a load still running)
+    // gives its own answer for the read.
+    let mut all: Vec<(String, StubResponse)> = Vec::new();
+    if !routes
+        .iter()
+        .any(|(route, _)| *route == "GET http://127.0.0.1:8420/v1/runtime/models")
+    {
+        all.push((
+            "GET http://127.0.0.1:8420/v1/runtime/models".to_owned(),
+            ok(&listed),
+        ));
+    }
     all.extend(
         routes
             .into_iter()
@@ -98,6 +110,40 @@ fn job(id: &str, state: &str, error: Option<&str>) -> String {
 /// Whether a text on screen contains `needle`.
 fn shows(app: &Headless, needle: &str) -> bool {
     shows_containing(app, needle)
+}
+
+/// A cold load can outlast the request that asked for it (the desktop's
+/// HTTP gives up after 60 s): the load goes on at the server, and the list
+/// read again says so, so no error is shown for a load that is running.
+#[test]
+fn a_load_still_running_after_its_request_failed_is_no_error() {
+    let loading = format!(
+        r#"{{"models":[{}]}}"#,
+        model("qwen4-35b-a3b", "loading", 0, None, 0)
+    );
+    let routes = vec![
+        (
+            "POST http://127.0.0.1:8420/v1/runtime/models/load",
+            failing(504, "gateway timeout"),
+        ),
+        ("GET http://127.0.0.1:8420/v1/runtime/models", ok(&loading)),
+    ];
+    let mut app = start_runtime(
+        &[model("qwen4-35b-a3b", "unloaded", 0, None, 0)],
+        routes,
+        None,
+    );
+    app.press("role:button[Runtime]").unwrap();
+    app.wait_for("role:button[Load]").unwrap();
+    app.press("role:button[Load]").unwrap();
+    app.wait_until("the model loading", WAIT, |screen| {
+        shows_containing_screen(screen, "LOADING") || shows_containing_screen(screen, "loading")
+    })
+    .unwrap();
+    assert!(
+        !shows(&app, "gateway timeout"),
+        "a load still going on is no failure"
+    );
 }
 
 #[test]
@@ -223,18 +269,23 @@ fn a_ready_model_shows_what_it_really_holds() {
     ];
     let mut app = start_runtime(&models, vec![], None);
     app.press("role:button[Runtime]").unwrap();
+    // Each thing the server says is a span of its own, as the web's row has
+    // them.
     app.wait_until("the actual size", WAIT, |screen| {
-        shows_containing_screen(screen, "est: 1 KiB (actual 1.0 MiB) · leases: 1")
+        shows_containing_screen(screen, "· est: 1 KiB (actual 1.0 MiB)")
+            && screen.shows("· leases: 1")
     })
     .unwrap();
     assert_eq!(app.screen().count("text:READY").unwrap(), 1);
-    // A model not ready shows no actual size.
+    // A model not ready shows no actual size: its estimate alone, then its
+    // leases.
     let texts = app.screen().texts();
     assert_eq!(
-        texts
-            .iter()
-            .filter(|text| text.contains("est: 1 KiB · leases: 0"))
-            .count(),
+        texts.iter().filter(|text| **text == "· est: 1 KiB").count(),
+        1
+    );
+    assert_eq!(
+        texts.iter().filter(|text| **text == "· leases: 0").count(),
         1
     );
     assert_eq!(
@@ -273,9 +324,13 @@ fn a_failed_job_shows_its_error_and_the_figures_count_the_jobs() {
         shows_containing_screen(screen, "ASYNC JOBS (2)")
     })
     .unwrap();
-    assert!(shows(&app, "1 active"));
+    // The web's figure is a number with its word after it, a span each.
+    assert!(shows(&app, "1"));
+    assert!(shows_containing(&app, "1 active"));
+    assert!(shows_containing(&app, " · 0 GPU states"));
     assert!(shows(&app, "Total tracked jobs: 2"));
-    assert!(shows(&app, "1 jobs running"));
+    // The web's header says nothing of the jobs: the rail's dot alone.
+    assert!(!shows(&app, "jobs running"));
 }
 
 #[test]
@@ -293,4 +348,88 @@ fn the_decide_page_lists_a_decider_of_its_family_without_the_capability() {
     })
     .unwrap();
     assert!(!shows(&app, "qwen4-35b-a3b ("));
+}
+
+/// Another server than the scaffolding's.
+const SECOND: &str = "http://127.0.0.1:8499";
+
+/// What it says of its device.
+const SECOND_STATUS: &str = r#"{"deviceName":"Second Device","backend":"metal","recommendedMaxWorkingSetBytes":100,"memoryBudgetBytes":100,"deviceAllocatedBytes":0,"trackedModelBytes":0,"loadedModels":0,"registeredModels":1}"#;
+
+/// A source that answers every stream with the snapshot of the server it was
+/// asked of, and notes each URL it was asked for.
+#[derive(Clone, Default)]
+struct ByServer {
+    opened: Arc<Mutex<Vec<String>>>,
+}
+
+impl EventSource for ByServer {
+    fn open(&self, request: StreamRequest) -> EventRx {
+        let (tx, rx) = tokio::sync::mpsc::channel(256);
+        self.opened.lock().unwrap().push(request.url.clone());
+        let status = if request.url.starts_with(SECOND) {
+            SECOND_STATUS
+        } else {
+            STATUS
+        };
+        let _ = tx.try_send(Ok(SseEvent {
+            event: Some("snapshot".to_owned()),
+            data: format!(r#"{{"status":{status},"models":[{MODEL}]}}"#),
+            id: None,
+        }));
+        // The stream stays open until the app lets go of it.
+        std::mem::forget(tx);
+        rx
+    }
+}
+
+#[test]
+fn the_events_stream_follows_the_server_named_in_the_drawer() {
+    // A stream is the server's it was opened on, and the account is the
+    // server's it was read of. The drawer's Server field is the client's
+    // own, so the web has nothing to show here: a server switched to has a
+    // stream of its own at once, its users are shown, and what the former's
+    // put in place gives way — though the drawer closed as it applied.
+    let molly =
+        r##"{"users":[{"id":"molly","name":"Molly","avatarColor":"#2d7a56"}],"persistent":true}"##;
+    let default = r##"{"users":[{"id":"default","name":"Default","avatarColor":"#d97757"}],"persistent":true}"##;
+    let listed = format!(r#"{{"models":[{MODEL}]}}"#);
+    let answers = [
+        ("GET http://127.0.0.1:8420/v1/runtime/status", ok(STATUS)),
+        ("GET http://127.0.0.1:8420/v1/runtime/models", ok(&listed)),
+        ("GET http://127.0.0.1:8420/v1/models", ok(r#"{"data":[]}"#)),
+        ("GET http://127.0.0.1:8420/v1/users", ok(molly)),
+        (
+            "GET http://127.0.0.1:8499/v1/runtime/status",
+            ok(SECOND_STATUS),
+        ),
+        ("GET http://127.0.0.1:8499/v1/runtime/models", ok(&listed)),
+        ("GET http://127.0.0.1:8499/v1/models", ok(r#"{"data":[]}"#)),
+        ("GET http://127.0.0.1:8499/v1/users", ok(default)),
+    ];
+    let routes: Vec<(&str, StubRoute)> = answers
+        .into_iter()
+        .map(|(route, answer)| (route, StubRoute::Response(answer)))
+        .collect();
+    let by_server = ByServer::default();
+    let mut app = common::start_streamed(routes, Arc::new(by_server.clone()));
+    app.wait_for("text:M5 Pro").unwrap();
+    app.wait_for("role:button[Molly]").unwrap();
+    app.press("role:button[Toggle parameters drawer]").unwrap();
+    app.wait_for("label:Server").unwrap();
+    app.clear("label:Server").unwrap();
+    app.type_text("label:Server", SECOND).unwrap();
+    app.press("role:button[Close parameters]").unwrap();
+    app.wait_until("the second server's device", WAIT, |screen| {
+        screen.shows("Second Device")
+    })
+    .unwrap();
+    app.wait_for("role:button[Default]").unwrap();
+    let opened = by_server.opened.lock().unwrap().clone();
+    assert!(
+        opened
+            .iter()
+            .any(|url| url.starts_with(SECOND) && url.ends_with("/v1/runtime/events")),
+        "no stream was opened on the second server: {opened:?}"
+    );
 }

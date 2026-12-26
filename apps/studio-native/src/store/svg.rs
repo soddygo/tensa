@@ -1,11 +1,7 @@
 //! SVG: an image traced to vector markup as the model writes it, the markup
 //! shown and saved, or copied.
 
-use nsh_core::{
-    element::ClipboardImage,
-    file_dialog::{FileFilter, OpenDialog, SaveDialog},
-    prelude::*,
-};
+use nsh_core::{element::ClipboardImage, file_dialog::FileFilter, prelude::*};
 
 use crate::{
     api::{
@@ -16,11 +12,38 @@ use crate::{
         },
         speech::HistoryEntry,
     },
-    store::media as runner,
+    store::{ask_for_file, ask_where_to_save, media as runner},
 };
 
 /// The phase of a trace the server kept, once it is shown.
 const LOADED_FROM_HISTORY: &str = "Loaded from history";
+/// The image formats a picked or dropped file may be in, as the web's
+/// `accept="image/*"` and its dropzone's `image/` check take them.
+pub const IMAGE_EXTENSIONS: [&str; 12] = [
+    "png", "jpg", "jpeg", "webp", "gif", "bmp", "avif", "tif", "tiff", "heic", "heif", "svg",
+];
+
+/// Tells the running trace it was stopped: the generation it was started
+/// under is left, and the trace lets its stream go.
+static STOPPED: std::sync::OnceLock<tokio::sync::watch::Sender<u64>> = std::sync::OnceLock::new();
+
+/// The channel [`cancel`] speaks on.
+fn stopped() -> &'static tokio::sync::watch::Sender<u64> {
+    STOPPED.get_or_init(|| tokio::sync::watch::Sender::new(0))
+}
+
+/// Whether a file is an image, by its extension, as the web's dropzone
+/// takes `image/` files alone.
+#[must_use]
+pub fn is_image(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            IMAGE_EXTENSIONS
+                .iter()
+                .any(|known| extension.eq_ignore_ascii_case(known))
+        })
+}
 /// How long "Copied" stays shown, as the web's timer has it.
 const COPIED_FOR: std::time::Duration = std::time::Duration::from_millis(1800);
 /// The temperature's bounds, as the web Studio's slider has them.
@@ -164,6 +187,9 @@ pub struct SvgState {
     pub zoom: f32,
     /// How the stage shows the result.
     pub view: SvgView,
+    /// Where the split compare divides, in percent: the original on the
+    /// left of the line, the vector on its right.
+    pub split: f32,
     /// What the stage is drawn on.
     pub canvas: Canvas,
     /// The quick samples' thumbnails, as they arrive from the server.
@@ -234,6 +260,7 @@ impl Default for SvgState {
             active_history: None,
             drag_over: false,
             zoom: 1.0,
+            split: SPLIT_DEFAULT,
             view: SvgView::default(),
             canvas: Canvas::default(),
             thumbs: SAMPLES
@@ -264,14 +291,8 @@ pub fn update(change: impl FnOnce(&mut SvgState) + 'static) {
 /// Picks the image to trace.
 pub fn pick_image() {
     runner::root_spawn(async move {
-        let filter = FileFilter::new("Images", ["png", "jpg", "jpeg", "webp", "gif", "bmp"]);
-        let picked = pick_paths(OpenDialog::files().filter(filter)).await;
-        let Some(path) = picked
-            .unwrap_or_else(|error| {
-                log::warn!("svg image: {error}");
-                None
-            })
-            .and_then(|paths| paths.into_iter().next())
+        let Some(path) =
+            ask_for_file("svg image", FileFilter::new("Images", IMAGE_EXTENSIONS)).await
         else {
             return;
         };
@@ -282,6 +303,10 @@ pub fn pick_image() {
 /// Takes the image at `path` as the one to trace: picked in the file dialog,
 /// or dropped on the page.
 pub fn drop_image(path: std::path::PathBuf) {
+    // A file that is no image is let alone, as the web's dropzone does.
+    if !is_image(&path) {
+        return;
+    }
     runner::root_spawn(async move { take_image(path).await });
 }
 
@@ -309,8 +334,9 @@ async fn write_temp_image(name: &str, data_url: &str) -> String {
 /// Takes the image on the clipboard, as the web Studio's ⌘V does.
 pub fn paste_image() {
     runner::root_spawn(async move {
+        // A clipboard without an image is passed over in silence, as the
+        // web's paste listener does.
         let Some(image) = clipboard_image().await else {
-            update(|state| state.error = Some("The clipboard holds no image.".to_owned()));
             return;
         };
         let name = "pasted-image.png".to_owned();
@@ -710,7 +736,7 @@ pub fn vectorize() -> bool {
     };
     update(move |state| {
         state.streaming = true;
-        "Starting…".clone_into(&mut state.phase);
+        "Loading model & encoding image…".clone_into(&mut state.phase);
         state.vision = None;
         state.tokens = 0;
         state.tokens_per_sec = 0.0;
@@ -723,7 +749,16 @@ pub fn vectorize() -> bool {
 
     runner::root_spawn(async move {
         let mut events = api::event_source().open(stream_request);
-        while let Some(item) = events.recv().await {
+        let mut stopped = stopped().subscribe();
+        while let Some(item) = tokio::select! {
+            item = events.recv() => item,
+            // Stopped: the receiver goes, which ends the request, as the
+            // web's abort does its stream.
+            _ = stopped.wait_for(|at| *at == generation) => {
+                drop(events);
+                return;
+            }
+        } {
             if svg().with(|state| state.generation != generation) {
                 return;
             }
@@ -738,20 +773,17 @@ pub fn vectorize() -> bool {
                     update(move |state| {
                         state.streaming = false;
                         state.error = Some(error.to_string());
-                        "Failed".clone_into(&mut state.phase);
+                        "Error".clone_into(&mut state.phase);
                     });
                     return;
                 }
             }
         }
-        // The stream ended: if it did not say how, the trace failed.
+        // The stream ended without saying how: as the web's reader, which
+        // only stops streaming, the phase and any error stay as they were.
         update(move |state| {
-            if state.generation == generation && state.streaming {
+            if state.generation == generation {
                 state.streaming = false;
-                "Ended without an answer".clone_into(&mut state.phase);
-                state.error.get_or_insert_with(|| {
-                    "the trace ended before the SVG was complete".to_owned()
-                });
             }
         });
     });
@@ -782,7 +814,8 @@ fn apply(generation: u64, event: SvgTraceEvent) -> bool {
                     vision_ms,
                     prefill_ms,
                 });
-                "Tracing the image…".clone_into(&mut state.phase);
+                state.phase =
+                    format!("Decoding SVG (vision {vision_ms:.0}ms · prefill {prefill_ms:.0}ms)");
             });
             false
         }
@@ -799,14 +832,15 @@ fn apply(generation: u64, event: SvgTraceEvent) -> bool {
             false
         }
         SvgTraceEvent::Done(result) => {
-            let svg_text = markup_of(&result).to_owned();
+            // What was written stays as it came: the source view shows the
+            // model's own text, as the web's does, and the result is read
+            // apart from it.
             let active_history = result.artifact_id.clone();
             update(move |state| {
-                state.text = svg_text;
                 state.result = Some(*result);
                 state.streaming = false;
                 state.active_history = active_history;
-                "Done".clone_into(&mut state.phase);
+                "Completed".clone_into(&mut state.phase);
             });
             // The server kept the trace: the history lists it, as the web's
             // refresh after a trace does.
@@ -817,7 +851,7 @@ fn apply(generation: u64, event: SvgTraceEvent) -> bool {
             update(move |state| {
                 state.error = Some(message);
                 state.streaming = false;
-                "Failed".clone_into(&mut state.phase);
+                "Error".clone_into(&mut state.phase);
             });
             true
         }
@@ -827,14 +861,16 @@ fn apply(generation: u64, event: SvgTraceEvent) -> bool {
 
 /// Stops the trace streaming in.
 pub fn cancel() {
-    update(|state| {
-        if !state.streaming {
-            return;
-        }
-        state.generation += 1;
+    let next = svg().with(|state| state.streaming.then_some(state.generation + 1));
+    let Some(generation) = next else {
+        return;
+    };
+    update(move |state| {
+        state.generation = generation;
         state.streaming = false;
         "Stopped".clone_into(&mut state.phase);
     });
+    let _ = stopped().send(generation);
 }
 
 /// Saves the markup on the stage where the user chooses, under the name
@@ -846,14 +882,15 @@ pub fn save() {
         return;
     };
     runner::root_spawn(async move {
-        let dialog = SaveDialog::new()
-            .file_name(format!("{stem}.svg"))
-            .filter(FileFilter::new("SVG", ["svg"]))
-            .title("Save the SVG");
-        let Some(path) = pick_save_path(dialog).await.unwrap_or_else(|error| {
-            log::warn!("save svg: {error}");
-            None
-        }) else {
+        let Some(path) = ask_where_to_save(
+            "save svg",
+            file_dialog()
+                .file_name(format!("{stem}.svg"))
+                .filter(FileFilter::new("SVG", ["svg"]))
+                .title("Save the SVG"),
+        )
+        .await
+        else {
             return;
         };
         if let Err(error) = tokio::fs::write(path, markup).await {
@@ -870,9 +907,9 @@ pub fn export_stem(state: &SvgState) -> String {
         .filename
         .as_deref()
         .or_else(|| state.source.as_ref().map(|source| source.name.as_str()))
-        .unwrap_or("trace");
+        .unwrap_or("vector");
     std::path::Path::new(name).file_stem().map_or_else(
-        || "trace".to_owned(),
+        || "vector".to_owned(),
         |stem| stem.to_string_lossy().into_owned(),
     )
 }
@@ -909,7 +946,7 @@ pub fn copy() {
 /// temperature it traces best at)`: fetched from the server's static
 /// folder.
 pub const SAMPLES: [(&str, &str, &str, f32); 4] = [
-    ("Prism Icon", "prism-icon.jpg", "App icon", 0.0),
+    ("Prism Icon", "prism-icon.jpg", "App Icon", 0.0),
     ("Alpine Sunset", "alpine-sunset.jpg", "Illustration", 0.6),
     ("Neural Chip", "neural-chip.jpg", "Isometric", 0.2),
     ("Bauhaus Arch", "bauhaus-poster.png", "Geometric", 0.0),
@@ -937,7 +974,7 @@ async fn fetch_sample(file: &str) -> api::client::ApiResult<(String, (Option<u32
 
 /// Reads the traces the server kept.
 pub async fn load_history() {
-    match api::speech::history("svg", 20).await {
+    match api::speech::history("svg", 50).await {
         Ok(entries) => update(move |state| state.history = entries),
         Err(error) => log::debug!("svg history: {error}"),
     }
@@ -1095,6 +1132,14 @@ pub fn load_sample(file: &str) {
             Err(error) => update(move |state| state.error = Some(error.to_string())),
         }
     });
+}
+
+/// Where the split compare divides until the slider moves it: half way.
+pub const SPLIT_DEFAULT: f32 = 50.0;
+
+/// Moves the split compare's line to `split` percent of the way across.
+pub fn set_split(split: f32) {
+    update(move |state| state.split = split.clamp(0.0, 100.0));
 }
 
 /// Enlarges the drawing a step, within 25% to 300%, as the web's zoom does.

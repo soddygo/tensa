@@ -104,8 +104,9 @@ fn picking_an_m4a_or_wav_reference_sends_the_wav_it_decodes_to() {
         decoded.duration
     );
     assert_eq!(decoded.sample_rate, 48_000);
-    let label = format!(
-        "tensa-parity-tone.{kind} ({:.1}s)",
+    // The wizard says the clip is ready, and how long it is.
+    let ready = format!(
+        "Reference audio ready ({:.1}s)",
         decoded.duration.as_secs_f64()
     );
 
@@ -123,20 +124,20 @@ fn picking_an_m4a_or_wav_reference_sends_the_wav_it_decodes_to() {
     app.press("role:button[Speech]").unwrap();
     app.wait_for("text:Speech Studio").unwrap();
     app.press("role:button[Voice Cloning]").unwrap();
-    app.wait_for("text:Clone a new voice").unwrap();
-    app.on_pick_paths(vec![file]).unwrap();
-    app.press("role:button[Reference clip]").unwrap();
-    app.wait_for(&format!("text:{label}")).unwrap();
+    app.wait_for("text:Clone a Voice in 3 Steps").unwrap();
+    app.on_open_dialog(vec![file]).unwrap();
+    app.press("role:button[Upload Audio File]").unwrap();
+    app.wait_for(&format!("text:{ready}")).unwrap();
     app.type_text(
-        "label:Display name (e.g. Tyr Podcast Voice)",
+        "label:e.g. Tyr Podcast Voice / 播客音色",
         "Decoded Clip Voice",
     )
     .unwrap();
     app.wait_until("the voice can be saved", WAIT, |screen| {
-        screen.enabled("role:button[Save voice]").unwrap()
+        screen.enabled("role:button[Save & Use Voice]").unwrap()
     })
     .unwrap();
-    app.press("role:button[Save voice]").unwrap();
+    app.press("role:button[Save & Use Voice]").unwrap();
     wait_for_request(&mut app, "the voice saved", |request| {
         request.starts_with("POST ") && request.ends_with("/v1/audio/voices")
     });

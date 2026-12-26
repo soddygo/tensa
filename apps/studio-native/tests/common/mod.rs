@@ -21,7 +21,7 @@ use std::{
 
 use nsh_core::element::EngineContext;
 use nsh_engine::{EngineConfig, Root};
-use nsh_testing::{Headless, StubNetwork, StubResponse};
+use nsh_testing::{Headless, StubNetwork, StubResponse, StubRoute};
 use tensa_studio_native::api::{
     Streams,
     sse::{EventRx, EventSource, SseEvent, StreamRequest},
@@ -147,28 +147,72 @@ pub fn start_full(
     routes: Vec<(&str, StubResponse)>,
     scripts: Scripts,
 ) -> Headless {
+    let routes = routes
+        .into_iter()
+        .map(|(route, response)| (route.to_owned(), StubRoute::Response(response)))
+        .collect();
+    boot(messages, routes, scripts)
+}
+
+/// `start_full` with routes a handler answers, so that what a route
+/// answers may change as the test goes (a list that gains a job once the
+/// job is started).
+pub fn start_handled(routes: Vec<(&str, StubRoute)>, scripts: Scripts) -> Headless {
+    let routes = routes
+        .into_iter()
+        .map(|(route, handled)| (route.to_owned(), handled))
+        .collect();
+    boot(Vec::new(), routes, scripts)
+}
+
+/// `start_full` on `clock`: a manual one, for the timers a test moves
+/// itself (`Headless::run_for`), which the system's clock does not run
+/// here.
+pub fn start_on_clock(
+    messages: Vec<Vec<Line>>,
+    routes: Vec<(&str, StubResponse)>,
+    scripts: Scripts,
+    clock: nsh_core::time::Clock,
+) -> Headless {
+    let routes = routes
+        .into_iter()
+        .map(|(route, response)| (route.to_owned(), StubRoute::Response(response)))
+        .collect();
+    boot_on_clock(messages, routes, scripts, Some(clock))
+}
+
+/// Starts the app on `routes` answered and `scripts` streamed.
+fn boot(messages: Vec<Vec<Line>>, routes: Vec<(String, StubRoute)>, scripts: Scripts) -> Headless {
+    boot_on_clock(messages, routes, scripts, None)
+}
+
+/// [`boot`] on `clock`: the system's when none.
+fn boot_on_clock(
+    messages: Vec<Vec<Line>>,
+    mut routes: Vec<(String, StubRoute)>,
+    scripts: Scripts,
+    clock: Option<nsh_core::time::Clock>,
+) -> Headless {
     let mut status = StubResponse::default();
     status.status = 200;
     status.body = STATUS.as_bytes().to_vec();
     let mut models = StubResponse::default();
     models.status = 200;
     models.body = format!(r#"{{"models":[{MODEL}]}}"#).into_bytes();
-    let mut routes: Vec<(String, StubResponse)> = routes
-        .into_iter()
-        .map(|(route, response)| (route.to_owned(), response))
-        .collect();
-    routes.extend([
-        (
-            "GET http://127.0.0.1:8420/v1/runtime/status".to_owned(),
-            status,
-        ),
-        (
-            "GET http://127.0.0.1:8420/v1/runtime/models".to_owned(),
-            models,
-        ),
-    ]);
+    routes.extend(
+        [
+            (
+                "GET http://127.0.0.1:8420/v1/runtime/status".to_owned(),
+                status,
+            ),
+            (
+                "GET http://127.0.0.1:8420/v1/runtime/models".to_owned(),
+                models,
+            ),
+        ]
+        .map(|(route, response): (String, StubResponse)| (route, StubRoute::Response(response))),
+    );
     let network = Arc::new(StubNetwork::new(routes));
-    LAST_NETWORK.with(|slot| *slot.borrow_mut() = Some(Arc::clone(&network)));
     // A test that scripts the runtime's events replaces the default ones.
     let mut all_scripts: Vec<(&'static str, ScriptQueue)> = scripts;
     if !all_scripts
@@ -178,11 +222,34 @@ pub fn start_full(
         all_scripts.push(("/v1/runtime/events", VecDeque::from([runtime_events()])));
     }
     all_scripts.push(("/v1/messages", VecDeque::from(messages)));
-    let scripted = Scripted::new(all_scripts);
+    start_engine(network, Arc::new(Scripted::new(all_scripts)), clock)
+}
+
+/// The app started on `routes` answered, with no route of the scaffolding's
+/// own and every stream opened through `source`: for a test that cares which
+/// server a stream is asked of.
+pub fn start_streamed(
+    routes: Vec<(&str, StubRoute)>,
+    source: tensa_studio_native::api::sse::SharedEventSource,
+) -> Headless {
+    let routes: Vec<(String, StubRoute)> = routes
+        .into_iter()
+        .map(|(route, answer)| (route.to_owned(), answer))
+        .collect();
+    start_engine(Arc::new(StubNetwork::new(routes)), source, None)
+}
+
+fn start_engine(
+    network: Arc<StubNetwork>,
+    source: tensa_studio_native::api::sse::SharedEventSource,
+    clock: Option<nsh_core::time::Clock>,
+) -> Headless {
+    LAST_NETWORK.with(|slot| *slot.borrow_mut() = Some(Arc::clone(&network)));
     let mut app = Headless::start(EngineConfig {
         viewport: nsh_engine::Size::new(nsh_engine::Points(1200.0), nsh_engine::Points(800.0)),
         network: Some(network),
-        context: EngineContext::default().with(Streams(Arc::new(scripted))),
+        context: EngineContext::default().with(Streams(source)),
+        clock: clock.unwrap_or_else(nsh_core::time::Clock::system),
         ..EngineConfig::new(Root::of::<tensa_studio_native::App>())
     })
     .unwrap();
@@ -196,6 +263,17 @@ thread_local! {
     /// The network of the app started last, to read what it asked for.
     static LAST_NETWORK: std::cell::RefCell<Option<Arc<StubNetwork>>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// A route that `answer` answers, so that what it says may change as the
+/// test goes (a list that gains a session once one is started).
+pub fn handled(answer: impl Fn() -> StubResponse + Send + Sync + 'static) -> StubRoute {
+    use std::sync::Arc;
+    StubRoute::Handler(Arc::new(
+        move |_: nsh_core::platform::HttpRequest, reply: nsh_testing::StubReply| {
+            reply.send(answer());
+        },
+    ))
 }
 
 /// `METHOD URL` for every request the app started last made, in order.
@@ -253,6 +331,26 @@ pub fn last_request_body_to(app: &mut Headless, method: &str, path: &str) -> Opt
     })
 }
 
+/// The bodies of every request made with `method` to `path`, in order.
+pub fn request_bodies_to(app: &mut Headless, method: &str, path: &str) -> Vec<String> {
+    app.wait(Duration::from_millis(50)).unwrap();
+    LAST_NETWORK.with(|slot| {
+        slot.borrow().as_ref().map_or_else(Vec::new, |network| {
+            network
+                .requests()
+                .iter()
+                .filter(|request| request.method == method && request.url.contains(path))
+                .filter_map(|request| match &request.body {
+                    nsh_core::platform::HttpBody::Bytes(bytes) => {
+                        Some(String::from_utf8_lossy(bytes).into_owned())
+                    }
+                    _ => None,
+                })
+                .collect()
+        })
+    })
+}
+
 /// Waits until the app made a request `matches`, and returns them all.
 pub fn wait_for_request(
     app: &mut Headless,
@@ -269,6 +367,19 @@ pub fn wait_for_request(
             std::time::Instant::now() < deadline,
             "{what} never went out: {requests:?}"
         );
+    }
+}
+
+/// Dismisses the model notices floating over the top of the page. Their
+/// cards take a press where they are, as the web's do, for as long as they
+/// stay: what stands under one is pressed once they are gone.
+pub fn dismiss_notices(app: &mut Headless) {
+    while app
+        .screen()
+        .matches("role:button[Dismiss the notice]")
+        .unwrap()
+    {
+        app.press("role:button[Dismiss the notice]").unwrap();
     }
 }
 

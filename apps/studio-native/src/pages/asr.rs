@@ -2,7 +2,7 @@
 //! here with its meter; what was said, as said and as written, or a reference
 //! script placed on the words, with their times; the server's history.
 
-use nsh_base::{button, text_view, theme};
+use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 
 use crate::{
@@ -10,14 +10,13 @@ use crate::{
         AlignResult, DiffSegment, DualTranscript, Transcript, TranscriptMetrics, TranscriptStyle,
         WordTimestamp,
     },
-    audio::recorder::CLIP_LEVEL,
     store::asr::{self, AsrMode, AsrState},
     ui::{
-        controls::{choice, choice_field, ghost_icon_button, ghost_row_button, secondary_button},
-        form::bound_field,
+        area::{AreaStyle, area},
+        controls::{ghost_icon_button, ghost_row_button},
         icons::{IconName, Tint, icon},
         palette,
-        parts::{Tone, meter, pill, time_ago, waveform_highlighted},
+        parts::{capitalized, time_ago, waveform_highlighted},
         web,
         web::text_mono,
     },
@@ -26,10 +25,11 @@ use crate::{
 /// The page.
 pub fn asr_page() -> impl IntoElement {
     asr::load();
-    let show_history = signal(false);
     view()
         .flex_1()
         .min_h_0()
+        // The history's drawer stands over the page's right edge.
+        .relative()
         .flex_row()
         .on_file_drop(|event: &FileDropEvent| {
             if let Some(path) = event
@@ -40,7 +40,7 @@ pub fn asr_page() -> impl IntoElement {
                 asr::drop_audio(path);
             }
         })
-        .child(controls(show_history))
+        .child(controls())
         .child(
             view()
                 .flex_1()
@@ -52,6 +52,10 @@ pub fn asr_page() -> impl IntoElement {
                 .child(player_card())
                 .child(results()),
         )
+        .child(when(
+            move || asr::asr().with(|state| state.history_open),
+            history_drawer,
+        ))
 }
 
 /// The languages the model hears, as the web Studio lists them.
@@ -73,66 +77,64 @@ const LANGUAGES: [(&str, &str); 15] = [
     ("el", "Greek (el)"),
 ];
 
-fn history_toggle(show: Signal<bool>) -> impl IntoElement {
-    view().flex_shrink_0().child(
-        button()
-            .on_press(move || show.update(|show| *show = !*show))
-            .accessibility_label("History")
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .px_2p5()
-            .py_1()
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(move || {
-                if show.get() {
-                    palette::accent()
-                } else {
-                    palette::border()
-                }
+fn history_toggle() -> impl IntoElement {
+    button()
+        .on_press(asr::toggle_history)
+        .accessibility_label("History")
+        .flex_row()
+        .items_center()
+        .gap_1()
+        // The web's is squeezed in the head's row to its first word's
+        // width, and wraps its count under it.
+        .max_w(px(82.0))
+        .px_2p5()
+        .py_1()
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(palette::border())
+        .bg(palette::card())
+        .active(|s| s.bg(palette::track()))
+        .child(
+            icon()
+                .name(IconName::History)
+                .size(14.0)
+                .tint(move || Tint::from(palette::text_body())),
+        )
+        .child(
+            text(move || {
+                SharedString::from(format!(
+                    "History ({})",
+                    asr::asr().with(|state| state.history.len())
+                ))
             })
-            .style_when(
-                move || show.get(),
-                |s| s.bg(palette::accent().opacity(0.12)),
-            )
-            .style_when(move || !show.get(), |s| s.bg(palette::card()))
-            .child(
-                icon()
-                    .name(IconName::Refresh)
-                    .size(14.0)
-                    .tint(move || Tint::from(palette::text_muted())),
-            )
-            .child(
-                text(move || format!("History ({})", asr::asr().with(|state| state.history.len())))
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(palette::text_body()),
-            ),
-    )
+            .text_size(px(11.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(palette::text_body()),
+        )
 }
 
 /// The column's head: the serif title, what it does, and History.
-fn column_head(show_history: Signal<bool>) -> impl IntoElement {
+fn column_head() -> impl IntoElement {
     view()
         .flex_row()
-        .items_start()
+        .items_center()
         .justify_between()
-        .gap_2()
         .child(
             view()
                 .flex_1()
                 .min_w_0()
+                // The web's: the title on a 28-point line, its line under it
+                // wrapping in what History leaves.
                 .flex_col()
-                .gap_0p5()
                 .items_start()
-                .child(
+                .child(web::heading(
                     text("Cohere Transcribe 2")
                         .text_size(px(18.0))
+                        .line_height(px(28.0))
                         .font_family(crate::ui::parts::SERIF)
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(palette::text()),
-                )
+                ))
                 .child(
                     text("15-language ASR, CutDesk dual filler diff & 10ms alignment")
                         .text_size(px(11.0))
@@ -140,12 +142,12 @@ fn column_head(show_history: Signal<bool>) -> impl IntoElement {
                         .text_color(palette::text_muted()),
                 ),
         )
-        .child(history_toggle(show_history))
+        .child(history_toggle())
 }
 
 // --- The controls ------------------------------------------------------------
 
-fn controls(show_history: Signal<bool>) -> impl IntoElement {
+fn controls() -> impl IntoElement {
     view()
         .w(px(360.0))
         .flex_col()
@@ -156,35 +158,41 @@ fn controls(show_history: Signal<bool>) -> impl IntoElement {
         .border_r_color(palette::border_page())
         .child(
             scroll().flex_1().child(
+                // The web's: the head 12 above the mode tabs (`mb-3`), and
+                // 16 between what follows (`mt-4`).
                 view()
                     .w_full()
                     .flex_col()
-                    .gap_3()
+                    .gap_4()
                     .p_4()
-                    .child(column_head(show_history))
-                    .child(mode_switch())
-                    .child(drop_zone())
+                    .child(
+                        view()
+                            .flex_col()
+                            .gap_3()
+                            .child(column_head())
+                            .child(mode_switch()),
+                    )
+                    .child(audio_card())
+                    .child(parameters_card())
                     .child(when(
-                        move || asr::asr().with(|state| state.mode == AsrMode::Transcribe),
-                        || card("Style", view().w_full().child(style_choice())),
-                    ))
-                    .child(when(
-                        move || asr::asr().with(|state| state.mode == AsrMode::Align),
+                        move || asr::asr().with(|state| state.error.is_some()),
                         || {
-                            card(
-                                "Reference script",
-                                bound_field(
-                                    asr::asr,
-                                    "Exact words spoken",
-                                    |state: &AsrState| state.script.clone(),
-                                    |state, value| state.script = value,
-                                ),
-                            )
+                            view()
+                                .px_3()
+                                .py_2()
+                                .rounded(px(12.0))
+                                .border_1()
+                                .border_color(palette::danger().opacity(0.3))
+                                .bg(palette::danger().opacity(0.1))
+                                .child(
+                                    text(move || {
+                                        asr::asr()
+                                            .with(|state| state.error.clone().unwrap_or_default())
+                                    })
+                                    .text_xs()
+                                    .text_color(palette::danger()),
+                                )
                         },
-                    ))
-                    .child(card(
-                        "Language (15 supported)",
-                        view().w_full().child(language_choice()),
                     ))
                     // Always there, as the web's: dimmed until there is audio,
                     // and made again per mode so its name follows the mode.
@@ -193,38 +201,29 @@ fn controls(show_history: Signal<bool>) -> impl IntoElement {
                         |mode| format!("{mode:?}"),
                         |mode, _| {
                             web::big_accent_button(
-                                move || SharedString::from(mode.with(|mode| label_of(*mode))),
+                                move || {
+                                    SharedString::from(if asr::asr().with(|state| state.busy) {
+                                        "Analyzing Audio…".to_owned()
+                                    } else {
+                                        label_of(mode.get()).to_owned()
+                                    })
+                                },
                                 run_label(),
-                                || IconName::AudioLines,
+                                // The web's icon follows the mode: scissors
+                                // for the diff, sparks for a reading.
+                                move || icon_of(mode.get()),
+                                move || asr::asr().with(|state| state.busy),
                                 || {
                                     let _ = asr::transcribe();
                                 },
                                 move || {
-                                    asr::asr()
-                                        .with(|state| state.audio.is_none() || state.recording)
+                                    asr::asr().with(|state| {
+                                        state.audio.is_none() || state.busy || state.meter.recording
+                                    })
                                 },
                             )
                         },
-                    ))
-                    .child(when(
-                        move || asr::asr().with(|state| state.error.is_some()),
-                        || {
-                            text(move || {
-                                asr::asr().with(|state| state.error.clone().unwrap_or_default())
-                            })
-                            .text_xs()
-                            .text_color(palette::danger())
-                        },
-                    ))
-                    .child(when(
-                        move || asr::asr().with(|state| state.busy),
-                        || {
-                            text("Analyzing… the first request loads the model first.")
-                                .text_xs()
-                                .text_color(palette::text_muted())
-                        },
-                    ))
-                    .child(when(show_history, history)),
+                    )),
             ),
         )
 }
@@ -240,6 +239,15 @@ fn label_of(mode: AsrMode) -> &'static str {
         AsrMode::Dual => "Run Dual CutDesk Diff",
         AsrMode::Transcribe => "Transcribe Audio",
         AsrMode::Align => "Align Words (10ms)",
+    }
+}
+
+/// The run button's icon for the mode, as the web Studio's: scissors for
+/// the diff, sparks for a reading.
+fn icon_of(mode: AsrMode) -> IconName {
+    match mode {
+        AsrMode::Dual => IconName::Scissors,
+        AsrMode::Transcribe | AsrMode::Align => IconName::Sparkles,
     }
 }
 
@@ -280,90 +288,219 @@ fn mode_switch() -> impl IntoElement {
         }))
 }
 
-/// The audio to read: dropped on the page, picked here, or taken from the
-/// microphone, as the web Studio's card offers.
 fn drop_zone() -> impl IntoElement {
+    // Copy: read by every part of the dropzone.
+    let loaded = move || asr::asr().with(|state| state.audio.is_some());
     view()
         .flex_col()
         .w_full()
         .items_center()
-        .gap_2()
-        .p_4()
-        .rounded(move || theme().radius)
+        .gap_2p5()
+        .p_3p5()
+        .rounded(px(16.0))
         .bg(move || theme().card)
         .border_1()
         .border_color(move || theme().border)
+        .child(browse_button(loaded))
         .child(
-            button()
-                .on_press(asr::pick_audio)
-                .accessibility_label("Choose a file")
+            view()
                 .w_full()
-                .flex_col()
-                .items_center()
-                .gap_1()
-                .py_4()
-                .rounded(move || theme().radius)
-                .border_1()
-                .border_dashed()
-                .border_color(move || theme().input)
-                .active(|s| s.bg(move || theme().accent))
-                .child(
-                    icon()
-                        .name(IconName::Upload)
-                        .size(18.0)
-                        .tint(move || Tint::from(theme().primary)),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            text(move || {
-                                asr::asr().with(|state| {
-                                    state.audio.as_ref().map_or_else(
-                                        || "Drop audio or click to browse".to_owned(),
-                                        |audio| audio.name.clone(),
-                                    )
-                                })
-                            })
-                            .text_sm()
-                            .number_of_lines(1)
-                            .text_color(move || theme().foreground),
-                        )
-                        // The file's size beside its name, as the web's dropzone
-                        // shows a loaded file.
-                        .child(when(
-                            move || asr::asr().with(|state| state.audio.is_some()),
-                            move || {
-                                text(move || {
-                                    asr::asr().with(|state| {
-                                        state.audio.as_ref().map_or_else(String::new, |audio| {
-                                            asr::size_label(audio.bytes.len())
-                                        })
-                                    })
-                                })
-                                .text_xs()
-                                .text_color(move || theme().muted_foreground)
-                            },
-                        )),
-                )
-                .child(
-                    text("WAV, MP3, FLAC, M4A, OGG, WEBM")
-                        .text_xs()
-                        .text_color(move || theme().muted_foreground),
-                ),
+                .pt_2p5()
+                .border_t_1()
+                .border_t_color(palette::border_soft())
+                // The web's compact recorder: the time inside the Stop
+                // label, the bar and its CLIP only while it records.
+                .child(web::mic_recorder_compact(
+                    move || asr::asr().with(|state| state.meter),
+                    "Record Mic",
+                    "Stop",
+                    toggle_recording,
+                )),
         )
-        .child(when(
-            move || asr::asr().with(|state| state.audio.is_some()),
-            || ghost_row_button(IconName::Trash, "Drop the audio", asr::clear_audio),
-        ))
-        .child(recorder())
 }
 
+/// The web's dropzone, a press away from picking a file: empty, the upload
+/// mark over its words and the formats it takes; with a file, the file's
+/// mark, its name and its size.
+fn browse_button(loaded: impl Fn() -> bool + Copy + 'static) -> impl IntoElement {
+    button()
+        .on_press(asr::pick_audio)
+        .accessibility_label("Choose a file")
+        .w_full()
+        .flex_col()
+        .items_center()
+        .py_3p5()
+        .rounded(px(12.0))
+        .border_2()
+        .border_dashed()
+        .border_color(move || {
+            if loaded() {
+                palette::border()
+            } else {
+                palette::border_soft()
+            }
+        })
+        .bg(palette::inner())
+        .hover(|style| style.border_color(palette::accent().opacity(0.6)))
+        .active(|s| s.bg(palette::accent().opacity(0.1)))
+        // Empty, the web's dropzone has the upload mark over its words
+        // (`mb-1`), on a line of its own.
+        .child(when(
+            move || !loaded(),
+            || {
+                view().mb(px(4.0)).child(
+                    icon()
+                        .name(IconName::Upload)
+                        .size(20.0)
+                        .tint(move || Tint::from(palette::accent())),
+                )
+            },
+        ))
+        .child(file_line(loaded))
+        // The formats are said only while there is nothing loaded, 2 under
+        // the line (`mt-0.5`).
+        .child(when(
+            move || !loaded(),
+            || {
+                view().mt(px(2.0)).child(
+                    text("WAV, MP3, FLAC, M4A, OGG, WebM")
+                        .text_size(px(10.0))
+                        .text_color(move || theme().muted_foreground),
+                )
+            },
+        ))
+}
+
+/// The file's line: its name (the words asking for one while there is
+/// none), led by its mark and followed by its size once there is.
+fn file_line(loaded: impl Fn() -> bool + Copy + 'static) -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .child(when(loaded, move || {
+            icon()
+                .name(IconName::AudioLines)
+                .size(14.0)
+                .tint(move || Tint::from(palette::accent()))
+        }))
+        .child(
+            text(move || {
+                asr::asr().with(|state| {
+                    state.audio.as_ref().map_or_else(
+                        || "Drop audio or click to browse".to_owned(),
+                        |audio| audio.name.clone(),
+                    )
+                })
+            })
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .number_of_lines(1)
+            .text_color(move || theme().foreground),
+        )
+        // The file's size beside its name, as the web's dropzone shows a
+        // loaded file.
+        .child(when(loaded, move || {
+            text(move || {
+                asr::asr().with(|state| {
+                    state
+                        .audio
+                        .as_ref()
+                        .map_or_else(String::new, |audio| asr::size_label(audio.bytes.len()))
+                })
+            })
+            .text_size(px(10.0))
+            .font_family(crate::ui::parts::MONO)
+            .text_color(move || theme().muted_foreground)
+        }))
+}
+
+/// Starts or stops the microphone.
+fn toggle_recording() {
+    if asr::asr().with(|state| state.meter.recording) {
+        asr::stop_recording();
+    } else {
+        asr::start_recording();
+    }
+}
+
+/// The audio card: the dropzone, and the recorder under it, as the web's.
+fn audio_card() -> impl IntoElement {
+    drop_zone()
+}
+
+/// The parameters card, as the web's: the language, then what the mode
+/// asks for. In the browser a `<span>` that is not a block stands on a line
+/// of the card's own 16-point text, 24 tall, its words 6 under its top: the
+/// select and the script follow that line; the style's name is a block of
+/// its own, with no line round it.
+fn parameters_card() -> impl IntoElement {
+    view()
+        .flex_col()
+        .items_start()
+        .w_full()
+        .p_3p5()
+        .rounded(px(16.0))
+        .bg(move || theme().card)
+        .border_1()
+        .border_color(move || theme().border)
+        .child(view().w_full().mt(px(6.0)).child(web::form_label(
+            "Language (15 supported)",
+            palette::text_body,
+        )))
+        .child(view().w_full().mt(px(1.5)).child(language_choice()))
+        .child(when(
+            move || asr::asr().with(|state| state.mode == AsrMode::Transcribe),
+            || {
+                // The web's `space-y-1.5` after the card's 12.
+                view()
+                    .w_full()
+                    .mt(px(12.0))
+                    .flex_col()
+                    .items_start()
+                    .gap_1p5()
+                    .child(web::form_label("Transcript Style", palette::text_body))
+                    .child(style_choice())
+            },
+        ))
+        .child(when(
+            move || asr::asr().with(|state| state.mode == AsrMode::Align),
+            || {
+                view()
+                    .w_full()
+                    .mt(px(12.0))
+                    .flex_col()
+                    .items_start()
+                    // As the web's: the name over the field, and its hint only
+                    // as the placeholder the typed text replaces.
+                    .child(view().w_full().mt(px(6.0)).child(web::form_label(
+                        "Reference Script (Decoder-Free 10ms Alignment)",
+                        palette::text_body,
+                    )))
+                    // A bare `<textarea>` leaves 6 under its line.
+                    .child(
+                        view().w_full().mt(px(1.5)).mb(px(6.0)).child(
+                            area(
+                                asr::asr,
+                                "Paste the exact spoken transcript to align every word at 10ms \
+                                 resolution…",
+                                AreaStyle::CREAM_RELAXED,
+                                5,
+                                |state: &AsrState| state.script.clone(),
+                                |state, value| state.script = value,
+                            )
+                            .label("Reference Script (Decoder-Free 10ms Alignment)"),
+                        ),
+                    )
+            },
+        ))
+}
+
+/// A field under its name: the web's `<label class="block space-y-1">`,
 /// The language heard, among the web Studio's fifteen.
 fn language_choice() -> impl IntoElement {
-    choice(
+    // The web's: `w-full rounded-lg bg-[#FAF9F5] px-2.5 py-2 text-xs`.
+    web::choice_in(
         move || {
             let code = asr::asr().with(|state| state.language.trim().to_owned());
             Some(SharedString::from(
@@ -383,184 +520,125 @@ fn language_choice() -> impl IntoElement {
             let code = picked.to_string();
             asr::asr().update(move |state| state.language = code);
         },
+        web::Dress::new(web::Room::Tall, web::Fill::Cream),
     )
 }
-
-// --- The controls ------------------------------------------------------------
 
 fn style_choice() -> impl IntoElement {
-    choice_field(
-        "Style",
-        move || {
-            Some(SharedString::from(
-                asr::asr().with(|state| state.style.label()),
-            ))
-        },
-        TranscriptStyle::ALL
-            .iter()
-            .map(|style| {
-                (
-                    SharedString::from(style.label()),
-                    SharedString::from(style.label()),
+    view()
+        // The web's two-column grid: the chips share the card's width, so
+        // `Verbatim` has room for its last letter.
+        .w_full()
+        .flex_row()
+        .gap_1p5()
+        .children(TranscriptStyle::ALL.into_iter().map(|style| {
+            let on = move || asr::asr().with(|state| state.style) == style;
+            button()
+                .on_press(move || asr::asr().update(move |state| state.style = style))
+                .accessibility_label(style.label())
+                .flex_1()
+                .px_2p5()
+                .py_1p5()
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(move || {
+                    if on() {
+                        palette::accent()
+                    } else {
+                        palette::border()
+                    }
+                })
+                .style_when(on, |style| style.bg(palette::accent().opacity(0.12)))
+                .child(
+                    text(capitalized(style.label()))
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_center()
+                        .text_color(move || {
+                            if on() {
+                                palette::accent_deep()
+                            } else {
+                                palette::text_muted()
+                            }
+                        }),
                 )
-            })
-            .collect(),
-        "Style",
-        |picked: &SharedString| {
-            if let Some(style) = TranscriptStyle::ALL
-                .into_iter()
-                .find(|style| style.label() == picked.as_str())
-            {
-                asr::asr().update(move |state| state.style = style);
-            }
-        },
-    )
+        }))
 }
 
-/// The microphone: a button to record or stop, the time, the meter while it
-/// records and the last recording's shape after.
-fn recorder() -> impl IntoElement {
-    let recording = move || asr::asr().with(|state| state.recording);
+/// The web Studio's drawer of kept transcriptions: over the page's right
+/// edge, the page's whole height and 320 wide, with its name, a way to read
+/// the list again and a way to shut it. A press on an entry loads it back,
+/// and the bin beside it drops it; empty, it says so.
+fn history_drawer() -> impl IntoElement {
+    let count = move || {
+        format!(
+            "ASR History ({})",
+            asr::asr().with(|state| state.history.len())
+        )
+    };
     view()
+        .absolute()
+        .top(px(0.0))
+        .bottom(px(0.0))
+        .right(px(0.0))
+        .w(px(320.0))
         .flex_col()
-        .gap_2()
+        .bg(palette::drawer())
+        .border_l_1()
+        .border_l_color(palette::border())
+        .shadow_2xl()
         .child(
             view()
                 .flex_row()
                 .items_center()
-                .gap_3()
+                .justify_between()
+                .px_4()
+                .py_3()
+                .border_b_1()
+                .border_b_color(palette::border_page())
                 .child(
-                    button()
-                        .on_press(move || {
-                            if recording() {
-                                asr::stop_recording();
-                            } else {
-                                asr::start_recording();
-                            }
-                        })
-                        .accessibility_label(move || {
-                            SharedString::from(if recording() {
-                                "Stop recording"
-                            } else {
-                                "Record"
-                            })
-                        })
+                    text(count)
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::text()),
+                )
+                .child(
+                    view()
                         .flex_row()
                         .items_center()
-                        .self_start()
-                        .h(px(32.0))
-                        .px_2p5()
-                        .gap_1p5()
-                        .rounded(px(8.0))
-                        .border_1()
-                        .border_color(move || {
-                            if recording() {
-                                palette::danger().opacity(0.35)
-                            } else {
-                                palette::border()
-                            }
-                        })
-                        .style_when(recording, |s| s.bg(palette::danger().opacity(0.1)))
-                        .style_when(move || !recording(), |s| s.bg(palette::card()))
-                        .active(|s| s.opacity(0.7))
-                        .child(
-                            icon()
-                                .name(move || {
-                                    if recording() {
-                                        IconName::Square
-                                    } else {
-                                        IconName::Mic
-                                    }
-                                })
-                                .size(14.0)
-                                .tint(move || {
-                                    Tint::from(if recording() {
-                                        palette::danger()
-                                    } else {
-                                        palette::text_body()
-                                    })
-                                }),
-                        )
-                        .child(
-                            text(move || if recording() { "Stop" } else { "Record Mic" })
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(move || {
-                                    if recording() {
-                                        palette::danger()
-                                    } else {
-                                        palette::text()
-                                    }
-                                }),
-                        ),
-                )
-                .child(when(recording, move || {
-                    text(move || {
-                        asr::asr().with(|state| {
-                            format!(
-                                "{}.{:01} s",
-                                state.elapsed_ms / 1000,
-                                (state.elapsed_ms % 1000) / 100
-                            )
-                        })
-                    })
-                    .text_size(px(11.0))
-                    .font_family(crate::ui::parts::MONO)
-                    .tabular_nums()
-                    .text_color(palette::text_muted())
-                })),
+                        .gap_1()
+                        .child(ghost_icon_button(
+                            IconName::Refresh,
+                            "Refresh the history",
+                            asr::refresh_history,
+                        ))
+                        .child(ghost_icon_button(
+                            IconName::XClose,
+                            "Close the history",
+                            asr::toggle_history,
+                        )),
+                ),
         )
-        // The live waveform, only while something is being recorded.
-        .child(when(
-            move || recording() || !asr::asr().with(|state| state.waveform.is_empty()),
-            live_waveform,
-        ))
+        .child(history_list())
 }
 
-/// The microphone's live waveform, the last bar following how loud it is.
-fn live_waveform() -> impl IntoElement {
-    view()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .child(meter(px(256.0), px(36.0), move || {
-            asr::asr().with(|state| {
-                let mut bars = state.waveform.clone();
-                if state.recording && !bars.is_empty() {
-                    let last = bars.len() - 1;
-                    bars[last] = state.level;
-                }
-                bars
-            })
-        }))
-        // The web's CLIP: the take got too loud.
-        .child(when(
-            move || asr::asr().with(|state| state.peak >= CLIP_LEVEL),
-            || {
-                text("CLIP")
-                    .text_size(px(10.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(palette::danger)
-            },
-        ))
-}
-
-/// The server's history of transcriptions, to load back or delete, with
-/// the web Studio's Refresh; empty, it says so.
-fn history() -> impl IntoElement {
-    card(
-        "History",
+/// The drawer's list: each kept transcription as the web Studio's card, in
+/// a column that scrolls; empty, the web's word that nothing is kept.
+fn history_list() -> impl IntoElement {
+    scroll().flex_1().min_h_0().child(
         view()
             .flex_col()
-            .gap_1()
+            .gap_2()
             .w_full()
-            .child(secondary_button("Refresh", asr::refresh_history))
+            .p_3()
             .child(when(
                 move || asr::asr().with(|state| state.history.is_empty()),
                 || {
                     text("No saved transcriptions yet.")
                         .text_xs()
-                        .text_color(move || theme().muted_foreground)
+                        .text_center()
+                        .py_8()
+                        .text_color(palette::text_subtle())
                 },
             ))
             .child(each(
@@ -579,93 +657,167 @@ fn history() -> impl IntoElement {
     )
 }
 
+/// One entry of the history as the web Studio's drawer shows it: what kind
+/// it is, its title, the start of what was said, what it cost and when; a
+/// press loads it, and the bin beside it drops it.
 fn history_row(id: ReadSignal<String>) -> impl IntoElement {
-    let entry = move || {
-        asr::asr().with(|state| {
-            state
-                .history
-                .iter()
-                .find(|entry| entry.id == id.get())
-                .cloned()
-        })
-    };
     view()
         .flex_row()
-        .items_center()
+        .items_start()
         .gap_1()
-        .child(
-            button()
-                .on_press(move || asr::load_history_item(&id.get_untracked()))
-                .accessibility_label(move || {
-                    SharedString::from(entry().map_or_default(|entry| entry.title))
-                })
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .flex_1()
-                .px_1()
-                .py_1()
-                .rounded(move || theme().radius)
-                .active(|s| s.bg(move || theme().accent))
-                .child(
-                    text(move || entry().map_or_default(|entry| entry.title))
-                        .text_xs()
-                        .number_of_lines(1)
-                        .flex_1()
-                        .text_color(move || theme().foreground),
-                )
-                .child(
-                    text(move || entry().map_or_default(|entry| time_ago(entry.created_at_unix_s)))
-                        .text_xs()
-                        .text_color(move || theme().muted_foreground),
-                ),
-        )
+        .p_2p5()
+        .rounded(px(12.0))
+        .border_1()
+        .border_color(palette::border())
+        .bg(palette::inner())
+        .child(history_entry_button(&id.get_untracked()))
         .child(ghost_row_button(
             IconName::Trash,
-            "Delete the entry",
+            "Delete entry",
             move || {
                 asr::delete_history_item(&id.get_untracked());
             },
         ))
 }
 
+/// What a history entry says of itself, as the web Studio reads it: its
+/// kind (else `asr`), the start of what was said (else its title), and the
+/// realtime factor it cost, when it noted one.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct HistoryFacts {
+    /// The title.
+    title: String,
+    /// `dual`, `transcribe`, `align`, else `ASR`.
+    kind: String,
+    /// The start of what was said.
+    preview: String,
+    /// The realtime factor, when noted.
+    realtime_factor: Option<f64>,
+    /// When it was made, in Unix seconds.
+    created_at_unix_s: u64,
+}
+
+impl HistoryFacts {
+    /// Read off the entry with this `id`, as far as the history has it.
+    fn of(id: &str) -> Self {
+        let Some(entry) =
+            asr::asr().with(|state| state.history.iter().find(|entry| entry.id == id).cloned())
+        else {
+            return Self::default();
+        };
+        let noted = |name: &str| {
+            entry
+                .metadata
+                .get(name)
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        };
+        Self {
+            kind: noted("kind")
+                .unwrap_or_else(|| "asr".to_owned())
+                .to_uppercase(),
+            preview: noted("preview").unwrap_or_else(|| entry.title.clone()),
+            realtime_factor: entry
+                .metadata
+                .get("realtimeFactor")
+                .and_then(serde_json::Value::as_f64),
+            created_at_unix_s: entry.created_at_unix_s,
+            title: entry.title,
+        }
+    }
+}
+
+/// The entry's own button, saying what the entry says of itself (read once:
+/// an entry does not change while it is listed); pressed, the entry is
+/// loaded back.
+fn history_entry_button(id: &str) -> impl IntoElement {
+    let HistoryFacts {
+        title,
+        kind,
+        preview,
+        realtime_factor,
+        created_at_unix_s,
+    } = HistoryFacts::of(id);
+    let accessibility = SharedString::from(title.clone());
+    let kind = SharedString::from(kind);
+    let title = SharedString::from(title);
+    let preview = SharedString::from(preview);
+    let cost = realtime_factor.map(|rtf| SharedString::from(format!("{rtf:.1}× RT")));
+    let ago = SharedString::from(time_ago(created_at_unix_s));
+    let id = id.to_owned();
+    button()
+        .on_press(move || asr::load_history_item(&id))
+        .accessibility_label(accessibility)
+        .flex_col()
+        .items_start()
+        .gap_1()
+        .flex_1()
+        .min_w_0()
+        .rounded(move || theme().radius)
+        .active(|s| s.bg(palette::track()))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .w_full()
+                .child(
+                    view()
+                        .rounded(px(4.0))
+                        .bg(palette::accent().opacity(0.15))
+                        .px_1p5()
+                        .py_0p5()
+                        .child(text_mono(kind, 10.0, palette::accent_deep)),
+                )
+                .child(
+                    text(title)
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .number_of_lines(1)
+                        .min_w_0()
+                        .text_color(palette::text()),
+                ),
+        )
+        .child(
+            text(preview)
+                .text_size(px(11.0))
+                .number_of_lines(2)
+                .text_color(palette::text_body()),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .children(cost.map(|cost| text_mono(cost, 10.0, palette::text_muted)))
+                .child(text_mono(ago, 10.0, palette::text_muted)),
+        )
+}
+
 // --- The results -------------------------------------------------------------
 
 fn player_card() -> impl IntoElement {
     let has_audio = move || asr::asr().with(|state| state.audio.is_some());
-    let peaks = move || {
-        asr::asr().with(|state| {
-            let mut bars = state.waveform.clone();
-            if state.recording && !bars.is_empty() {
-                let last = bars.len() - 1;
-                bars[last] = state.level;
-            }
-            bars
-        })
-    };
+    let peaks = move || asr::asr().with(|state| state.waveform.clone());
     let (spans, audio_seconds) = filler_overlays();
     view()
         .flex_col()
         .w_full()
-        .gap_3()
-        .p_4()
-        .rounded(px(16.0))
+        // The web's player: `p-3.5`, and its row of controls 4 under the
+        // wave (`pt-1`, nothing between).
+        .gap(px(4.0))
+        .p_3p5()
+        .rounded(px(12.0))
         .bg(palette::card())
         .border_1()
         .border_color(palette::border())
         .child(waveform_highlighted(
-            84.0,
+            88.0,
             peaks,
             move || crate::ui::playback::fraction_of(asr::PLAYER_ID),
-            |fraction: f32| {
-                let duration = crate::audio::playback::view()
-                    .duration_ms
-                    .get()
-                    .unwrap_or(0.0);
-                if duration > 0.0 {
-                    asr::play_from(f64::from(fraction) * duration / 1000.0);
-                }
-            },
+            // The web's waveform: a press moves the playhead, and plays on
+            // only if the audio played.
+            asr::seek,
             spans,
             audio_seconds,
         ))
@@ -682,7 +834,12 @@ fn player_card() -> impl IntoElement {
                     move || !has_audio(),
                 ))
                 .child(text_mono(
-                    move || SharedString::from(crate::ui::playback::timecode_of(asr::PLAYER_ID)),
+                    move || {
+                        SharedString::from(crate::ui::playback::timecode_known(
+                            asr::PLAYER_ID,
+                            asr::audio_length_ms(),
+                        ))
+                    },
                     12.0,
                     palette::text_muted,
                 ))
@@ -730,13 +887,13 @@ fn play_button(has_audio: impl Fn() -> bool + 'static) -> impl IntoElement {
                     }
                 })
                 .size(14.0)
-                .tint(move || Tint::from(palette::segment())),
+                .tint(move || Tint::from(palette::on_accent())),
         )
         .child(
             text(move || SharedString::from(word()))
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(palette::segment),
+                .text_color(palette::on_accent),
         )
 }
 
@@ -817,147 +974,337 @@ fn filler_badge() -> impl IntoElement {
     )
 }
 
+/// What the results show of the page's state, and only that: the mode, and
+/// each mode's result. Equal from one change of the page's state to the
+/// next (a meter's tick while recording, a word clicked), the results are
+/// not made again; and the picked file's bytes are never copied for them.
+#[derive(Debug, Clone, PartialEq)]
+struct ShownResults {
+    /// The mode, which says which result shows.
+    mode: AsrMode,
+    /// The dual read, when one was had.
+    dual: Option<DualTranscript>,
+    /// The one-way read, when one was had.
+    transcript: Option<Transcript>,
+    /// The placed script, when one was had.
+    align: Option<AlignResult>,
+}
+
+impl ShownResults {
+    /// The page's state as the results read it.
+    fn of(state: &AsrState) -> Self {
+        Self {
+            mode: state.mode,
+            dual: state.dual_result.clone(),
+            transcript: state.transcript.clone(),
+            align: state.align_result.clone(),
+        }
+    }
+
+    /// Whether the mode has a result to show.
+    fn has_result(&self) -> bool {
+        self.each(|_| (), |_| (), |_| ()).is_some()
+    }
+
+    /// What the mode's result cost.
+    fn metrics(&self) -> TranscriptMetrics {
+        self.each(
+            |dual| dual.metrics,
+            |transcript| transcript.metrics,
+            |align| align.metrics,
+        )
+        .flatten()
+        .unwrap_or_default()
+    }
+
+    /// How many words the mode's result has.
+    fn words_len(&self) -> usize {
+        self.each(
+            |dual| dual.words.len(),
+            |transcript| transcript.words.len(),
+            |align| align.words.len(),
+        )
+        .unwrap_or(0)
+    }
+
+    /// What the mode's result says under `read`; `None` without one. The
+    /// mode chooses which result shows, as the web Studio's does: a dual
+    /// read had before stays had, but is not shown once the mode is
+    /// Transcribe.
+    fn each<T>(
+        &self,
+        dual: impl FnOnce(&DualTranscript) -> T,
+        transcript: impl FnOnce(&Transcript) -> T,
+        align: impl FnOnce(&AlignResult) -> T,
+    ) -> Option<T> {
+        match self.mode {
+            AsrMode::Dual => self.dual.as_ref().map(dual),
+            AsrMode::Transcribe => self.transcript.as_ref().map(transcript),
+            AsrMode::Align => self.align.as_ref().map(align),
+        }
+    }
+}
+
+/// The workspace: the result the mode shows under its export bar, or, until
+/// there is one, what the page is for.
 fn results() -> impl IntoElement {
+    let shown = computed(move || asr::asr().with(ShownResults::of));
     scroll().flex_1().child(dynamic(move || {
-        let state = asr::asr().get();
-        // The mode chooses what is shown, as the web Studio's does: a dual
-        // read had before stays had, but is not shown once the mode is
-        // Transcribe.
-        match state.mode {
-            AsrMode::Dual => {
-                if let Some(dual) = state.dual_shown() {
-                    return dual_result(dual).into_element();
-                }
-            }
-            AsrMode::Transcribe => {
-                if let Some(transcript) = state.transcript_shown() {
-                    return single_result(transcript).into_element();
-                }
-            }
-            AsrMode::Align => {
-                if let Some(align) = state.align_shown() {
-                    return align_result(align).into_element();
-                }
-            }
+        let results = shown.get();
+        let export = export_bar(
+            results.metrics(),
+            results.words_len() > 0,
+            results.has_result(),
+        );
+        let (has_result, shown): (bool, AnyElement) = match results.mode {
+            AsrMode::Dual => match results.dual {
+                Some(dual) => (true, dual_result(&dual).into_element()),
+                None => (false, view().into_element()),
+            },
+            AsrMode::Transcribe => match results.transcript {
+                Some(transcript) => (true, single_result(&transcript).into_element()),
+                None => (false, view().into_element()),
+            },
+            AsrMode::Align => match results.align {
+                Some(align) => (true, align_result(&align).into_element()),
+                None => (false, view().into_element()),
+            },
+        };
+        if !has_result {
+            return no_result().into_element();
         }
         view()
             .w_full()
             .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_2()
-            .py(px(48.0))
-            .rounded(move || theme().radius)
-            .border_1()
-            .border_color(move || theme().border)
-            .child(
-                icon()
-                    .name(IconName::Mic)
-                    .size(28.0)
-                    .tint(move || Tint::from(theme().primary)),
-            )
-            .child(
-                text("Ready to Transcribe & Align")
-                    .text_size(px(20.0))
-                    .font_family(crate::ui::parts::SERIF)
-                    .text_color(move || theme().foreground),
-            )
-            .child(
-                text(
-                    "Drop an audio file or record directly from your microphone on the left. \
-                     Click any word or filler span in the result to jump straight to that \
-                     timestamp on the waveform.",
-                )
-                .text_xs()
-                .text_center()
-                .px(px(120.0))
-                .text_color(move || theme().muted_foreground),
-            )
+            .gap_4()
+            .child(export)
+            .child(shown)
             .into_element()
     }))
 }
 
+/// The web's empty workspace: what the page is for, until there is a result.
+fn no_result() -> impl IntoElement {
+    view()
+        .w_full()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .py(px(64.0))
+        .rounded(px(16.0))
+        .border_1()
+        .border_dashed()
+        .border_color(palette::border_soft())
+        .bg(palette::card().opacity(0.5))
+        // The web's: the mark with `mb-3`, the name, then its words at
+        // `mt-1`.
+        .child(
+            view().mb(px(12.0)).child(
+                icon()
+                    .name(IconName::Mic)
+                    .size(40.0)
+                    .tint(move || Tint::from(palette::accent().opacity(0.6))),
+            ),
+        )
+        .child(
+            text("Ready to Transcribe & Align")
+                .text_size(px(20.0))
+                .line_height(px(28.0))
+                .font_family(crate::ui::parts::SERIF)
+                .text_color(move || theme().foreground),
+        )
+        .child(
+            text(
+                "Drop an audio file or record directly from your microphone on the left. Click \
+                 any word or filler span in the result to jump straight to that timestamp on the \
+                 waveform.",
+            )
+            .mt(px(4.0))
+            .text_xs()
+            .text_center()
+            // `max-w-md`.
+            .max_w(px(448.0))
+            .text_color(move || theme().muted_foreground),
+        )
+}
+
+/// The web's telemetry and export bar: what the read cost, and the ways
+/// out — Copy, TXT, SRT, VTT (the last two only with words) and JSON.
+fn export_bar(metrics: TranscriptMetrics, has_words: bool, has_result: bool) -> impl IntoElement {
+    view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .w_full()
+        .px_4()
+        .py_2p5()
+        .rounded(px(12.0))
+        .border_1()
+        .border_color(palette::border())
+        .bg(palette::card())
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .children(
+                    metrics
+                        .telemetry()
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, part)| {
+                            if index == 0 && metrics.realtime_factor.is_some() {
+                                view()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded(px(6.0))
+                                    .bg(palette::accent().opacity(0.15))
+                                    .child(
+                                        text(part)
+                                            .text_size(px(11.0))
+                                            .font_family(crate::ui::parts::MONO)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(palette::accent_deep()),
+                                    )
+                                    .into_element()
+                            } else {
+                                text_mono(
+                                    move || SharedString::from(part.clone()),
+                                    11.0,
+                                    palette::text_body,
+                                )
+                                .into_element()
+                            }
+                        }),
+                ),
+        )
+        .child(export_buttons(has_words, has_result))
+}
+
+/// The result's ways out, as the web Studio's row of compact buttons: the
+/// copy, saying `Copied` with a tick for a moment once it copied, then the
+/// transcript and its three forms.
+fn export_buttons(has_words: bool, has_result: bool) -> impl IntoElement {
+    view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_1p5()
+        .child(web::shaped_button_as(
+            web::Shape::Compact,
+            web::Look::Plain,
+            move || {
+                SharedString::from(if asr::asr().with(|state| state.copied) {
+                    "Copied"
+                } else {
+                    "Copy"
+                })
+            },
+            "Copy",
+            move || {
+                Some(if asr::asr().with(|state| state.copied) {
+                    IconName::Check
+                } else {
+                    IconName::Copy
+                })
+            },
+            || false,
+            move || !has_result,
+            asr::copy_result,
+        ))
+        .child(web::compact_button(
+            web::Look::Plain,
+            "TXT",
+            Some(IconName::Download),
+            move || !has_result,
+            asr::save_transcript,
+        ))
+        .child(web::compact_button(
+            web::Look::Plain,
+            "SRT",
+            Some(IconName::Download),
+            move || !has_words,
+            || asr::save_subtitles(false),
+        ))
+        .child(web::compact_button(
+            web::Look::Plain,
+            "VTT",
+            Some(IconName::Download),
+            move || !has_words,
+            || asr::save_subtitles(true),
+        ))
+        .child(web::compact_button(
+            web::Look::Plain,
+            "JSON",
+            Some(IconName::Download),
+            move || !has_result,
+            asr::save_json,
+        ))
+}
+
+/// The web's result of a one-way read: what was said, and its words with
+/// their times, each a press to play from where it was said.
 fn single_result(transcript: &Transcript) -> impl IntoElement {
-    let duration = transcript.duration;
-    let count = transcript.words.len();
     let words_list = transcript.words.clone();
-    card(
-        "Transcript",
-        view()
-            .flex_col()
-            .gap_3()
-            .w_full()
-            .child(selectable(&transcript.text))
-            .child(metrics_line(transcript.metrics, duration, count))
-            .child(when(!words_list.is_empty(), move || {
-                words(words_list.clone())
-            })),
-    )
+    view()
+        .flex_col()
+        .gap_4()
+        .w_full()
+        .child(card("Transcript", selectable(&transcript.text)))
+        .child(when(!words_list.is_empty(), move || {
+            words_card(words_list.clone())
+        }))
 }
 
 fn dual_result(dual: &DualTranscript) -> impl IntoElement {
     let fillers: Vec<crate::api::speech::FillerSpan> = dual.fillers.clone();
-    let warning = dual.alignment_warning.clone();
-    let words_list = dual.words.clone();
-    let verbatim = dual.verbatim.clone();
-    let clean = dual.clean.clone();
-    let duration = dual.metrics.and_then(|metrics| metrics.audio_duration_s);
-    let count = dual.words.len();
     let diff = dual.diff.clone();
     let diff_words = dual.words.clone();
-    card(
-        "As said and as written",
-        view()
-            .flex_col()
-            .gap_3()
-            .w_full()
-            .child(
-                view()
-                    .flex_row()
-                    .gap_2()
-                    .items_start()
-                    .child(pill(move || "as said".to_owned(), || Tone::Neutral))
-                    .child(selectable(&verbatim)),
-            )
-            .child(
-                view()
-                    .flex_row()
-                    .gap_2()
-                    .items_start()
-                    .child(pill(move || "as written".to_owned(), || Tone::Accent))
-                    .child(selectable(&clean)),
-            )
-            .child(metrics_line(dual.metrics, duration, count))
-            .child(interactive_diff(&diff, &diff_words))
-            .child(filler_spans(&fillers))
-            .child(when(warning.is_some(), move || {
-                text(warning.clone().unwrap_or_default())
-                    .text_xs()
-                    .text_color(move || theme().destructive)
-            }))
-            .child(when(!words_list.is_empty(), move || {
-                words(words_list.clone())
-            })),
-    )
+    let clean = dual.clean.clone();
+    view()
+        .flex_col()
+        .gap_4()
+        .w_full()
+        .child(card("", interactive_diff(&diff, &diff_words)))
+        .child(
+            view()
+                .flex_row()
+                .items_start()
+                .gap_4()
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w_0()
+                        .child(card("Clean Transcript", selectable(&clean))),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w_0()
+                        .child(card("", filler_spans(&fillers))),
+                ),
+        )
 }
 
-/// The web Studio's `Detected CutDesk Filler Spans`: the filler words the
-/// clean read leaves out, each with where it was said — pressed, the audio
-/// jumps there — or the word that none was found.
+/// The web Studio's `Detected CutDesk Filler Spans`: its title and count,
+/// then the filler words the clean read leaves out, each with where it was
+/// said — pressed, the audio plays from there — or the word that none was
+/// found.
 fn filler_spans(fillers: &[crate::api::speech::FillerSpan]) -> impl IntoElement {
     let count = fillers.len();
     view()
         .flex_col()
         .gap_2()
         .w_full()
-        .pt_2()
-        .border_t_1()
-        .border_t_color(palette::border())
         .child(
             view()
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .w_full()
                 .child(
                     text("Detected CutDesk Filler Spans")
                         .text_xs()
@@ -1043,11 +1390,8 @@ fn interactive_diff(diff: &[DiffSegment], words: &[WordTimestamp]) -> impl IntoE
     let segments: Vec<DiffWord> = diff_words(diff, words);
     view()
         .flex_col()
-        .gap_2()
+        .gap_2p5()
         .w_full()
-        .pt_2()
-        .border_t_1()
-        .border_t_color(palette::border())
         .child(
             view()
                 .flex_row()
@@ -1055,6 +1399,7 @@ fn interactive_diff(diff: &[DiffSegment], words: &[WordTimestamp]) -> impl IntoE
                 .items_center()
                 .justify_between()
                 .gap_2()
+                .w_full()
                 .child(
                     text("Verbatim vs Clean Interactive Diff (click any word to seek)")
                         .text_xs()
@@ -1170,7 +1515,7 @@ fn diff_word_chip(index: usize, word: DiffWord) -> impl IntoElement {
             text(word)
                 .text_sm()
                 .when(removed, Styled::line_through)
-                .text_color(move || if tinted() { palette::segment() } else { ink }),
+                .text_color(move || if tinted() { palette::on_accent() } else { ink }),
         )
         .into_element()
 }
@@ -1197,36 +1542,48 @@ fn legend_chip(
 }
 
 fn align_result(align: &AlignResult) -> impl IntoElement {
-    let warning = align.alignment_warning.clone();
-    let unaligned = align.unaligned_words.clone();
     let words_list = align.words.clone();
-    let duration = align.metrics.and_then(|metrics| metrics.audio_duration_s);
-    let count = align.words.len();
-    card(
-        "Script placed",
-        view()
-            .flex_col()
-            .gap_3()
-            .w_full()
-            .child(selectable(&align.text))
-            .child(metrics_line(align.metrics, duration, count))
-            .child(when(!unaligned.is_empty(), move || {
-                text(format!("Not placed: {}", unaligned.join(", ")))
-                    .text_xs()
-                    .text_color(move || theme().muted_foreground)
-            }))
-            .child(when(warning.is_some(), move || {
-                text(warning.clone().unwrap_or_default())
-                    .text_xs()
-                    .text_color(move || theme().destructive)
-            }))
-            .child(when(!words_list.is_empty(), move || {
-                words(words_list.clone())
-            })),
-    )
+    view()
+        .flex_col()
+        .gap_4()
+        .w_full()
+        .child(card("Aligned Script", selectable(&align.text)))
+        .child(when(!words_list.is_empty(), move || {
+            words_card(words_list.clone())
+        }))
 }
 
+/// A card of the page: `title` over `body` (no title when it is empty).
 fn card(title: &'static str, body: impl IntoElement) -> impl IntoElement {
+    view()
+        .flex_col()
+        .gap_2()
+        .p_4()
+        .w_full()
+        .rounded(px(16.0))
+        .bg(move || theme().card)
+        .border_1()
+        .border_color(move || theme().border)
+        .items_start()
+        .child(when(
+            move || !title.is_empty(),
+            move || {
+                text(title)
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(move || theme().foreground)
+            },
+        ))
+        .child(body)
+}
+
+/// The server's history drawer's card: `title` over `body`, with `actions`
+/// at the title's right.
+fn titled_card_as(
+    title: impl Fn() -> String + 'static,
+    actions: Option<AnyElement>,
+    body: impl IntoElement,
+) -> impl IntoElement {
     view()
         .flex_col()
         .gap_2()
@@ -1244,81 +1601,25 @@ fn card(title: &'static str, body: impl IntoElement) -> impl IntoElement {
                 .justify_between()
                 .w_full()
                 .child(
-                    text(title)
+                    text(move || SharedString::from(title()))
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(move || theme().foreground),
                 )
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .child(when(
-                            move || asr::asr().with(|state| state.copied),
-                            || pill("copied", || Tone::Accent),
-                        ))
-                        .child(when(
-                            move || asr::asr().with(|state| state.audio.is_some()),
-                            || {
-                                ghost_icon_button(IconName::Play, "Play the audio", || {
-                                    asr::play_from(0.0);
-                                })
-                            },
-                        ))
-                        .child(when(
-                            move || asr::asr().with(AsrState::has_result),
-                            || {
-                                web::border_button(
-                                    "Copy",
-                                    Some(IconName::Copy),
-                                    asr::copy_result,
-                                    || false,
-                                )
-                            },
-                        ))
-                        .child(when(
-                            move || asr::asr().with(|state| !asr::active_words(state).is_empty()),
-                            || {
-                                web::border_button(
-                                    "SRT",
-                                    Some(IconName::Download),
-                                    || asr::save_subtitles(false),
-                                    || false,
-                                )
-                            },
-                        ))
-                        .child(when(
-                            move || asr::asr().with(|state| !asr::active_words(state).is_empty()),
-                            || {
-                                web::border_button(
-                                    "VTT",
-                                    Some(IconName::Download),
-                                    || asr::save_subtitles(true),
-                                    || false,
-                                )
-                            },
-                        ))
-                        .child(when(
-                            move || asr::asr().with(AsrState::has_result),
-                            || web::border_button("TXT", None, asr::save_transcript, || false),
-                        ))
-                        .child(when(
-                            move || asr::asr().with(AsrState::has_result),
-                            || web::border_button("JSON", None, asr::save_json, || false),
-                        )),
-                ),
+                .children(actions),
         )
         .child(body)
 }
 
-/// The words as they can be selected and copied.
+/// The words as they were said (their marks are only characters), as they
+/// can be selected and copied; `(empty)` when nothing was, as the web's.
 fn selectable(text_value: &str) -> impl IntoElement {
-    let text_value = text_value.to_owned();
-    text_view()
-        .markdown(move || Some(SharedString::from(text_value.clone())))
-        .selectable(true)
-        .gap_2()
+    let text_value = if text_value.is_empty() {
+        "(empty)".to_owned()
+    } else {
+        text_value.to_owned()
+    };
+    web::plain(move || text_value.clone())
         .text_size(px(14.0))
         .line_height(px(28.0))
         .font_family(crate::ui::parts::SERIF)
@@ -1326,29 +1627,19 @@ fn selectable(text_value: &str) -> impl IntoElement {
         .w_full()
 }
 
-/// The result's telemetry: how many words, how long, and what it cost the
-/// server (realtime factor, encoder, decoder, alignment, total), each as the
-/// web Studio words it and only when the server said it.
-fn metrics_line(
-    metrics: Option<TranscriptMetrics>,
-    duration: Option<f64>,
-    count: usize,
-) -> impl IntoElement {
-    let mut parts = vec![format!("{count} words")];
-    if let Some(duration) = duration {
-        parts.push(format!("{duration:.1} s of audio"));
-    }
-    parts.extend(metrics.map_or_else(Vec::new, TranscriptMetrics::telemetry));
-    let line = parts.join(" · ");
-    text(line)
-        .text_xs()
-        .text_color(move || theme().muted_foreground)
+/// The web's `Word Timestamps (N words — click to jump)`: its card.
+fn words_card(words: Vec<WordTimestamp>) -> impl IntoElement {
+    let count = words.len();
+    titled_card_as(
+        move || format!("Word Timestamps ({count} words — click to jump)"),
+        None,
+        words_chips(words),
+    )
 }
 
 /// The words with their times, as the web Studio's chips: each a press that
-/// plays the audio from the word, the one playing in the brand's colour;
-/// wrapped in a scroll, so a long transcript stays inside its card.
-fn words(words: Vec<WordTimestamp>) -> impl IntoElement {
+/// plays the audio from the word, the one playing in the brand's colour.
+fn words_chips(words: Vec<WordTimestamp>) -> impl IntoElement {
     let rows: Vec<(usize, String, String, f64, f64)> = words
         .into_iter()
         .enumerate()
@@ -1393,7 +1684,7 @@ fn words(words: Vec<WordTimestamp>) -> impl IntoElement {
                     })
                     .child(text(word).text_xs().text_color(move || {
                         if current() {
-                            palette::segment()
+                            palette::on_accent()
                         } else {
                             palette::text()
                         }
@@ -1404,7 +1695,7 @@ fn words(words: Vec<WordTimestamp>) -> impl IntoElement {
                             .font_family(crate::ui::parts::MONO)
                             .text_color(move || {
                                 if current() {
-                                    palette::segment().opacity(0.85)
+                                    palette::on_accent().opacity(0.85)
                                 } else {
                                     palette::text_muted()
                                 }

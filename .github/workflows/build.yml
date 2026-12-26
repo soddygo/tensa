@@ -235,3 +235,45 @@ jobs:
         run: cargo nextest run --no-fail-fast
       - name: Run the native Studio's doc tests
         run: cargo test --doc
+
+  # The same gates on Linux: NSH's Linux backend (GTK 4) and cpal's (ALSA)
+  # link there, and the tests run headless as on macOS. Not yet seen green on
+  # a runner, so it fails softly until its first run is read.
+  studio-native-linux:
+    needs: changes
+    if: needs.changes.outputs.studio_native == 'true'
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    defaults:
+      run:
+        working-directory: apps/studio-native
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust (pinned in rust-toolchain.toml)
+        run: rustup toolchain install
+      - name: Install nightly rustfmt
+        run: rustup toolchain install nightly --profile minimal --component rustfmt
+      - name: Install nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      # 24.04 has the GTK 4.14 and Pango that nsh-platform-linux needs. The
+      # runner's Microsoft package sources fail `apt-get update`, as NSH's
+      # own CI finds.
+      - name: Install GTK 4 and ALSA
+        run: |
+          (grep -rls packages.microsoft.com /etc/apt/sources.list.d || true) | xargs -r sudo rm -f
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libasound2-dev pkg-config
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/studio-native -> target
+          cache-on-failure: true
+      - name: Check code format
+        run: cargo +nightly fmt --all -- --check
+      - name: Lint all targets (pedantic)
+        run: cargo clippy --all-targets -- -D warnings -W clippy::pedantic
+      - name: Run the native Studio's tests
+        run: cargo nextest run --no-fail-fast
+      - name: Run the native Studio's doc tests
+        run: cargo test --doc

@@ -10,7 +10,7 @@ pub mod store;
 mod ui;
 
 use nsh_base::theme;
-use nsh_core::{element::desktop::window as app_window, prelude::*};
+use nsh_core::{LineHeight, element::desktop::window as app_window, prelude::*};
 
 use crate::audio::playback;
 
@@ -32,6 +32,7 @@ pub fn App() -> impl IntoElement {
     // or task that uses them.
     let _ = playback::view();
     drop(playback::start_player());
+    playback::start_media_controls();
     store::start_appearance();
     store::start_background();
     let content = || {
@@ -39,6 +40,16 @@ pub fn App() -> impl IntoElement {
             .flex_1()
             .bg(move || theme().background)
             .text_color(move || theme().foreground)
+            // The web Studio's root line: one and a half of a text's size
+            // (the preflight's `line-height: 1.5`), which every text takes
+            // unless its class names its own (`text-xs`: 16).
+            .line_height(LineHeight::Multiple(1.5))
+            // As a browser page's: every text in the window can be selected
+            // and copied, a selection runs from one text to the next, and a
+            // right click on it opens the system's edit menu. What must stay
+            // out of a selection says so, as the web's `select-none` does.
+            .selectable(true)
+            .select_text()
             .child(shell::shell())
     };
     app_window().id("main").content(content)

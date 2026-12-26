@@ -31,12 +31,10 @@ impl TtsEngine {
     /// Every engine, as the settings list them.
     pub const ALL: [TtsEngine; 2] = [TtsEngine::VoxCpm, TtsEngine::IndexTts];
 
-    /// The model id a request names: the first model the server lists with
-    /// the `tts` capability for this engine (`VoxCPM`'s is the one whose id does
-    /// not say `IndexTTS`, `IndexTTS`'s the one that does, as the web Studio finds
-    /// them), or the usual id when it lists none.
+    /// The id of the model the server lists for this engine, `None` while
+    /// it lists none (the page then shows no id, as the web's switch does).
     #[must_use]
-    pub fn id(self) -> String {
+    pub fn listed_id(self) -> Option<String> {
         let wants_index = self == TtsEngine::IndexTts;
         crate::store::runtime().with(|runtime| {
             runtime
@@ -55,11 +53,26 @@ impl TtsEngine {
                             .contains("indextts")
                             == wants_index
                 })
-                .map_or_else(
-                    || self.default_id().to_owned(),
-                    |model| model.descriptor.id.clone(),
-                )
+                .map(|model| model.descriptor.id.clone())
         })
+    }
+
+    /// Where the engine's own draft sits among them: its place in
+    /// [`Self::ALL`].
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            TtsEngine::VoxCpm => 0,
+            TtsEngine::IndexTts => 1,
+        }
+    }
+
+    /// The model id a request names: [`Self::listed_id`], or the usual id
+    /// when the server lists none.
+    #[must_use]
+    pub fn id(self) -> String {
+        self.listed_id()
+            .unwrap_or_else(|| self.default_id().to_owned())
     }
 
     /// The model id a request names when the server lists none.
@@ -85,8 +98,10 @@ impl TtsEngine {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SpeechRequest {
-    /// The engine's model id.
-    pub model: String,
+    /// The model asked for; `VoxCPM`'s workbench names one only while the
+    /// server lists one, and lets the server choose otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     /// What to say.
     pub input: String,
     /// The voice (a saved clone's name, or an `.itts_voice` profile).
@@ -139,9 +154,6 @@ pub struct SpeechRequest {
     /// The language (`en`, `zh`), for `IndexTTS`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
-    /// The emotion vector (`happy:0.6,calm:0.2`), for `IndexTTS`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub emo: Option<String>,
     /// The 8-class emotion vector (`happy, angry, sad, afraid, disgusted,
     /// melancholic, surprised, calm`), for `IndexTTS`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -171,12 +183,18 @@ pub struct SpeechRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seed: Option<u64>,
     /// Whether the answer streams its PCM as it is made (the web Studio's
-    /// `stream`), always sent.
-    pub stream: bool,
-    /// What the answer holds (`wav`, or `pcm` when streaming), always sent.
-    pub response_format: String,
-    /// Whether the server keeps the clip as an artifact (what plays it later).
-    pub save_artifact: bool,
+    /// `stream`): `VoxCPM`'s workbench sends it, and no other does.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream: Option<bool>,
+    /// What the answer holds (`wav`, or `pcm` when streaming), sent with
+    /// [`Self::stream`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<String>,
+    /// Whether the server keeps the clip as an artifact (what plays it
+    /// later): `IndexTTS`'s workbench says so; the server keeps it by
+    /// default, whichever engine is asked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub save_artifact: Option<bool>,
 }
 
 /// A built-in `VoxCPM` voice-design preset (`GET /v1/audio/voices`).
@@ -292,7 +310,7 @@ impl TranscriptStyle {
 }
 
 /// What `/v1/audio/speech` answered: the audio, and what the server kept.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Synthesized {
     /// The audio bytes (`audio/wav` unless asked otherwise).
     pub bytes: Vec<u8>,
@@ -304,6 +322,25 @@ pub struct Synthesized {
     pub duration_ms: Option<u64>,
     /// How long the synthesis took, from the headers.
     pub elapsed_ms: Option<u64>,
+    /// What a `VoxCPM` synthesis cost, from its headers; the default for
+    /// another engine.
+    pub vox_telemetry: VoxTelemetry,
+}
+
+/// What a `VoxCPM` synthesis cost, as the server's `x-voxcpm-*` headers say
+/// it: what the web Studio's pills show.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct VoxTelemetry {
+    /// How long the first audio took to arrive, in milliseconds.
+    pub ttfa_ms: Option<u64>,
+    /// The realtime factor as the pill shows it (`0.08×`): the server's own
+    /// figure for a saved WAV, the stream's measure for a live one.
+    pub rtf: Option<String>,
+    /// How long the audio is, as the pill shows it (`1.20s`).
+    pub duration_secs: Option<String>,
+    /// The memory the synthesis peaked at, as the pill shows it
+    /// (`2.05 GB`).
+    pub peak: Option<String>,
 }
 
 /// A word and when it was said.
@@ -348,28 +385,29 @@ pub struct TranscriptMetrics {
 
 impl TranscriptMetrics {
     /// The telemetry the web Studio shows, each as it words it: `50.0×
-    /// realtime`, `enc 20ms`, `dec 10ms (40 tok/s)`, `align 5ms`, `total
-    /// 38ms`; nothing for what the server did not say.
+    /// realtime` (the one pill), then `enc 20ms`, `· dec 10ms (40 tok/s)`,
+    /// `· align 5ms`, `· total 38ms`; nothing for what the server did not
+    /// say, and no rate for a decoder that measured none.
     #[must_use]
     pub fn telemetry(self) -> Vec<String> {
         let mut parts = Vec::new();
         if let Some(factor) = self.realtime_factor {
-            parts.push(format!("{factor:.1}× real time"));
+            parts.push(format!("{factor:.1}× realtime"));
         }
         if let Some(ms) = self.encoder_ms {
             parts.push(format!("enc {}ms", whole(ms)));
         }
         if let Some(ms) = self.decoder_ms {
-            parts.push(match self.decode_tok_s {
-                Some(tokens) => format!("dec {}ms ({} tok/s)", whole(ms), whole(tokens)),
-                None => format!("dec {}ms", whole(ms)),
+            parts.push(match self.decode_tok_s.filter(|tokens| *tokens > 0.0) {
+                Some(tokens) => format!("· dec {}ms ({} tok/s)", whole(ms), whole(tokens)),
+                None => format!("· dec {}ms", whole(ms)),
             });
         }
         if let Some(ms) = self.align_ms {
-            parts.push(format!("align {}ms", whole(ms)));
+            parts.push(format!("· align {}ms", whole(ms)));
         }
         if let Some(ms) = self.total_ms {
-            parts.push(format!("total {}ms", whole(ms)));
+            parts.push(format!("· total {}ms", whole(ms)));
         }
         parts
     }
@@ -550,11 +588,20 @@ pub async fn synthesize(request: &SpeechRequest) -> ApiResult<Synthesized> {
     let response = send(client::request("POST", "/v1/audio/speech").body(body)).await?;
     let header = |name: &str| response.header(name);
     let number = |name: &str| header(name).and_then(|value| value.parse::<u64>().ok());
+    let decimal = |name: &str| header(name).and_then(|value| value.parse::<f64>().ok());
     Ok(Synthesized {
         artifact_id: header("x-tensa-artifact-id").map(str::to_owned),
         sample_rate: header("x-audio-sample-rate").and_then(|value| value.parse::<u32>().ok()),
         duration_ms: number("x-tensa-duration-ms"),
         elapsed_ms: number("x-tensa-elapsed-ms"),
+        // As the web Studio reads the headers: the realtime factor and the
+        // length as they came, the peak in GiB to two places.
+        vox_telemetry: VoxTelemetry {
+            ttfa_ms: number("x-voxcpm-ttfa-ms"),
+            rtf: header("x-voxcpm-rtf").map(|rtf| format!("{rtf}×")),
+            duration_secs: header("x-voxcpm-duration-secs").map(|secs| format!("{secs}s")),
+            peak: decimal("x-voxcpm-peak-memory-mb").map(|mb| format!("{:.2} GB", mb / 1024.0)),
+        },
         bytes: response.body,
     })
 }
@@ -666,7 +713,7 @@ pub async fn artifact(id: &str) -> ApiResult<Vec<u8>> {
 ///
 /// # Errors
 ///
-/// As [`health`].
+/// As [`client::health`].
 pub async fn artifact_meta(id: &str) -> ApiResult<HistoryEntry> {
     client::get(&format!("/v1/artifacts/{}/meta", encode_path(id))).await
 }
@@ -726,6 +773,17 @@ pub fn base64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
+/// What [`crate::api::speech::base64`] wrote, back as bytes.
+///
+/// # Errors
+///
+/// [`ApiError::Decode`] when `text` is not standard base64.
+pub fn unbase64(text: &str) -> ApiResult<Vec<u8>> {
+    base64::engine::general_purpose::STANDARD
+        .decode(text)
+        .map_err(|error| ApiError::Decode(format!("not base64: {error}")))
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -733,9 +791,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_should_index_each_engine_where_it_is_listed() {
+        for (place, engine) in TtsEngine::ALL.into_iter().enumerate() {
+            assert_eq!(engine.index(), place);
+        }
+        assert_eq!(TtsEngine::ALL.len(), 2, "a draft sits per engine");
+    }
+
+    #[test]
+    fn test_should_read_back_what_base64_wrote_and_refuse_what_is_not_base64() {
+        let bytes = b"RIFF\x00\x01\x00WAVEfmt ";
+        assert_eq!(unbase64(&base64(bytes)).unwrap(), bytes);
+        assert_eq!(unbase64("").unwrap(), b"");
+        assert!(unbase64("not base64!").is_err());
+        // Standard base64 alone: not the URL-safe alphabet, not a stray bit.
+        assert!(unbase64("Rl9-").is_err());
+        assert!(unbase64("UklGRg=").is_err());
+    }
+
+    #[test]
     fn test_should_write_the_speech_request_without_what_is_absent() {
         let request = SpeechRequest {
-            model: "voxcpm2-8bit".to_owned(),
+            model: Some("voxcpm2-8bit".to_owned()),
             input: "Hi".to_owned(),
             voice: None,
             preset: Some("warm-host".to_owned()),
@@ -754,7 +831,6 @@ mod tests {
             trim_silence_vad: Some(true),
             ref_audio_base64: None,
             language: None,
-            emo: None,
             emo_vector: None,
             emo_audio_base64: None,
             emo_alpha: None,
@@ -764,9 +840,9 @@ mod tests {
             continuity: None,
             greedy: None,
             seed: None,
-            stream: false,
-            response_format: "wav".to_owned(),
-            save_artifact: true,
+            stream: Some(false),
+            response_format: Some("wav".to_owned()),
+            save_artifact: None,
         };
         let json = serde_json::to_string(&request).unwrap();
         assert!(json.contains("\"instruct\":\"warm\""));
@@ -775,13 +851,13 @@ mod tests {
         assert!(json.contains("\"inferenceTimesteps\":15"));
         assert!(json.contains("\"cfgValue\":2.0"));
         // The web Studio's wire contract: `stream` and `responseFormat` are
-        // always sent.
+        // sent by `VoxCPM`'s workbench, `saveArtifact` by `IndexTTS`'s alone.
         assert!(json.contains("\"stream\":false"));
         assert!(json.contains("\"responseFormat\":\"wav\""));
         assert!(!json.contains("voice"));
         assert!(!json.contains("refAudioBase64"));
         assert!(!json.contains("temperature"));
-        assert!(json.contains("\"saveArtifact\":true"));
+        assert!(!json.contains("saveArtifact"));
     }
 
     #[test]
@@ -839,13 +915,25 @@ mod tests {
         assert_eq!(
             metrics.telemetry(),
             [
-                "50.0× real time",
+                "50.0× realtime",
                 "enc 20ms",
-                "dec 11ms (41 tok/s)",
-                "align 5ms",
-                "total 39ms",
+                "· dec 11ms (41 tok/s)",
+                "· align 5ms",
+                "· total 39ms",
             ]
         );
+        // A decoder that measured no rate shows none, as the web's falsity
+        // check leaves the bracket out.
+        let unrated = TranscriptMetrics {
+            audio_duration_s: None,
+            realtime_factor: None,
+            encoder_ms: Some(20.4),
+            decoder_ms: Some(10.5),
+            decode_tok_s: Some(0.0),
+            align_ms: None,
+            total_ms: None,
+        };
+        assert_eq!(unrated.telemetry(), ["enc 20ms", "· dec 11ms"]);
         let camel: TranscriptMetrics = serde_json::from_str(r#"{"decodeTokS":40.0}"#).unwrap();
         assert_eq!(camel.decode_tok_s, Some(40.0));
         assert_eq!(
@@ -1311,6 +1399,30 @@ pub struct DatasetSummary {
     pub recorded_duration_secs: f64,
 }
 
+/// What the web Studio calls a dataset: what it is for, else its name.
+fn dataset_title<'a>(name: &'a str, description: Option<&'a str>) -> &'a str {
+    description
+        .filter(|description| !description.trim().is_empty())
+        .unwrap_or(name)
+}
+
+impl DatasetSummary {
+    /// What the web Studio's select calls it (`dataset_title`).
+    #[must_use]
+    pub fn title(&self) -> &str {
+        dataset_title(&self.name, self.description.as_deref())
+    }
+
+    /// Its figures as the web Studio's select words them: `3/70 · 12s`.
+    #[must_use]
+    pub fn figures(&self) -> String {
+        format!(
+            "{}/{} · {:.0}s",
+            self.recorded_clips, self.total_clips, self.recorded_duration_secs
+        )
+    }
+}
+
 /// What a recorded clip measured.
 #[derive(Debug, Clone, PartialEq, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -1355,6 +1467,14 @@ pub struct DatasetRecord {
     pub clips: Vec<DatasetClip>,
 }
 
+impl DatasetRecord {
+    /// What the web Studio calls it (`dataset_title`).
+    #[must_use]
+    pub fn title(&self) -> &str {
+        dataset_title(&self.name, self.description.as_deref())
+    }
+}
+
 /// What exporting a dataset gave (`POST /v1/audio/datasets/{name}/export`).
 #[derive(Debug, Clone, PartialEq, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -1367,6 +1487,8 @@ pub struct DatasetExport {
     pub train_clips: usize,
     /// How many went to the validation list.
     pub val_clips: usize,
+    /// How long the exported clips are, all told.
+    pub total_duration_secs: f64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1583,7 +1705,11 @@ pub async fn annotate(input: &str, poetry: bool, api_key: Option<&str>) -> ApiRe
 /// Plays (or stops) a saved voice's reference clip (`/v1/audio/voices/{name}/audio/ref`).
 pub fn preview_voice(name: &str) {
     let url = store::url(&format!("/v1/audio/voices/{}/audio/ref", encode_path(name)));
-    crate::audio::playback::toggle(&format!("voice-ref-{name}"), &url);
+    crate::audio::playback::toggle(&crate::audio::playback::Clip::new(
+        format!("voice-ref-{name}"),
+        &url,
+        name,
+    ));
 }
 
 /// Says `request` with the server's `IndexTTS` streaming endpoint

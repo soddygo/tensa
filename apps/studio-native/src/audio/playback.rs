@@ -1,7 +1,9 @@
 //! Playing a clip: one at a time, through NSH's `AudioPlayer`, with its state
 //! and progress on signals the pages draw. Pausing stops the player; playing
 //! again starts the clip over (or from where it was), as the server streams
-//! the artifact and the player keeps nothing.
+//! the artifact and the player keeps nothing. The clip at hand is told to the
+//! system's media controls ([`start_media_controls`]), as a browser tells
+//! them of a page's `<audio>` by itself.
 
 use std::{
     cell::{Cell, RefCell},
@@ -11,6 +13,7 @@ use std::{
 
 use nsh_core::{
     audio::{AudioEvent, PlayerSettings},
+    media_session::{MediaMetadata, MediaSessionAction, MediaSessionPlaybackState},
     prelude::*,
 };
 use tokio::sync::mpsc;
@@ -58,8 +61,81 @@ pub struct PlaybackView {
     pub position_ms: Signal<f64>,
     /// How long the clip is, in milliseconds, once known.
     pub duration_ms: Signal<Option<f64>>,
+    /// What the system's media controls call the clip.
+    pub title: Signal<String>,
     /// Why it failed, when it did.
     pub error: Signal<Option<String>>,
+}
+
+/// What a page plays: the clip's id on its page, where it is, and what the
+/// system's media controls call it.
+#[derive(Debug, Clone)]
+pub struct Clip {
+    /// The clip's id on its page.
+    id: String,
+    /// Where it is: a file, or an address the player fetches first.
+    url: String,
+    /// What the system's media controls call it; none for the clip at hand
+    /// again.
+    title: String,
+}
+
+impl Clip {
+    /// A clip the system's media controls call `title`.
+    pub fn new(id: impl Into<String>, url: impl Into<String>, title: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            url: url.into(),
+            title: title.into(),
+        }
+    }
+
+    /// The clip at hand again (a seek, a replay), under the name it already
+    /// has; one not played before is called by the Studio's own name, as a
+    /// browser names a tab by its page.
+    pub fn again(id: impl Into<String>, url: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            url: url.into(),
+            title: String::new(),
+        }
+    }
+
+    /// The clip's id on its page.
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Where it is.
+    #[must_use]
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+}
+
+/// What the system's media controls call a clip that is given no name.
+const STUDIO: &str = "Tensa Studio";
+
+/// What the system's media controls call `clip`: its own name; for the clip
+/// at hand again, the name it has; for a first clip with none, the Studio's.
+fn title_of(clip: &Clip) -> String {
+    if !clip.title.is_empty() {
+        return clip.title.clone();
+    }
+    let view = view();
+    let (current, name) = (view.id.get_untracked(), view.title.get_untracked());
+    kept_name(&clip.id, current.as_deref(), &name)
+}
+
+/// The name of the clip `id`, given none of its own: the `name` of the clip
+/// at hand when that is it, else the Studio's own.
+fn kept_name(id: &str, current: Option<&str>, name: &str) -> String {
+    if current == Some(id) {
+        name.to_owned()
+    } else {
+        STUDIO.to_owned()
+    }
 }
 
 #[derive(Default)]
@@ -121,6 +197,18 @@ struct Current(Rc<RefCell<Option<AtHand>>>);
 #[derive(Default)]
 struct Players(Rc<RefCell<Option<mpsc::UnboundedSender<Started>>>>);
 
+/// A clip being fetched, not at hand yet.
+struct Fetch {
+    /// The load it belongs to.
+    ticket: u64,
+    /// Whether it is to stand paused once it is at hand.
+    hold: Rc<Cell<bool>>,
+}
+
+/// The fetch asked for last, while it is on its way.
+#[derive(Default)]
+struct Fetching(Rc<RefCell<Option<Fetch>>>);
+
 /// The player's state, made on first use. Its signals belong to whoever
 /// calls this first: the root does, so they live as long as the surface and a
 /// page disposed and made again can keep reading them.
@@ -132,6 +220,7 @@ pub fn view() -> PlaybackView {
             state: signal(PlaybackState::Idle),
             position_ms: signal(0.0),
             duration_ms: signal(None),
+            title: signal(String::new()),
             error: signal(None),
         })
     })
@@ -153,29 +242,64 @@ pub fn start_player() -> Spawned<()> {
     })
 }
 
-/// Plays `url` as the clip `id`, from `from_ms` when given; what played
-/// before stops.
-pub fn play(id: &str, url: &str, from_ms: Option<f64>) {
+/// Loads `clip` and leaves it paused at `from_ms`, as the web's waveform does
+/// of a press on audio that was not playing: the playhead moves, nothing
+/// sounds.
+pub fn load_paused(clip: &Clip, from_ms: Option<f64>) {
+    start(clip, from_ms, true);
+}
+
+/// Plays `clip`, from `from_ms` when given; what played before stops.
+pub fn play(clip: &Clip, from_ms: Option<f64>) {
+    start(clip, from_ms, false);
+}
+
+/// Plays `clip` from `from_ms` (its start when none), or with `hold` only
+/// loads it and leaves it paused there; what played before stops.
+fn start(clip: &Clip, from_ms: Option<f64>, hold: bool) {
     stop();
+    let title = title_of(clip);
+    let Clip { id, url, .. } = clip;
+    let (id, url) = (id.clone(), url.clone());
     // A remote clip is fetched to a file first: the platform player needs a
     // server that answers byte ranges, and the tensa server sends the whole
     // body to every artifact request. A file plays as it is.
     if url.starts_with("http://") || url.starts_with("https://") {
         let loading = view();
-        loading.id.set(Some(id.to_owned()));
+        loading.id.set(Some(id.clone()));
+        loading.title.set(title.clone());
         loading.state.set(PlaybackState::Loading);
         loading.error.set(None);
         loading.position_ms.set(0.0);
         loading.duration_ms.set(None);
-        let id = id.to_owned();
-        let url = url.to_owned();
+        let (id, title) = (id.clone(), title);
         let ticket = bump_ticket();
+        // A pause or a play asked meanwhile is kept for when it is at hand.
+        let hold = Rc::new(Cell::new(hold));
+        global::<Fetching>().with(|fetching| {
+            *fetching.0.borrow_mut() = Some(Fetch {
+                ticket,
+                hold: Rc::clone(&hold),
+            });
+        });
         crate::store::media::root_spawn(async move {
             // Stopped, or another clip asked for, while this one loaded.
             let still_asked = || ticket == ticket_now();
-            match crate::api::download::cached(&url).await {
+            let fetched = crate::api::download::cached(&url).await;
+            // This load is over: a later one's flag is not this one's to clear.
+            global::<Fetching>().with(|fetching| {
+                let mut fetching = fetching.0.borrow_mut();
+                if fetching
+                    .as_ref()
+                    .is_some_and(|fetch| fetch.ticket == ticket)
+                {
+                    *fetching = None;
+                }
+            });
+            match fetched {
                 Ok(path) if still_asked() => {
-                    play(&id, &format!("file://{}", path.display()), from_ms);
+                    let file = Clip::new(&id, format!("file://{}", path.display()), &title);
+                    start(&file, from_ms, hold.get());
                 }
                 Ok(_) => {}
                 Err(error) => {
@@ -190,12 +314,13 @@ pub fn play(id: &str, url: &str, from_ms: Option<f64>) {
         return;
     }
     let view = view();
-    let player = audio_player(url, PlayerSettings::default());
+    let player = audio_player(&url, PlayerSettings::default());
     if let Some(from_ms) = from_ms.filter(|ms| *ms > 0.0) {
         player.seek(Duration::from_secs_f64(from_ms / 1000.0));
     }
     player.play();
-    view.id.set(Some(id.to_owned()));
+    view.id.set(Some(id.clone()));
+    view.title.set(title);
     view.state.set(PlaybackState::Loading);
     view.error.set(None);
     view.position_ms.set(0.0);
@@ -204,7 +329,7 @@ pub fn play(id: &str, url: &str, from_ms: Option<f64>) {
     let mut started = Some(Started {
         player,
         view,
-        id: id.to_owned(),
+        id: id.clone(),
         control: control_rx,
     });
     global::<Current>().with(|current| {
@@ -212,6 +337,10 @@ pub fn play(id: &str, url: &str, from_ms: Option<f64>) {
             control: control_tx,
         }))
     });
+    // Asked to stand rather than play: paused as soon as it is at hand.
+    if hold {
+        pause();
+    }
     let handed_over = global::<Players>().with(|players| {
         let sender = players.0.borrow();
         match (sender.as_ref(), started.take()) {
@@ -350,21 +479,31 @@ fn jump_if_asked(player: &AudioPlayer, view: &PlaybackView, id: &str) {
     }
 }
 
-/// Plays `url` as the clip `id`, pauses it when it is the one playing, and
-/// plays on from where a pause left it; a clip that ended starts over.
-pub fn toggle(id: &str, url: &str) {
-    if !is_current(id) {
-        play(id, url, None);
+/// Plays `clip`, pauses it when it is the one playing, and plays on from
+/// where a pause left it; a clip that ended starts over.
+pub fn toggle(clip: &Clip) {
+    if !is_current(&clip.id) {
+        play(clip, None);
         return;
     }
     match view().state.get_untracked() {
-        // Loading counts as playing, as the pages draw it: a press pauses.
+        // Loading counts as playing, as the pages draw it: a press pauses. A
+        // clip still being fetched goes on being fetched, and stands paused
+        // once it is at hand.
         PlaybackState::Playing | PlaybackState::Loading => pause(),
         PlaybackState::Paused => resume(),
         PlaybackState::Idle | PlaybackState::Ended | PlaybackState::Failed => {
             stop();
-            play(id, url, None);
+            play(clip, None);
         }
+    }
+}
+
+/// Calls the clip at hand `title`, as the system's media controls show it;
+/// nothing when another clip is, or none.
+pub fn rename(id: &str, title: &str) {
+    if is_current(id) {
+        view().title.set(title.to_owned());
     }
 }
 
@@ -375,7 +514,9 @@ pub fn is_current(id: &str) -> bool {
 }
 
 /// Pauses the clip playing, keeping where it is: [`resume`] plays on from
-/// there. Nothing when nothing plays.
+/// there. A clip still being fetched goes on being fetched, and stands
+/// paused once it is at hand, as an element a browser is still buffering
+/// does. Nothing when nothing plays.
 pub fn pause() {
     let asked = global::<Current>().with(|current| {
         current
@@ -385,11 +526,33 @@ pub fn pause() {
             .map(|at_hand| at_hand.control.send(Control::Pause).is_ok())
     });
     if asked == Some(false) {
+        // A player that went: nothing is at hand to stand.
         stop();
+        return;
+    }
+    if asked.is_none()
+        && let Some(hold) = fetching()
+    {
+        hold.set(true);
+        view().state.set(PlaybackState::Paused);
     }
 }
 
-/// Plays on from where [`pause`] left the clip at hand. Nothing when nothing
+/// The clip being fetched, if the load asked for last is still on its way:
+/// whether it is to stand paused once it is at hand.
+fn fetching() -> Option<Rc<Cell<bool>>> {
+    global::<Fetching>().with(|fetching| {
+        fetching
+            .0
+            .borrow()
+            .as_ref()
+            .filter(|fetch| fetch.ticket == ticket_now())
+            .map(|fetch| Rc::clone(&fetch.hold))
+    })
+}
+
+/// Plays on from where [`pause`] left the clip at hand; a clip still being
+/// fetched, paused on the way, plays once it is at hand. Nothing when nothing
 /// is paused.
 pub fn resume() {
     let asked = global::<Current>().with(|current| {
@@ -401,12 +564,20 @@ pub fn resume() {
     });
     if asked == Some(false) {
         stop();
+        return;
+    }
+    if asked.is_none()
+        && let Some(hold) = fetching()
+    {
+        hold.set(false);
+        view().state.set(PlaybackState::Loading);
     }
 }
 
 /// Stops what plays or is paused: the player is freed and its place lost.
 pub fn stop() {
     bump_ticket();
+    global::<Fetching>().with(|fetching| fetching.0.borrow_mut().take());
     global::<Current>().with(|current| current.0.borrow_mut().take());
     if let Some(task) = global::<NowPlaying>().with(|now| now.0.borrow_mut().take()) {
         task.cancel();
@@ -424,5 +595,132 @@ pub fn state_of(view: &PlaybackView, clip: &str) -> PlaybackState {
         view.state.get_untracked()
     } else {
         PlaybackState::Idle
+    }
+}
+
+/// Tells the system's media controls of the clip at hand, for as long as the
+/// root lives: Now Playing, a headset's key, the keyboard's play, pause and
+/// stop (NSH's `MediaSession`), as a browser tells them of a page's `<audio>`
+/// by itself. A clip loading, playing or paused is named and said to play or
+/// to stand, and the system's play, pause and stop reach the player. With
+/// nothing at hand the controls are let go, so an idle Studio never holds the
+/// keys from the player before it.
+pub fn start_media_controls() {
+    let view = view();
+    effect(move || {
+        let (id, state, title) = (view.id.get(), view.state.get(), view.title.get());
+        let shown = published(id.as_deref(), state, &title);
+        set_media_metadata(shown.as_ref().map(|shown| shown.metadata.clone()));
+        set_media_playback_state(
+            shown
+                .as_ref()
+                .map_or(MediaSessionPlaybackState::None, |shown| shown.playback),
+        );
+        // The handlers are this run's: let go with it, before the next.
+        if shown.is_some() {
+            set_media_action_handler(MediaSessionAction::Play, resume);
+            set_media_action_handler(MediaSessionAction::Pause, pause);
+            set_media_action_handler(MediaSessionAction::Stop, stop);
+        }
+    });
+}
+
+/// What the media controls are told of the player.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Shown {
+    /// The clip, by the name the controls give it.
+    metadata: MediaMetadata,
+    /// How playback stands for them: a clip loading counts as playing, as
+    /// the pages draw it.
+    playback: MediaSessionPlaybackState,
+}
+
+/// What the media controls are told of the clip `id` in `state`, called
+/// `title`: nothing with nothing at hand (idle, ended or failed).
+fn published(id: Option<&str>, state: PlaybackState, title: &str) -> Option<Shown> {
+    if id.is_none()
+        || !matches!(
+            state,
+            PlaybackState::Loading | PlaybackState::Playing | PlaybackState::Paused
+        )
+    {
+        return None;
+    }
+    let playback = if state == PlaybackState::Paused {
+        MediaSessionPlaybackState::Paused
+    } else {
+        MediaSessionPlaybackState::Playing
+    };
+    Some(Shown {
+        metadata: MediaMetadata::new(title.to_owned()),
+        playback,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shown(id: Option<&str>, state: PlaybackState, title: &str) -> Option<Shown> {
+        published(id, state, title)
+    }
+
+    fn standing(playback: MediaSessionPlaybackState) -> Shown {
+        Shown {
+            metadata: MediaMetadata::new("Song"),
+            playback,
+        }
+    }
+
+    #[test]
+    fn test_should_tell_the_media_controls_of_a_clip_loading_playing_or_paused() {
+        assert_eq!(
+            shown(Some("clip"), PlaybackState::Loading, "Song"),
+            Some(standing(MediaSessionPlaybackState::Playing))
+        );
+        assert_eq!(
+            shown(Some("clip"), PlaybackState::Playing, "Song"),
+            Some(standing(MediaSessionPlaybackState::Playing))
+        );
+        assert_eq!(
+            shown(Some("clip"), PlaybackState::Paused, "Song"),
+            Some(standing(MediaSessionPlaybackState::Paused))
+        );
+    }
+
+    #[test]
+    fn test_should_let_the_media_controls_go_with_nothing_at_hand() {
+        for state in [
+            PlaybackState::Idle,
+            PlaybackState::Ended,
+            PlaybackState::Failed,
+        ] {
+            assert_eq!(shown(Some("clip"), state, "Song"), None, "{state:?}");
+        }
+        assert_eq!(
+            shown(None, PlaybackState::Playing, "Song"),
+            None,
+            "a clip that went"
+        );
+    }
+
+    #[test]
+    fn test_should_name_a_clip_again_as_it_was_named() {
+        // The clip at hand again keeps its name; another takes the Studio's.
+        assert_eq!(kept_name("clip", Some("clip"), "Song"), "Song");
+        assert_eq!(kept_name("another", Some("clip"), "Song"), STUDIO);
+        assert_eq!(kept_name("clip", None, ""), STUDIO);
+    }
+
+    #[test]
+    fn test_should_give_a_clip_its_own_name_and_none_to_one_played_again() {
+        let named = Clip::new("clip", "http://server/clip.wav", "Song");
+        let again = Clip::again("clip", "http://server/clip.wav");
+        assert_ne!(named.title, "");
+        assert_eq!(again.title, "");
+        assert_eq!(
+            (named.id(), named.url()),
+            ("clip", "http://server/clip.wav")
+        );
     }
 }

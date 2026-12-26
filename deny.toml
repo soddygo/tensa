@@ -97,6 +97,9 @@ allow = [
   "Unicode-3.0",
   "BSL-1.0",
   "Zlib",
+  # The native Studio client's platform crates on Linux and Windows, through
+  # `target-lexicon` and `winx`.
+  "Apache-2.0 WITH LLVM-exception",
 ]
 # The confidence threshold for detecting a license from license text.
 # The higher the value, the more closely the license text must be to the
@@ -466,6 +469,13 @@ expression = "LicenseRef-MITNC-1.0"
 license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
 
 # END MITNC-1.0 WORKSPACE CLARIFY
+
+# The native Studio client: a workspace of its own under apps/studio-native,
+# which this policy reaches when its dependencies are checked from there.
+[[licenses.clarify]]
+crate = "tensa-studio-native"
+expression = "LicenseRef-MITNC-1.0"
+license-files = [{ path = "../../LICENSE", hash = 0x82b5cd93 }]
 
 [licenses.private]
 # If true, ignores workspace crates that aren't published, or are only

@@ -31,18 +31,18 @@
       "card-foreground": "#f4f3ee",
       "popover": "#222220",
       "popover-foreground": "#f4f3ee",
-      "primary": "#e89174",
-      "primary-foreground": "#141413",
+      "primary": "#d97757",
+      "primary-foreground": "#ffffff",
       "secondary": "#222220",
       "secondary-foreground": "#f4f3ee",
       "muted": "#181816",
       "muted-foreground": "#9e9c94",
       "accent": "#262624",
       "accent-foreground": "#f4f3ee",
-      "destructive": "#f87171",
+      "destructive": "#fca5a5",
       "border": "#2a2a27",
       "input": "#2e2e2b",
-      "ring": "#e89174"
+      "ring": "#d97757"
     }
   }
 }

@@ -143,6 +143,9 @@ pub struct ChatMessage {
     pub role: Role,
     /// The text.
     pub content: String,
+    /// The images the user attached to their message, as `data:` URLs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
     /// The model's reasoning, when it thought aloud.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub reasoning: String,
@@ -167,6 +170,7 @@ impl ChatMessage {
             id,
             role,
             content: content.into(),
+            images: Vec::new(),
             reasoning: String::new(),
             tool_calls: None,
             stats: None,
@@ -454,6 +458,22 @@ impl ModelAliasInfo {
             .as_deref()
             .is_none_or(|owner| owner == "qwen4-rs")
     }
+
+    /// The family this alias is served by, as the server reports it: the
+    /// runtime's descriptor, else the owner.
+    #[must_use]
+    pub fn family(&self) -> Option<&str> {
+        self.tensa
+            .as_ref()
+            .map(|snap| snap.descriptor.family.as_str())
+            .or(self.owned_by.as_deref())
+    }
+
+    /// Whether the Gemma 4 engine serves this alias.
+    #[must_use]
+    pub fn is_gemma4(&self) -> bool {
+        self.family() == Some("gemma4")
+    }
 }
 
 /// `GET /v1/models`.
@@ -563,6 +583,20 @@ pub enum JobState {
 }
 
 impl JobState {
+    /// The state as the server names it (`loading_model`), which is what
+    /// the web Studio's job rows show.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            JobState::Queued => "queued",
+            JobState::LoadingModel => "loading_model",
+            JobState::Running => "running",
+            JobState::Completed => "completed",
+            JobState::Failed => "failed",
+            JobState::Cancelled => "cancelled",
+        }
+    }
+
     /// The word the list shows.
     #[must_use]
     pub fn label(self) -> &'static str {
@@ -1011,6 +1045,33 @@ mod tests {
                 elapsed_ms: Some(12),
             }
         );
+    }
+
+    #[test]
+    fn test_should_tell_a_chat_alias_and_a_gemma_four_one_as_the_web_studio_does() {
+        let gemma: ModelAliasInfo = serde_json::from_str(
+            r#"{"id":"gemma4-31b","owned_by":"gemma4","tensa":{"descriptor":{"id":"gemma4-31b","family":"gemma4","capabilities":["chat","vision"]}}}"#,
+        )
+        .unwrap();
+        let qwen: ModelAliasInfo =
+            serde_json::from_str(r#"{"id":"qwen4-instant","owned_by":"qwen4"}"#).unwrap();
+        let decider: ModelAliasInfo = serde_json::from_str(
+            r#"{"id":"strands-decider","owned_by":"strands-decider","tensa":{"descriptor":{"id":"strands-decider-e2b","family":"strands-decider","capabilities":["decide"]}}}"#,
+        )
+        .unwrap();
+        let bare: ModelAliasInfo = serde_json::from_str(r#"{"id":"qwen4-reasoner"}"#).unwrap();
+        // Chat is for the chat families and the chat capability; an alias
+        // with nothing said of it is a legacy Qwen4 one.
+        assert!(gemma.is_chat_model() && qwen.is_chat_model() && bare.is_chat_model());
+        assert!(!decider.is_chat_model());
+        // Gemma 4 is read off the descriptor first, else the owner.
+        assert!(gemma.is_gemma4());
+        assert!(!qwen.is_gemma4() && !decider.is_gemma4() && !bare.is_gemma4());
+        let by_owner: ModelAliasInfo = serde_json::from_str(
+            r#"{"id":"gemma4-4b","owned_by":"gemma4","tensa":{"descriptor":{"id":"x","family":"other"}}}"#,
+        )
+        .unwrap();
+        assert!(!by_owner.is_gemma4(), "the descriptor's family wins");
     }
 
     #[test]

@@ -1,15 +1,15 @@
 //! Speech synthesis: what to say and how, the voices the server has, the clips
 //! made (the server's history of them, and the latest), and playing them.
 
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
 };
 
-use nsh_core::{
-    file_dialog::{FileFilter, SaveDialog},
-    prelude::*,
-};
+use nsh_core::{file_dialog::FileFilter, prelude::*};
 
 use crate::{
     api::{
@@ -19,7 +19,7 @@ use crate::{
         },
     },
     audio::{decode::to_wav, output::PcmPlayer, playback},
-    store::media as runner,
+    store::{Microphone, ask_for_file, ask_where_to_save, media as runner, mic::MicMeter},
 };
 
 /// A tab of the Speech page, as the web Studio's sub-navigation.
@@ -58,6 +58,46 @@ pub fn reset_emotions() {
     });
 }
 
+/// What an engine is asked to say, and how it samples: each engine keeps
+/// its own, as the web Studio's workbenches do, so switching drops no draft.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EngineDraft {
+    /// What to say.
+    pub text: String,
+    /// The sampling temperature, as typed.
+    pub temperature: String,
+    /// The speaking rate.
+    pub speed: f32,
+    /// A seed for a reproducible clip, as typed.
+    pub seed: String,
+}
+
+impl Default for EngineDraft {
+    /// `VoxCPM`'s: the web Studio's second sample, its temperature, and the
+    /// rate and seed both workbenches open on.
+    fn default() -> Self {
+        Self {
+            text: SAMPLE_TEXTS[1].1.to_owned(),
+            temperature: "1.0".to_owned(),
+            speed: 1.0,
+            seed: String::new(),
+        }
+    }
+}
+
+impl EngineDraft {
+    /// `IndexTTS`'s: the web Studio's director script sample, its
+    /// temperature, and the rate and seed both workbenches open on.
+    #[must_use]
+    pub fn indextts() -> Self {
+        Self {
+            text: INDEX_SAMPLE.to_owned(),
+            temperature: "0.8".to_owned(),
+            ..Self::default()
+        }
+    }
+}
+
 /// Two sample texts to start from, as the web Studio offers.
 pub const SAMPLE_TEXTS: [(&str, &str); 2] = [
     (
@@ -72,6 +112,13 @@ pub const SAMPLE_TEXTS: [(&str, &str); 2] = [
     ),
 ];
 
+/// The web Studio's `IndexTTS` workbench opens on this director script.
+pub const INDEX_SAMPLE: &str = concat!(
+    "[[emo=平静:0.45]][[speed=0.95]]夜色渐深，窗外的雨声细密而温柔。",
+    "\n\n",
+    "[[emo=高兴:0.55]][[pause=600]]欢迎使用 IndexTTS-2.5 情感与导演脚本语音工作台。"
+);
+
 /// What the web Studio's clone wizard says to record, used when asked.
 pub const CLONE_SAMPLE_PROMPT: &str =
     "Hello everyone, this is my natural voice recorded quietly for voice cloning. \
@@ -79,7 +126,7 @@ pub const CLONE_SAMPLE_PROMPT: &str =
 
 /// Fills the text with one of [`SAMPLE_TEXTS`].
 pub fn fill_text(sample: &'static str) {
-    update(move |state| sample.clone_into(&mut state.text));
+    update(move |state| sample.clone_into(&mut state.draft_mut().text));
 }
 
 /// Fills the high-fidelity prompt with the web Studio's sample.
@@ -213,6 +260,12 @@ impl Clip {
     pub fn is_kept_by_server(&self) -> bool {
         matches!(self.source, ClipSource::Artifact(_))
     }
+
+    /// Whether `IndexTTS` made it, as the history tells the engines apart.
+    #[must_use]
+    pub fn is_index_tts(&self) -> bool {
+        clip_belongs(self, TtsEngine::IndexTts)
+    }
 }
 
 /// The engine a model id names, as the server's history notes it.
@@ -270,19 +323,37 @@ pub fn clip_belongs(clip: &Clip, engine: TtsEngine) -> bool {
     }
 }
 
-/// The clips the history lists under `engine`, newest first, as many as the
-/// web Studio shows.
+/// The clips the history has under `engine`, newest first: what its title
+/// counts.
 #[must_use]
-pub fn history_for(engine: TtsEngine) -> Vec<Clip> {
+pub fn clips_for(engine: TtsEngine) -> Vec<Clip> {
     speech().with(|state| {
         state
             .clips
             .iter()
             .filter(|clip| clip_belongs(clip, engine))
-            .take(history_shown(engine))
             .cloned()
             .collect()
     })
+}
+
+/// The clips the history lists under `engine`, as many as the web Studio
+/// shows.
+#[must_use]
+pub fn history_for(engine: TtsEngine) -> Vec<Clip> {
+    let mut clips = clips_for(engine);
+    clips.truncate(history_shown(engine));
+    clips
+}
+
+/// What the history is called under `engine`, and what it says when it is
+/// empty, as the web Studio's does.
+#[must_use]
+pub fn history_words(engine: TtsEngine) -> (&'static str, &'static str) {
+    match engine {
+        TtsEngine::IndexTts => ("Recent IndexTTS Clips", "No IndexTTS clips yet."),
+        TtsEngine::VoxCpm => ("Recent History", "No generated clips yet."),
+    }
 }
 
 /// A reference clip to clone a voice from.
@@ -294,9 +365,31 @@ pub struct ReferenceAudio {
     pub base64: String,
     /// How long the decoded clip is.
     pub duration_secs: Option<f64>,
+    /// Where the clip's WAV is written for the player (`file://…`); `None`
+    /// when it could not be written, and the clip then only speaks in
+    /// requests.
+    pub url: Option<String>,
 }
 
 impl ReferenceAudio {
+    /// The clip of a decoded `wav`: encoded for the request, and written
+    /// where the player reads it as the web's `<audio controls>` does its
+    /// blob.
+    async fn kept(name: String, wav: &[u8], duration_secs: Option<f64>) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("tensa-studio-{}.wav", api::dto::make_id("ref")));
+        let written = write_bytes(path.clone(), wav.to_vec()).await;
+        if let Err(error) = &written {
+            log::warn!("reference clip {}: {error}", path.display());
+        }
+        Self {
+            name,
+            base64: base64(wav),
+            duration_secs,
+            url: written.ok().map(|()| format!("file://{}", path.display())),
+        }
+    }
+
     /// How the web Studio names a picked clip: `name (X.Xs)` when its length
     /// is known, else the name.
     #[must_use]
@@ -360,20 +453,60 @@ pub fn merged_instruct(preset: Option<&str>, tone: &str) -> String {
     }
 }
 
+/// How a reference clip is cloned, as the web Studio offers it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CloneMode {
+    /// From its timbre alone, so style instructions apply and switching is
+    /// fast.
+    #[default]
+    Fast,
+    /// From the clip and the exact words it says: the continuation clone.
+    HighFidelity,
+}
+
+impl CloneMode {
+    /// Both, in the order the choice shows them.
+    pub const ALL: [CloneMode; 2] = [CloneMode::Fast, CloneMode::HighFidelity];
+
+    /// The name the choice shows.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            CloneMode::Fast => "Fast Clone (Recommended)",
+            CloneMode::HighFidelity => "High-Fidelity Transcript Clone",
+        }
+    }
+
+    /// What it does, under the name.
+    #[must_use]
+    pub fn summary(self) -> &'static str {
+        match self {
+            CloneMode::Fast => {
+                "Timbre reference only — supports style instructions & fast switching."
+            }
+            CloneMode::HighFidelity => {
+                "Ultimate continuation cloning using reference audio + exact spoken transcript."
+            }
+        }
+    }
+}
+
 /// The Speech page.
 #[allow(clippy::struct_excessive_bools)] // a form of switches: the switches themselves
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpeechState {
     /// The engine.
     pub engine: TtsEngine,
-    /// Which voice says it.
+    /// Which `VoxCPM` voice says it (the web's `VoxCPM` workbench's own
+    /// choice; `IndexTTS` has [`Self::index_voice`]).
     pub voice: VoiceChoice,
+    /// The `.itts_voice` profile `IndexTTS` speaks in, once the server lists
+    /// one (the web's `voiceId`).
+    pub index_voice: Option<String>,
     /// The tone chip chosen (an id of [`TONE_PRESETS`]).
     pub tone: String,
     /// The custom instruction, when the `Custom…` chip is chosen.
     pub custom_instruct: String,
-    /// The speaking rate.
-    pub speed: f32,
     /// The pitch shift, in semitones.
     pub pitch: f32,
     /// Whether the pitch is kept when the rate is not 1.
@@ -384,24 +517,31 @@ pub struct SpeechState {
     pub deepseek_key: String,
     /// Whether the script is being annotated.
     pub annotating: bool,
+    /// Whether a cloned voice is being saved, as the web Studio's
+    /// `cloneSaving`: the button turns and cannot be pressed again.
+    pub saving_voice: bool,
+    /// Each engine's script and temperature, by [`TtsEngine`]: the one
+    /// shown is [`Self::draft`].
+    pub drafts: [EngineDraft; 2],
     /// The script as it was before the last annotation, to put back.
     pub text_before_annotate: Option<String>,
     /// Whether the `IndexTTS` inline control cheatsheet is open.
     pub cheatsheet_open: bool,
-    /// What to say.
-    pub text: String,
-    /// A clip to clone the voice from.
+    /// Whether `IndexTTS`'s advanced sampling card is open (the web's
+    /// `details`, shut until opened).
+    pub index_advanced_open: bool,
+    /// A clip to clone a `VoxCPM` voice from (the clone wizard's; never
+    /// sent with a synthesis).
     pub ref_audio: Option<ReferenceAudio>,
+    /// The reference `WAV` `IndexTTS` speaks in instead of a profile (the
+    /// web's zero-shot override).
+    pub index_ref_audio: Option<ReferenceAudio>,
     /// A clip whose emotion the voice copies (`IndexTTS`).
     pub emo_audio: Option<ReferenceAudio>,
     /// The CFM guidance scale, as typed.
     pub cfg: String,
     /// The CFM ODE steps, as typed.
     pub steps: String,
-    /// The sampling temperature, as typed.
-    pub temperature: String,
-    /// A seed for a reproducible clip, as typed.
-    pub seed: String,
     /// The most audio patches per chunk, as typed.
     pub max_tokens: String,
     /// The weighted length of a chunk, as typed.
@@ -414,8 +554,6 @@ pub struct SpeechState {
     pub trim_vad: bool,
     /// Whether CFG-Zero* projection scaling is on.
     pub cfg_zero_star: bool,
-    /// The emotion vector, for `IndexTTS` (`happy:0.6,calm:0.2`).
-    pub emo: String,
     /// The 8-class emotion sliders, for `IndexTTS`: happy, angry, sad,
     /// afraid, disgusted, melancholic, surprised, calm.
     pub emo_vector: [f32; 8],
@@ -453,6 +591,16 @@ pub struct SpeechState {
     /// What the reference clip says, for a high-fidelity voice (the clip is
     /// then also its prompt).
     pub prompt_text: String,
+    /// How the reference clip is cloned.
+    pub clone_mode: CloneMode,
+    /// The microphone recording a reference clip.
+    pub clone_meter: MicMeter,
+    /// How a `VoxCPM` synthesis went, in the web Studio's words (`Streaming
+    /// 48 kHz PCM…`, `Playing live · TTFA 320ms`, `Stream complete · 1.20s`,
+    /// `WAV ready`, `Stopped`, `Failed`).
+    pub note: Option<String>,
+    /// What the `VoxCPM` clip made last cost, as the web's pills say it.
+    pub telemetry: Option<api::speech::VoxTelemetry>,
     /// Whether the chunks of the text were previewed, and how they split.
     pub chunks: Vec<String>,
     /// Whether a synthesis runs.
@@ -470,6 +618,17 @@ pub struct SpeechState {
 }
 
 impl SpeechState {
+    /// The draft of the engine shown.
+    #[must_use]
+    pub fn draft(&self) -> &EngineDraft {
+        &self.drafts[self.engine.index()]
+    }
+
+    /// The draft of the engine shown, to change.
+    pub fn draft_mut(&mut self) -> &mut EngineDraft {
+        &mut self.drafts[self.engine.index()]
+    }
+
     /// The instruction the tone chip stands for: the custom one when
     /// `Custom…` is chosen, else the preset's own.
     #[must_use]
@@ -487,20 +646,22 @@ impl SpeechState {
     /// control, and no annotation runs.
     #[must_use]
     pub fn can_annotate(&self) -> bool {
-        !self.annotating && !self.text.trim().is_empty() && !self.text.contains("[[")
+        !self.annotating
+            && !self.draft().text.trim().is_empty()
+            && !self.draft().text.contains("[[")
     }
 
     /// Whether the script is verse (it has a blank line), as the web tells
     /// the annotator with `poetry`.
     #[must_use]
     pub fn is_poetry(&self) -> bool {
-        self.text.contains("\n\n")
+        self.draft().text.contains("\n\n")
     }
 
     /// Whether a voice can be saved: a reference clip and a name.
     #[must_use]
     pub fn can_save_voice(&self) -> bool {
-        self.ref_audio.is_some() && !self.save_name.trim().is_empty()
+        !self.saving_voice && self.ref_audio.is_some() && !self.save_name.trim().is_empty()
     }
 }
 
@@ -509,25 +670,25 @@ impl Default for SpeechState {
         Self {
             engine: TtsEngine::default(),
             voice: VoiceChoice::Default,
+            index_voice: None,
             tone: String::new(),
             custom_instruct: String::new(),
-            speed: 1.0,
             pitch: 0.0,
             preserve_pitch: true,
             // The web Studio's IndexTTS workbench opens on Mandarin.
             language: "zh".to_owned(),
             deepseek_key: String::new(),
             annotating: false,
+            saving_voice: false,
             text_before_annotate: None,
             cheatsheet_open: false,
-            // The web Studio starts with its second sample in the box.
-            text: SAMPLE_TEXTS[1].1.to_owned(),
+            index_advanced_open: false,
+            drafts: [EngineDraft::default(), EngineDraft::indextts()],
             ref_audio: None,
+            index_ref_audio: None,
             emo_audio: None,
             cfg: "2.0".to_owned(),
             steps: "15".to_owned(),
-            temperature: "1.0".to_owned(),
-            seed: String::new(),
             // The web Studio's defaults, always sent.
             max_tokens: "2000".to_owned(),
             chunk_units: "180".to_owned(),
@@ -535,7 +696,6 @@ impl Default for SpeechState {
             auto_chunk: true,
             trim_vad: true,
             cfg_zero_star: true,
-            emo: String::new(),
             emo_vector: [0.0; 8],
             emo_alpha: "1.0".to_owned(),
             top_k: "3".to_owned(),
@@ -552,6 +712,10 @@ impl Default for SpeechState {
             sentence: None,
             save_name: String::new(),
             prompt_text: String::new(),
+            clone_mode: CloneMode::default(),
+            clone_meter: MicMeter::default(),
+            note: None,
+            telemetry: None,
             chunks: Vec::new(),
             busy: false,
             error: None,
@@ -641,20 +805,49 @@ pub fn effective_instruct() -> String {
     })
 }
 
-/// Chooses the first registered `IndexTTS` voice when the engine is
-/// `IndexTTS` and no voice is chosen, as the web's list does.
+/// Chooses the first registered `IndexTTS` voice while `IndexTTS` speaks in
+/// none the server lists (none chosen yet, or the one chosen gone), as the
+/// web's list does.
 pub fn set_default_index_voice() {
-    let first =
-        voices().with(|voices| voices.indextts_voices.first().map(|voice| voice.id.clone()));
-    let Some(first) = first else {
+    let listed = voices().with(|voices| {
+        voices
+            .indextts_voices
+            .iter()
+            .map(|voice| voice.id.clone())
+            .collect::<Vec<_>>()
+    });
+    let Some(first) = listed.first().cloned() else {
         return;
     };
     let chosen = speech().with(|state| {
-        state.engine == TtsEngine::IndexTts && !matches!(state.voice, VoiceChoice::Saved(_))
+        state.engine == TtsEngine::IndexTts
+            && state
+                .index_voice
+                .as_ref()
+                .is_none_or(|id| !listed.contains(id))
     });
     if chosen {
-        update(move |state| state.voice = VoiceChoice::Saved(first));
+        update(move |state| state.index_voice = Some(first));
     }
+}
+
+/// Shows the workbench of `engine`: `IndexTTS` has one view only, as the
+/// web's has, so its stage is the speech's; what the other engine last
+/// failed at goes with its view (the web keeps an error per workbench).
+pub fn select_engine(engine: TtsEngine) {
+    update(move |state| {
+        state.engine = engine;
+        state.error = None;
+    });
+    if engine == TtsEngine::IndexTts {
+        stage().set(Stage::Speak);
+    }
+}
+
+/// Chooses the `.itts_voice` profile `IndexTTS` speaks in.
+pub fn pick_index_voice(id: &str) {
+    let id = id.to_owned();
+    update(move |state| state.index_voice = Some(id));
 }
 
 /// Picks a voice: a preset's id, a cloned voice's name, or the default.
@@ -691,7 +884,7 @@ pub async fn load_peaks(clip: &Clip) {
 pub fn cli_command() -> String {
     use std::fmt::Write as _;
     speech().with(|state| {
-        let text: String = state.text.trim().chars().take(80).collect();
+        let text: String = state.draft().text.trim().chars().take(80).collect();
         let mut command = format!(
             "voxcpm speak {}",
             serde_json::to_string(&if text.is_empty() {
@@ -718,8 +911,8 @@ pub fn cli_command() -> String {
                 serde_json::to_string(&instruct).unwrap_or_default()
             );
         }
-        if (state.speed - 1.0).abs() > 0.001 {
-            let _ = write!(command, " --speed {}", state.speed);
+        if (state.draft().speed - 1.0).abs() > 0.001 {
+            let _ = write!(command, " --speed {}", state.draft().speed);
         }
         if !state.preserve_pitch {
             command.push_str(" --no-preserve-pitch");
@@ -745,8 +938,8 @@ pub fn cli_command() -> String {
                 }
             );
         }
-        if !state.seed.trim().is_empty() {
-            let _ = write!(command, " --seed {}", state.seed.trim());
+        if !state.draft().seed.trim().is_empty() {
+            let _ = write!(command, " --seed {}", state.draft().seed.trim());
         }
         command
     })
@@ -809,7 +1002,7 @@ pub fn annotate() {
             return None;
         }
         Some((
-            state.text.trim().to_owned(),
+            state.draft().text.trim().to_owned(),
             (!state.deepseek_key.trim().is_empty()).then(|| state.deepseek_key.trim().to_owned()),
             state.is_poetry(),
         ))
@@ -826,8 +1019,8 @@ pub fn annotate() {
         update(|state| state.annotating = false);
         match outcome {
             Ok(script) => update(move |state| {
-                state.text_before_annotate = Some(state.text.clone());
-                state.text = script;
+                state.text_before_annotate = Some(state.draft().text.clone());
+                state.draft_mut().text = script;
             }),
             Err(error) => {
                 let message = api::speech::annotate_error(&error);
@@ -841,7 +1034,7 @@ pub fn annotate() {
 pub fn restore_before_annotate() {
     update(|state| {
         if let Some(text) = state.text_before_annotate.take() {
-            state.text = text;
+            state.draft_mut().text = text;
         }
     });
 }
@@ -859,7 +1052,7 @@ pub const DIRECTOR_SNIPPETS: [(&str, &str); 8] = [
     ("+ [[speed=0.9]]", "[[speed=0.9]]"),
     ("+ [[pause=600]]", "[[pause=600]]"),
     ("+ [[reset]]", "[[reset]]"),
-    ("+ <荇|xing4>", "<荇|xing4>"),
+    ("+ <字|pin4>", "<荇|xing4>"),
 ];
 
 /// The `IndexTTS` languages, as the web Studio lists them: the code and its name.
@@ -885,10 +1078,9 @@ pub const DIRECTOR_REFERENCE: [(&str, &str); 8] = [
     ("<荇|xing4>", "explicit pinyin pronunciation"),
 ];
 
-/// Appends an inline control to the script, as the web Studio's quick-insert
-/// chips do.
-pub fn insert_control(snippet: &'static str) {
-    update(move |state| state.text.push_str(snippet));
+/// Opens or shuts the advanced sampling card.
+pub fn toggle_index_advanced() {
+    update(|state| state.index_advanced_open = !state.index_advanced_open);
 }
 
 /// Opens or shuts the inline control cheatsheet.
@@ -899,15 +1091,22 @@ pub fn toggle_cheatsheet() {
 /// Which clip a pick fills.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClipKind {
-    /// The clip the voice is cloned from.
+    /// The clip a `VoxCPM` voice is cloned from.
     Reference,
+    /// The reference `WAV` `IndexTTS` speaks in.
+    IndexReference,
     /// The clip whose emotion the voice copies.
     Emotion,
 }
 
-/// Picks a reference clip for zero-shot cloning.
+/// Picks the clip a `VoxCPM` voice is cloned from.
 pub fn pick_reference_audio() {
     pick_audio(ClipKind::Reference);
+}
+
+/// Picks the reference `WAV` `IndexTTS` speaks in.
+pub fn pick_index_reference_audio() {
+    pick_audio(ClipKind::IndexReference);
 }
 
 /// Picks the clip whose emotion `IndexTTS` copies.
@@ -918,14 +1117,11 @@ pub fn pick_emo_audio() {
 /// Picks an audio clip for `kind`.
 pub fn pick_audio(kind: ClipKind) {
     runner::root_spawn(async move {
-        let filter = FileFilter::new("Audio", ["wav", "mp3", "m4a", "flac", "ogg"]);
-        let picked = pick_paths(nsh_core::file_dialog::OpenDialog::files().filter(filter)).await;
-        let Some(path) = picked
-            .unwrap_or_else(|error| {
-                log::warn!("audio clip: {error}");
-                None
-            })
-            .and_then(|paths| paths.into_iter().next())
+        let Some(path) = ask_for_file(
+            "audio clip",
+            FileFilter::new("Audio", ["wav", "mp3", "m4a", "flac", "ogg"]),
+        )
+        .await
         else {
             return;
         };
@@ -953,11 +1149,14 @@ async fn take_audio(kind: ClipKind, path: std::path::PathBuf) {
     })
     .await;
     let clip = match decoded {
-        Ok(decoded) => ReferenceAudio {
-            name: name.clone(),
-            base64: base64(&decoded.wav),
-            duration_secs: Some(decoded.duration.as_secs_f64()),
-        },
+        Ok(decoded) => {
+            ReferenceAudio::kept(
+                name.clone(),
+                &decoded.wav,
+                Some(decoded.duration.as_secs_f64()),
+            )
+            .await
+        }
         Err(error) => {
             log::warn!("audio clip {name}: {error}");
             let message = format!("{name} could not be used: {error}");
@@ -965,15 +1164,30 @@ async fn take_audio(kind: ClipKind, path: std::path::PathBuf) {
             return;
         }
     };
-    speech().update(move |state| match kind {
-        ClipKind::Reference => state.ref_audio = Some(clip),
-        ClipKind::Emotion => state.emo_audio = Some(clip),
+    if kind == ClipKind::Reference {
+        stop_reference_preview();
+    }
+    speech().update(move |state| {
+        // The clip is the page's: a file before it that could not be read
+        // is no longer its news.
+        state.error = None;
+        match kind {
+            ClipKind::Reference => state.ref_audio = Some(clip),
+            ClipKind::IndexReference => state.index_ref_audio = Some(clip),
+            ClipKind::Emotion => state.emo_audio = Some(clip),
+        }
     });
 }
 
 /// Drops the reference clip.
 pub fn drop_reference_audio() {
+    stop_reference_preview();
     update(|state| state.ref_audio = None);
+}
+
+/// Drops the reference `WAV` `IndexTTS` spoke in.
+pub fn drop_index_reference_audio() {
+    update(|state| state.index_ref_audio = None);
 }
 
 /// Drops the emotion clip.
@@ -984,6 +1198,68 @@ pub fn drop_emo_audio() {
 fn number<T: std::str::FromStr>(value: &str) -> Option<T> {
     value.trim().parse::<T>().ok()
 }
+
+/// The most audio patches per chunk, as the web Studio sends it: what was
+/// typed, else its 2000, within its field's 10 to 8192.
+fn max_patches(value: &str) -> usize {
+    let patches = value
+        .trim()
+        .parse::<i64>()
+        .unwrap_or(i64::try_from(DEFAULT_MAX_PATCHES).unwrap_or(i64::MAX));
+    usize::try_from(patches)
+        .unwrap_or(MIN_MAX_PATCHES)
+        .clamp(MIN_MAX_PATCHES, MAX_MAX_PATCHES)
+}
+
+/// A seed field as the web Studio sends it: the whole number typed, or
+/// nothing when the field is blank (the server draws one).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TypedSeed {
+    /// Blank.
+    Drawn,
+    /// The whole number typed.
+    Fixed(u64),
+}
+
+impl TypedSeed {
+    /// What the request says of it: the number, or nothing for a drawn one.
+    fn value(self) -> Option<u64> {
+        match self {
+            TypedSeed::Drawn => None,
+            TypedSeed::Fixed(seed) => Some(seed),
+        }
+    }
+}
+
+/// Reads the seed field: `None` when it says anything but a whole number,
+/// which makes no request.
+fn typed_seed(value: &str) -> Option<TypedSeed> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Some(TypedSeed::Drawn);
+    }
+    value.parse::<u64>().ok().map(TypedSeed::Fixed)
+}
+
+/// Whether the page's state can be asked to speak: nothing runs, the text
+/// says something, and a seed typed is a whole number.
+fn askable(state: &SpeechState) -> bool {
+    !state.busy
+        && !state.draft().text.trim().is_empty()
+        && typed_seed(&state.draft().seed).is_some()
+}
+
+/// Whether a press would speak: see `askable`.
+#[must_use]
+pub fn can_generate() -> bool {
+    speech().with(askable)
+}
+
+/// The web Studio's `Max Patches` field: its own value, and its least and
+/// most.
+const DEFAULT_MAX_PATCHES: usize = 2000;
+const MIN_MAX_PATCHES: usize = 10;
+const MAX_MAX_PATCHES: usize = 8192;
 
 /// Whether the synthesis in flight was asked to stop.
 static STOPPED: AtomicBool = AtomicBool::new(false);
@@ -1037,7 +1313,12 @@ pub fn stop() {
         state.streaming = false;
         state.auditioning = false;
         state.sentence = None;
-        state.status = Some("Cancelled".to_owned());
+        // Each engine's workbench says it in its own way.
+        if state.engine == TtsEngine::IndexTts {
+            state.status = Some("Cancelled".to_owned());
+        } else {
+            state.note = Some("Stopped".to_owned());
+        }
     });
 }
 
@@ -1051,16 +1332,17 @@ fn take_stopped() -> bool {
 fn index_tts_without_a_voice() -> bool {
     let without = speech().with(|state| {
         state.engine == TtsEngine::IndexTts
-            && !matches!(state.voice, VoiceChoice::Saved(_))
-            && state.ref_audio.is_none()
+            && state.index_voice.is_none()
+            && state.index_ref_audio.is_none()
             && !state.busy
-            && !state.text.trim().is_empty()
+            && !state.draft().text.trim().is_empty()
     });
     if without {
+        // The server's own refusal, said before it has to.
         update(|state| {
             state.error = Some(
-                "IndexTTS-2.5 needs a saved `.itts_voice` profile or a reference WAV: pick or \
-                 record one under 01 · Speaker Voice."
+                "IndexTTS-2.5 requires a saved `.itts_voice` profile (`voice`) or \
+                 `ref_audio_base64` reference WAV"
                     .to_owned(),
             );
         });
@@ -1074,7 +1356,9 @@ fn index_tts_without_a_voice() -> bool {
 pub struct StreamMeta {
     /// The clip's title (the text's start).
     pub title: String,
-    /// The model id asked.
+    /// The engine speaking.
+    pub engine: TtsEngine,
+    /// The model id the clip is recorded under.
     pub model: String,
     /// The voice the summary names (`voiceId`, else `ref-wav`).
     pub voice: String,
@@ -1115,104 +1399,225 @@ fn millis_as_secs(ms: u64) -> f64 {
     (ms as f64) / 1000.0
 }
 
+/// How long ago `started` was, in seconds.
+fn millis_as_secs_of(started: Instant) -> f64 {
+    millis_as_secs(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX))
+}
+
 /// The request the page's state makes, and what its stream says about
 /// itself: `None` when a synthesis runs already or there is nothing to say.
 /// With a reference clip, `IndexTTS` speaks in it, not in a profile: the web
 /// Studio sends no voice then.
 fn request_of(state: &SpeechState) -> Option<(SpeechRequest, StreamMeta)> {
-    if state.busy || state.text.trim().is_empty() {
+    if !askable(state) {
         return None;
     }
-    let index_tts = state.engine == TtsEngine::IndexTts;
-    // With a reference clip, `IndexTTS` speaks in it, not in a profile:
-    // the web Studio sends no voice then.
-    let voice = match (&state.voice, index_tts && state.ref_audio.is_some()) {
-        (VoiceChoice::Saved(name), false) => Some(name.clone()),
-        _ => None,
-    };
+    let seed = typed_seed(&state.draft().seed)?.value();
+    match state.engine {
+        TtsEngine::VoxCpm => Some(voxcpm_request(state, seed)),
+        TtsEngine::IndexTts => Some(index_tts_request(state, seed)),
+    }
+}
+
+/// `VoxCPM`'s request, field for field as its workbench sends it: the voice
+/// or the preset, the tone, the pacing and the advanced knobs. The clone
+/// wizard's reference clip is never sent: a named voice speaks, as chosen.
+fn voxcpm_request(state: &SpeechState, seed: Option<u64>) -> (SpeechRequest, StreamMeta) {
     let tone = state.active_tone_instruct();
+    let voice = match &state.voice {
+        VoiceChoice::Saved(name) => Some(name.clone()),
+        VoiceChoice::Default | VoiceChoice::Preset(_) => None,
+    };
     let request = SpeechRequest {
-        model: state.engine.id(),
-        input: state.text.trim().to_owned(),
+        // The listed model's id, as the web's workbench sends it; none when
+        // the server lists none, and the server then chooses.
+        model: state.engine.listed_id(),
+        input: state.draft().text.trim().to_owned(),
         voice,
         preset: match &state.voice {
             VoiceChoice::Preset(id) => Some(id.clone()),
             VoiceChoice::Default | VoiceChoice::Saved(_) => None,
         },
         instruct: (!tone.is_empty()).then_some(tone),
-        speed: state.speed,
-        pitch_semitones: (state.pitch.abs() > f32::EPSILON).then_some(state.pitch),
+        speed: state.draft().speed,
+        pitch_semitones: Some(state.pitch),
         preserve_pitch: Some(state.preserve_pitch),
         cfg_value: number::<f32>(&state.cfg),
         inference_timesteps: number::<usize>(&state.steps),
-        temperature: number::<f32>(&state.temperature),
+        temperature: number::<f32>(&state.draft().temperature),
         stream_chunk_patches: number::<usize>(&state.stream_patches),
-        max_tokens: number::<usize>(&state.max_tokens),
+        max_tokens: Some(max_patches(&state.max_tokens)),
         chunk_max_units: number::<usize>(&state.chunk_units),
         auto_chunk: Some(state.auto_chunk),
         use_cfg_zero_star: Some(state.cfg_zero_star),
         trim_silence_vad: Some(state.trim_vad),
-        ref_audio_base64: state.ref_audio.as_ref().map(|audio| audio.base64.clone()),
+        ref_audio_base64: None,
+        emo_audio_base64: None,
+        language: None,
+        emo_vector: None,
+        emo_alpha: None,
+        top_k: None,
+        paragraph_pause_ms: None,
+        sample_rate: None,
+        continuity: None,
+        greedy: None,
+        seed,
+        stream: Some(state.stream),
+        response_format: Some("wav".to_owned()),
+        save_artifact: None,
+    };
+    let meta = StreamMeta {
+        voice: match &state.voice {
+            VoiceChoice::Saved(name) => name.clone(),
+            VoiceChoice::Preset(id) => id.clone(),
+            VoiceChoice::Default => "default".to_owned(),
+        },
+        title: request.input.chars().take(60).collect(),
+        engine: state.engine,
+        // The clip's own record of its engine: the listed id, or the usual.
+        model: state.engine.id(),
+        language: None,
+        speed: state.draft().speed,
+    };
+    (request, meta)
+}
+
+/// `IndexTTS`'s request, the seventeen fields its workbench sends and no
+/// other: the profile, or the reference `WAV` in its place; the emotion, the
+/// language, the pacing and the sampling.
+fn index_tts_request(state: &SpeechState, seed: Option<u64>) -> (SpeechRequest, StreamMeta) {
+    let voice = state.index_voice.clone();
+    let request = SpeechRequest {
+        // As the web's workbench: the listed model, else `indextts-2.5`.
+        model: Some(state.engine.id()),
+        input: state.draft().text.trim().to_owned(),
+        // With a reference clip, `IndexTTS` speaks in it, not in a profile:
+        // the web Studio sends no voice then.
+        voice: if state.index_ref_audio.is_some() {
+            None
+        } else {
+            voice.clone()
+        },
+        preset: None,
+        instruct: None,
+        speed: state.draft().speed,
+        pitch_semitones: None,
+        preserve_pitch: None,
+        cfg_value: None,
+        inference_timesteps: None,
+        temperature: number::<f32>(&state.draft().temperature),
+        stream_chunk_patches: None,
+        max_tokens: None,
+        chunk_max_units: None,
+        auto_chunk: None,
+        use_cfg_zero_star: None,
+        trim_silence_vad: None,
+        ref_audio_base64: state
+            .index_ref_audio
+            .as_ref()
+            .map(|audio| audio.base64.clone()),
         emo_audio_base64: state.emo_audio.as_ref().map(|audio| audio.base64.clone()),
-        language: index_tts.then(|| state.language.clone()),
-        emo: (!state.emo.trim().is_empty()).then(|| state.emo.trim().to_owned()),
+        language: Some(state.language.clone()),
         emo_vector: state
             .emo_vector
             .iter()
             .any(|value| *value > 0.001)
             .then_some(state.emo_vector),
-        emo_alpha: number::<f32>(&state.emo_alpha),
-        top_k: number::<u32>(&state.top_k),
-        paragraph_pause_ms: number::<u32>(&state.paragraph_pause_ms),
-        sample_rate: index_tts.then_some(if state.hifi { 48_000 } else { 22_050 }),
+        emo_alpha: Some(number::<f32>(&state.emo_alpha).unwrap_or(1.0)),
+        // As the web's field reads: a blank or a 0 is its own 3.
+        top_k: Some(
+            number::<u32>(&state.top_k)
+                .filter(|top_k| *top_k > 0)
+                .unwrap_or(3),
+        ),
+        paragraph_pause_ms: Some(number::<u32>(&state.paragraph_pause_ms).unwrap_or(600)),
+        sample_rate: Some(if state.hifi { 48_000 } else { 22_050 }),
         continuity: Some(state.continuity),
         greedy: Some(state.greedy),
-        seed: number::<u64>(&state.seed),
-        stream: state.stream,
-        response_format: "wav".to_owned(),
-        save_artifact: true,
+        seed,
+        stream: None,
+        response_format: None,
+        save_artifact: Some(true),
     };
     let meta = StreamMeta {
-        // The summary names the voice, or the reference clip it speaks in.
-        voice: match &state.voice {
-            VoiceChoice::Saved(name) if !index_tts || state.ref_audio.is_none() => name.clone(),
-            _ => "ref-wav".to_owned(),
-        },
+        // The summary names the profile chosen, or `ref-wav` when none is.
+        voice: voice.unwrap_or_else(|| "ref-wav".to_owned()),
         title: request.input.chars().take(60).collect(),
-        model: request.model.clone(),
-        language: index_tts.then(|| state.language.clone()),
-        speed: state.speed,
+        engine: state.engine,
+        model: request
+            .model
+            .clone()
+            .unwrap_or_else(|| state.engine.default_id().to_owned()),
+        language: Some(state.language.clone()),
+        speed: state.draft().speed,
     };
-    Some((request, meta))
+    (request, meta)
 }
 
 /// Says the text with the engine and the voice chosen, plays the clip, and
-/// adds it to the list. `false` when there is nothing to say, a synthesis
-/// runs already, or `IndexTTS` has no voice to speak in.
+/// adds it to the list: the live stream when the toggle says so. `false`
+/// when there is nothing to say, a synthesis runs already, or `IndexTTS`
+/// has no voice to speak in.
 #[must_use]
 pub fn generate() -> bool {
+    generate_with(None)
+}
+
+/// `VoxCPM`'s ⌘+Enter on its text (the web Studio's own shortcut): whether
+/// this page takes it.
+#[must_use]
+pub fn takes_shortcut() -> bool {
+    speech().with(|state| state.engine != TtsEngine::IndexTts) && stage().get() == Stage::Speak
+}
+
+/// Says the text as the live stream, whatever the toggle says: ⌘+Enter on
+/// the `VoxCPM` text and its Speak Now, as the web Studio's do.
+#[must_use]
+pub fn generate_live() -> bool {
+    generate_with(Some(true))
+}
+
+/// Says the text and keeps it as a WAV, not streamed: `VoxCPM`'s Generate &
+/// Save WAV, whatever the toggle says.
+#[must_use]
+pub fn generate_saved() -> bool {
+    generate_with(Some(false))
+}
+
+/// Says the text; `stream` forces the live stream or the saved WAV over the
+/// toggle.
+fn generate_with(stream: Option<bool>) -> bool {
     if index_tts_without_a_voice() {
         return false;
     }
     let prepared = speech().with(request_of);
-    let Some((request, meta)) = prepared else {
+    let Some((mut request, meta)) = prepared else {
         return false;
     };
+    let live = stream.unwrap_or_else(|| speech().with(|state| state.stream));
+    // `VoxCPM` says whether it streams in its body; `IndexTTS` by its endpoint.
+    if meta.engine == TtsEngine::VoxCpm {
+        request.stream = Some(live);
+    }
     speech().update(|state| {
         state.busy = true;
         state.error = None;
         state.status = None;
         state.summary = None;
+        state.note = None;
+        state.telemetry = None;
     });
-    if speech().with(|state| state.stream) {
+    if live {
         stream_generate(&request, &meta);
         return true;
     }
-    let index_tts = request.model.contains("indextts");
+    let index_tts = meta.engine == TtsEngine::IndexTts;
     STOPPED.store(false, Ordering::Relaxed);
     speech().update(move |state| {
         if index_tts {
             state.status = Some("Synthesizing WAV…".to_owned());
+        } else {
+            state.note = Some("Synthesizing WAV…".to_owned());
         }
     });
     let title = meta.title.clone();
@@ -1224,8 +1629,11 @@ pub fn generate() -> bool {
         speech().update(|state| state.busy = false);
         match outcome {
             Ok(synthesized) => {
-                let clip = clip_of(&title, &synthesized, &request.model).await;
-                playback::play(&clip.id, &clip.url(), None);
+                // The server has just run a model: its state is read again,
+                // as the web Studio does after any model's activity.
+                crate::store::refresh_runtime();
+                let clip = clip_of(&title, &synthesized, &meta.model).await;
+                let vox_telemetry = synthesized.vox_telemetry;
                 let summary = index_tts.then(|| {
                     summary_line(
                         &meta.voice,
@@ -1245,6 +1653,10 @@ pub fn generate() -> bool {
                     if index_tts {
                         state.status = Some("Completed".to_owned());
                         state.summary = summary;
+                    } else {
+                        state.note = Some("WAV ready".to_owned());
+                        state.telemetry = Some(vox_telemetry)
+                            .filter(|telemetry| *telemetry != api::speech::VoxTelemetry::default());
                     }
                 });
                 load_peaks(&clip).await;
@@ -1252,9 +1664,7 @@ pub fn generate() -> bool {
             }
             Err(error) => speech().update(move |state| {
                 state.error = Some(error.to_string());
-                if index_tts {
-                    state.status = Some("Failed".to_owned());
-                }
+                set_failed(state, index_tts);
             }),
         }
     });
@@ -1264,7 +1674,7 @@ pub fn generate() -> bool {
 /// Says `request` with `stream: true`: the PCM plays on the speaker as it
 /// arrives, and what arrived becomes the latest clip, a WAV this device keeps.
 fn stream_generate(request: &SpeechRequest, meta: &StreamMeta) {
-    let index_tts = request.model.contains("indextts");
+    let index_tts = meta.engine == TtsEngine::IndexTts;
     STOPPED.store(false, Ordering::Relaxed);
     MUTED.store(false, Ordering::Relaxed);
     speech().update(|state| {
@@ -1275,6 +1685,9 @@ fn stream_generate(request: &SpeechRequest, meta: &StreamMeta) {
         state.error = None;
         if index_tts {
             state.status = Some("Connecting to IndexTTS stream…".to_owned());
+        } else {
+            state.note = Some("Streaming 48 kHz PCM…".to_owned());
+            state.telemetry = None;
         }
     });
     // The stream is opened from a task, not from the press that asked for it:
@@ -1339,9 +1752,11 @@ impl From<StreamItem> for Done {
     reason = "the receiver is owned by the task that reads it to its end"
 )]
 pub fn audition(mut items: tokio::sync::mpsc::Receiver<StreamItem>, meta: &StreamMeta) {
-    let index_tts = meta.model.contains("indextts");
+    let index_tts = meta.engine == TtsEngine::IndexTts;
     let meta = meta.clone();
     runner::root_spawn(async move {
+        let started = Instant::now();
+        let mut first_chunk_ms: Option<u64> = None;
         let mut bytes: Vec<u8> = Vec::new();
         let mut sample_rate = 48_000_u32;
         let mut failure: Option<String> = None;
@@ -1359,6 +1774,9 @@ pub fn audition(mut items: tokio::sync::mpsc::Receiver<StreamItem>, meta: &Strea
                 StreamItem::Started {
                     sample_rate: rate, ..
                 } => {
+                    // The answer's head came: the server is running a model,
+                    // and its state is read again, as the web Studio does.
+                    crate::store::refresh_runtime();
                     sample_rate = rate;
                     let (player, failure) = match PcmPlayer::start(rate) {
                         Ok(player) => (Some(Arc::new(player)), None),
@@ -1378,6 +1796,9 @@ pub fn audition(mut items: tokio::sync::mpsc::Receiver<StreamItem>, meta: &Strea
                 }
                 StreamItem::Chunk(chunk) => {
                     bytes.extend_from_slice(&chunk);
+                    if !index_tts && first_chunk_ms.is_none() {
+                        first_chunk_ms = Some(note_first_piece(started));
+                    }
                     if !MUTED.load(Ordering::Relaxed)
                         && let Some(player) = live_player()
                     {
@@ -1411,37 +1832,90 @@ pub fn audition(mut items: tokio::sync::mpsc::Receiver<StreamItem>, meta: &Strea
         if let Some(message) = failure {
             speech().update(move |state| {
                 state.error = Some(message);
-                if index_tts {
-                    state.status = Some("Failed".to_owned());
-                }
+                set_failed(state, index_tts);
             });
             return;
+        }
+        crate::store::refresh_runtime();
+        if !index_tts {
+            note_stream_end(started, first_chunk_ms, &bytes, sample_rate);
         }
         let clip = keep_streamed_clip(&bytes, sample_rate, &meta).await;
         if let Some(clip) = clip.as_ref() {
             load_peaks(clip).await;
         }
         if index_tts {
-            // The summary is the `done`'s to write, as the web Studio's is.
-            let summary = done.map(|done| {
-                summary_line(
-                    &meta.voice,
-                    meta.language.as_deref(),
-                    meta.speed,
-                    done.sample_rate,
-                    done.duration_ms
-                        .or_else(|| clip.as_ref().and_then(|clip| clip.duration_ms)),
-                    done.elapsed_ms,
-                    done.first_segment_ms,
-                )
-            });
-            speech().update(move |state| {
-                state.status = Some("Completed".to_owned());
-                state.summary = summary;
-            });
+            write_summary(&meta, done, clip.as_ref());
         }
         load_clips().await;
     });
+}
+
+/// How long the first piece of a stream took to arrive, in milliseconds, as
+/// the web Studio notes it while the stream plays.
+fn note_first_piece(started: Instant) -> u64 {
+    let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    speech().update(move |state| {
+        state.note = Some(format!("Playing live · TTFA {ms}ms"));
+    });
+    ms
+}
+
+/// The web Studio's measures of a stream once it ended: how long its first
+/// piece took, how long the audio is, and the realtime factor (0 when nothing
+/// arrived, as the web's); its note says how long the audio is.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "a stream's byte count fits a double exactly"
+)]
+fn note_stream_end(started: Instant, first_chunk_ms: Option<u64>, bytes: &[u8], sample_rate: u32) {
+    let secs = bytes.len() as f64 / (2.0 * f64::from(sample_rate));
+    let rtf = if secs > 0.0 {
+        millis_as_secs_of(started) / secs
+    } else {
+        0.0
+    };
+    let telemetry = api::speech::VoxTelemetry {
+        ttfa_ms: first_chunk_ms,
+        rtf: Some(format!("{rtf:.2}×")),
+        duration_secs: Some(format!("{secs:.2}s")),
+        peak: None,
+    };
+    speech().update(move |state| {
+        state.telemetry = Some(telemetry);
+        state.note = Some(format!("Stream complete · {secs:.2}s"));
+    });
+}
+
+/// The summary line of an `IndexTTS` stream, written by its `done` as the
+/// web Studio's is; a clip without a `done` is summarised by what was kept.
+fn write_summary(meta: &StreamMeta, done: Option<Done>, clip: Option<&Clip>) {
+    let summary = done.map(|done| {
+        summary_line(
+            &meta.voice,
+            meta.language.as_deref(),
+            meta.speed,
+            done.sample_rate,
+            done.duration_ms
+                .or_else(|| clip.and_then(|clip| clip.duration_ms)),
+            done.elapsed_ms,
+            done.first_segment_ms,
+        )
+    });
+    speech().update(move |state| {
+        state.status = Some("Completed".to_owned());
+        state.summary = summary;
+    });
+}
+
+/// Marks a synthesis failed: the `IndexTTS` status says so, the `VoxCPM`
+/// note does.
+fn set_failed(state: &mut SpeechState, index_tts: bool) {
+    if index_tts {
+        state.status = Some("Failed".to_owned());
+    } else {
+        state.note = Some("Failed".to_owned());
+    }
 }
 
 /// Keeps what a stream played as a WAV this device holds, and makes it the
@@ -1484,6 +1958,9 @@ async fn keep_streamed_clip(bytes: &[u8], sample_rate: u32, meta: &StreamMeta) -
 /// to Text to Speech.
 #[must_use]
 pub fn save_voice() -> bool {
+    if speech().with(|state| state.saving_voice) {
+        return false;
+    }
     let prepared = speech().with(|state| {
         let display = state.save_name.trim();
         if display.is_empty() {
@@ -1493,34 +1970,201 @@ pub fn save_voice() -> bool {
         Some((
             display.to_owned(),
             audio.base64.clone(),
+            state.clone_mode,
             (!state.prompt_text.trim().is_empty()).then(|| state.prompt_text.trim().to_owned()),
         ))
     });
-    let Some((display, base64, prompt_text)) = prepared else {
+    let Some((display, base64, mode, transcript)) = prepared else {
         speech().update(|state| {
             state.error =
                 Some("Pick a reference clip and type a name to save the voice.".to_owned());
         });
         return false;
     };
+    // The transcript is what makes a high-fidelity clone one.
+    let prompt_text = match (mode, transcript) {
+        (CloneMode::HighFidelity, None) => {
+            speech().update(|state| {
+                state.error = Some(
+                    "High-fidelity transcript cloning requires the verbatim transcript.".to_owned(),
+                );
+            });
+            return false;
+        }
+        (CloneMode::HighFidelity, transcript) => transcript,
+        (CloneMode::Fast, _) => None,
+    };
     let slug = slugify_voice_name(&display);
+    // The error of an attempt before, if any, goes with this one.
+    update(|state| {
+        state.error = None;
+        state.saving_voice = true;
+    });
     runner::root_spawn(async move {
         match api::speech::save_voice(&slug, Some(&display), None, &base64, prompt_text.as_deref())
             .await
         {
             Ok(()) => {
                 speech().update(move |state| {
+                    state.saving_voice = false;
                     state.save_name.clear();
-                    state.prompt_text.clear();
+                    // The clip and what it says stay, as the web's do, for
+                    // the next voice off them.
                     state.voice = VoiceChoice::Saved(slug.clone());
                 });
                 stage().set(Stage::Speak);
                 load_voices().await;
             }
-            Err(error) => speech().update(move |state| state.error = Some(error.to_string())),
+            Err(error) => speech().update(move |state| {
+                state.saving_voice = false;
+                state.error = Some(error.to_string());
+            }),
         }
     });
     true
+}
+
+/// Picks how the reference clip is cloned.
+pub fn pick_clone_mode(mode: CloneMode) {
+    update(move |state| state.clone_mode = mode);
+}
+
+/// Starts recording the reference clip from the microphone; the meter follows
+/// it.
+pub fn start_clone_recording() {
+    if speech().with(|state| state.clone_meter.recording) {
+        return;
+    }
+    runner::root_spawn(async move {
+        match Microphone::open().await {
+            Ok(recorder) => {
+                Microphone::hold(recorder);
+                speech().update(|state| {
+                    state.clone_meter = MicMeter::started();
+                    state.error = None;
+                });
+                super::mic::follow(|noted| {
+                    speech().update(move |state| state.clone_meter = noted);
+                })
+                .await;
+                speech().update(|state| state.clone_meter.recording = false);
+            }
+            Err(error) => speech().update(move |state| state.error = Some(error)),
+        }
+    });
+}
+
+/// Stops recording and takes what was said as the reference clip.
+pub fn stop_clone_recording() {
+    let Some(recorder) = Microphone::take() else {
+        speech().update(|state| state.clone_meter.recording = false);
+        return;
+    };
+    runner::root_spawn(async move {
+        match super::off_thread(move || recorder.stop()).await {
+            Ok(recording) if recording.duration().is_zero() => speech().update(|state| {
+                state.error = Some("No audio captured from microphone.".to_owned());
+            }),
+            Ok(recording) => {
+                stop_reference_preview();
+                let name = format!("tensa-studio-recording-{}.wav", api::dto::make_id(""));
+                let clip = ReferenceAudio::kept(
+                    name,
+                    &recording.wav(),
+                    Some(recording.duration().as_secs_f64()),
+                )
+                .await;
+                speech().update(move |state| state.ref_audio = Some(clip));
+            }
+            Err(error) => speech().update(move |state| state.error = Some(error)),
+        }
+    });
+}
+
+/// Whether the clip made last can be cloned from: under `VoxCPM`, whose
+/// workbench offers it, and a clip `VoxCPM` made (the web's Clone This Voice).
+#[must_use]
+pub fn can_clone_latest() -> bool {
+    speech().with(|state| {
+        state.engine == TtsEngine::VoxCpm
+            && state
+                .latest
+                .as_ref()
+                .is_some_and(|clip| clip_belongs(clip, TtsEngine::VoxCpm))
+    })
+}
+
+/// Puts the clip made last forward as the reference clip and opens the
+/// cloning wizard on it (the web's Clone This Voice).
+pub fn clone_latest() {
+    if !can_clone_latest() {
+        return;
+    }
+    let Some(clip) = speech().with(|state| state.latest.clone()) else {
+        return;
+    };
+    runner::root_spawn(async move {
+        let bytes = match &clip.source {
+            ClipSource::Artifact(id) => api::speech::artifact(id).await.ok(),
+            ClipSource::File(path) => tokio::fs::read(path).await.ok(),
+        };
+        let Some(bytes) = bytes else {
+            speech().update(|state| {
+                state.error = Some("The clip made last could not be read.".to_owned());
+            });
+            return;
+        };
+        let decoded = super::off_thread(move || {
+            to_wav(&bytes, Some("wav")).map_err(|error| error.to_string())
+        })
+        .await;
+        match decoded {
+            Ok(decoded) => {
+                stop_reference_preview();
+                let clip =
+                    ReferenceAudio::kept("voxcpm2-speech.wav".to_owned(), &decoded.wav, None).await;
+                speech().update(move |state| state.ref_audio = Some(clip));
+                stage().set(Stage::Clone);
+            }
+            Err(error) => speech().update(move |state| {
+                state.error = Some(format!("The clip made last could not be used: {error}"));
+            }),
+        }
+    });
+}
+
+/// The reference clip at hand, as the player knows it while it plays.
+pub const REFERENCE_ID: &str = "clone-reference";
+
+/// Ends the reference clip's preview, when it plays: the clip at hand is
+/// going, or another takes its place.
+fn stop_reference_preview() {
+    if crate::audio::playback::is_current(REFERENCE_ID) {
+        crate::audio::playback::stop();
+    }
+}
+
+/// Plays the reference clip at hand, or pauses it while it plays: the web's
+/// player under the ready note. Nothing while the clip has no file to play.
+pub fn toggle_reference_preview() {
+    let Some(url) = reference_url() else {
+        return;
+    };
+    crate::audio::playback::toggle(&playback::Clip::new(REFERENCE_ID, &url, "Reference clip"));
+}
+
+/// Where the reference clip at hand is written for the player, when it is.
+#[must_use]
+pub fn reference_url() -> Option<String> {
+    speech().with(|state| state.ref_audio.as_ref().and_then(|clip| clip.url.clone()))
+}
+
+/// Chooses a saved voice to speak in and returns to Text to Speech (the
+/// web's Use).
+pub fn use_saved_voice(name: &str) {
+    let name = name.to_owned();
+    update(move |state| state.voice = VoiceChoice::Saved(name));
+    stage().set(Stage::Speak);
 }
 
 /// `display` as a voice's slug name, as the web Studio makes it: lower-case,
@@ -1566,13 +2210,7 @@ fn base36(mut n: u64) -> String {
 /// counter (nothing security-sensitive rides on it).
 #[must_use]
 pub fn roll_seed() -> String {
-    static ROLLS: AtomicU64 = AtomicU64::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_nanos());
-    let mixed = u64::try_from(nanos).unwrap_or(0)
-        ^ ROLLS.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
-    (mixed % 1_000_000).to_string()
+    crate::store::chance::below(1_000_000).to_string()
 }
 
 /// Deletes a saved cloned voice; the default voice is chosen again if it was
@@ -1596,15 +2234,13 @@ pub fn delete_voice(name: &str) {
 
 /// Previews how the text at hand splits into chunks.
 pub fn preview_chunks() {
+    // Whatever the text is, as the web's button posts it.
     let (text, units) = speech().with(|state| {
         (
-            state.text.trim().to_owned(),
+            state.draft().text.trim().to_owned(),
             state.chunk_units.trim().parse::<usize>().ok(),
         )
     });
-    if text.is_empty() {
-        return;
-    }
     runner::root_spawn(async move {
         match api::speech::chunk_preview(&text, units).await {
             Ok(chunks) => speech().update(|state| state.chunks = chunks),
@@ -1639,7 +2275,7 @@ async fn clip_of(title: &str, synthesized: &api::speech::Synthesized, model: &st
 
 /// Plays or stops a clip.
 pub fn toggle(clip: &Clip) {
-    playback::toggle(&clip.id, &clip.url());
+    playback::toggle(&playback::Clip::new(&clip.id, clip.url(), &clip.title));
 }
 
 /// Saves the latest clip where the user chooses.
@@ -1653,16 +2289,17 @@ pub fn save_latest() {
 /// Saves a clip where the user chooses.
 pub fn save_clip(clip: &Clip) {
     let clip = clip.clone();
-    let file_name = format!("{}.wav", runner::sanitize(&clip.title));
+    let file_name = download_name(&clip);
     runner::root_spawn(async move {
-        let dialog = SaveDialog::new()
-            .file_name(file_name)
-            .filter(FileFilter::new("WAV", ["wav"]))
-            .title("Save the clip");
-        let Some(path) = pick_save_path(dialog).await.unwrap_or_else(|error| {
-            log::warn!("save clip: {error}");
-            None
-        }) else {
+        let Some(path) = ask_where_to_save(
+            "save clip",
+            file_dialog()
+                .file_name(file_name)
+                .filter(FileFilter::new("WAV", ["wav"]))
+                .title("Save the clip"),
+        )
+        .await
+        else {
             return;
         };
         let bytes = if let Some(artifact_id) = clip.artifact_id() {
@@ -1683,6 +2320,30 @@ pub fn save_clip(clip: &Clip) {
             speech().update(|state| state.error = Some(error));
         }
     });
+}
+
+/// The file name a clip saves under, as the web Studio's downloads are
+/// named: the clip made last by its engine (`voxcpm2-speech.wav`,
+/// `indextts-speech.wav`), a kept one by its id's start (`voxcpm-1a2b3c4d.wav`).
+#[must_use]
+pub fn download_name(clip: &Clip) -> String {
+    let index = clip_belongs(clip, TtsEngine::IndexTts);
+    let latest = speech().with(|state| {
+        state
+            .latest
+            .as_ref()
+            .is_some_and(|latest| latest.id == clip.id)
+    });
+    if latest {
+        return if index {
+            "indextts-speech.wav"
+        } else {
+            "voxcpm2-speech.wav"
+        }
+        .to_owned();
+    }
+    let id: String = clip.id.chars().take(8).collect();
+    format!("{}-{id}.wav", if index { "indextts" } else { "voxcpm" })
 }
 
 async fn read_bytes(path: std::path::PathBuf) -> Vec<u8> {
@@ -1802,29 +2463,33 @@ mod tests {
         assert_eq!(custom.active_tone_instruct(), "warm radio host");
     }
 
+    /// The page's state saying `script` under `VoxCPM`.
+    fn saying(script: &str) -> SpeechState {
+        SpeechState {
+            drafts: [
+                EngineDraft {
+                    text: script.to_owned(),
+                    ..EngineDraft::default()
+                },
+                EngineDraft::indextts(),
+            ],
+            ..SpeechState::default()
+        }
+    }
+
     #[test]
     fn test_should_guard_the_annotation_and_tell_verse() {
         let plain = SpeechState::default();
         assert!(plain.can_annotate());
         assert!(!plain.is_poetry());
-        let empty = SpeechState {
-            text: "  ".to_owned(),
-            ..SpeechState::default()
-        };
-        assert!(!empty.can_annotate());
-        let controlled = SpeechState {
-            text: "Hi [[emo=高兴:0.6]]".to_owned(),
-            ..SpeechState::default()
-        };
+        // `IndexTTS`'s own opening script holds controls: not annotated again.
+        assert!(!saying(INDEX_SAMPLE).can_annotate());
+        assert!(!saying("  ").can_annotate());
         assert!(
-            !controlled.can_annotate(),
+            !saying("Hi [[emo=高兴:0.6]]").can_annotate(),
             "a script with a control is not annotated again"
         );
-        let poem = SpeechState {
-            text: "a\n\nb".to_owned(),
-            ..SpeechState::default()
-        };
-        assert!(poem.is_poetry());
+        assert!(saying("a\n\nb").is_poetry());
     }
 
     #[test]
@@ -1877,6 +2542,7 @@ mod tests {
             name: "a.wav".to_owned(),
             base64: String::new(),
             duration_secs: Some(1.46),
+            url: None,
         };
         assert_eq!(named.label(), "a.wav (1.5s)");
         let plain = ReferenceAudio {
@@ -1890,5 +2556,68 @@ mod tests {
     fn test_should_roll_a_seed_under_a_million() {
         let seed = roll_seed().parse::<u64>().unwrap();
         assert!(seed < 1_000_000);
+    }
+
+    #[test]
+    fn test_should_send_the_max_patches_as_the_web_field_does() {
+        // What was typed, else its own 2000, within its 10 to 8192.
+        assert_eq!(max_patches("512"), 512);
+        assert_eq!(max_patches(""), DEFAULT_MAX_PATCHES);
+        assert_eq!(max_patches("abc"), DEFAULT_MAX_PATCHES);
+        assert_eq!(max_patches("-4"), MIN_MAX_PATCHES);
+        assert_eq!(max_patches("99999"), MAX_MAX_PATCHES);
+        // Not a number to the web either (`Number("99_999")` is NaN).
+        assert_eq!(max_patches("99_999"), DEFAULT_MAX_PATCHES);
+    }
+
+    #[test]
+    fn test_should_speak_for_a_blank_or_whole_seed_and_not_for_anything_else() {
+        let mut state = SpeechState::default();
+        assert!(askable(&state));
+        assert_eq!(typed_seed("").map(TypedSeed::value), Some(None));
+        assert_eq!(typed_seed(" 42 ").map(TypedSeed::value), Some(Some(42)));
+        state.draft_mut().seed = "42".to_owned();
+        assert!(askable(&state));
+        // Not whole numbers: no request, and the page's button is inert.
+        for typed in ["1.5", "-1", "1e6", "twelve"] {
+            state.draft_mut().seed = typed.to_owned();
+            assert_eq!(typed_seed(typed), None, "{typed}");
+            assert!(!askable(&state), "{typed}");
+        }
+        state.draft_mut().seed.clear();
+        // Nothing to say, or a synthesis running: the same.
+        state.draft_mut().text.clear();
+        assert!(!askable(&state));
+        state.draft_mut().text = "Hello".to_owned();
+        state.busy = true;
+        assert!(!askable(&state));
+    }
+
+    #[test]
+    fn test_should_keep_each_engines_script_and_temperature_apart() {
+        let mut state = SpeechState::default();
+        assert_eq!(state.draft().text, SAMPLE_TEXTS[1].1);
+        assert_eq!(state.draft().temperature, "1.0");
+        // What is written under one engine stays there under the other.
+        state.draft_mut().text = "Hello there".to_owned();
+        state.engine = TtsEngine::IndexTts;
+        assert_eq!(state.draft().text, INDEX_SAMPLE);
+        assert_eq!(state.draft().temperature, "0.8");
+        // Two paragraphs, a blank line between, as the web's sample.
+        assert!(
+            INDEX_SAMPLE.contains("。\n\n[[emo=高兴:0.55]]"),
+            "{INDEX_SAMPLE}"
+        );
+        assert!(!INDEX_SAMPLE.contains('\\'), "{INDEX_SAMPLE}");
+        state.engine = TtsEngine::VoxCpm;
+        assert_eq!(state.draft().text, "Hello there");
+        assert_eq!(
+            history_words(TtsEngine::VoxCpm),
+            ("Recent History", "No generated clips yet.")
+        );
+        assert_eq!(
+            history_words(TtsEngine::IndexTts),
+            ("Recent IndexTTS Clips", "No IndexTTS clips yet.")
+        );
     }
 }

@@ -23,7 +23,7 @@ pub struct SseEvent {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SseError {
     /// The server refused the request.
-    #[error("HTTP {status}: {body}")]
+    #[error("{}", super::client::explain(status, body))]
     Http {
         /// The status code.
         status: u16,

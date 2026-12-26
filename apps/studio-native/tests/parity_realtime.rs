@@ -302,11 +302,16 @@ fn start_at(server: &Server) -> Headless {
         vec![("POST http://127.0.0.1:8420/v1/realtime/chat", ok(CHAT_OK))],
     );
     app.press("role:button[Chat]").unwrap();
-    app.press("role:button[Settings]").unwrap();
+    app.press("role:button[Toggle parameters drawer]").unwrap();
     app.wait_for("label:Server").unwrap();
     app.clear("label:Server").unwrap();
     app.type_text("label:Server", &server.url).unwrap();
-    app.press("role:button[Save]").unwrap();
+    // Enter puts the server as typed to use, as closing the drawer does.
+    app.press_key("enter").unwrap();
+    app.wait_until("the drawer closed", WAIT, |screen| {
+        !screen.matches("text:Parameters").unwrap()
+    })
+    .unwrap();
     app.press("role:button[Realtime]").unwrap();
     app.wait_for("role:button[Start Full-Duplex Call]").unwrap();
     app
@@ -482,7 +487,7 @@ fn picking_a_wav_runs_the_thinker_without_a_second_press() {
     app.wait_for("role:button[Upload WAV]").unwrap();
     let file = std::env::temp_dir().join("tensa-studio-parity-clip.wav");
     std::io::Write::write_all(&mut std::fs::File::create(&file).unwrap(), b"RIFFparity").unwrap();
-    app.on_pick_paths(vec![file]).unwrap();
+    app.on_open_dialog(vec![file]).unwrap();
     app.press("role:button[Upload WAV]").unwrap();
     // The pick is the run: the request goes out with the clip, and no "Run
     // Thinker" press is needed. (The busy look — "Running Thinker..." and the
@@ -497,7 +502,16 @@ fn picking_a_wav_runs_the_thinker_without_a_second_press() {
     app.wait_for("text:The clip says hello.").unwrap();
     app.wait_for_gone("text:Running Thinker...", WAIT).unwrap();
     app.wait_for("role:button[Upload WAV]").unwrap();
-    app.wait_for("role:button[Run Thinker]").unwrap();
+    // The web's card has no second button: the WAV picked runs the thinker,
+    // and only another pick runs it again.
+    assert_eq!(app.screen().count("role:button[Run Thinker]").unwrap(), 0);
+    // Nor a label over the instruction field: its placeholder says it.
+    assert_eq!(
+        app.screen()
+            .count("label:Optional trailing instruction (e.g. Answer in one sentence)")
+            .unwrap(),
+        1
+    );
 }
 
 #[test]

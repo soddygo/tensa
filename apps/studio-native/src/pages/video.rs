@@ -1,6 +1,8 @@
 //! The Video page: what to show and how, on the left; the clip shown and
 //! the stages of the one rendering, in the middle; the clips the server
-//! kept, to show again, start from or delete, on the right.
+//! kept, to show again, start from or delete, on the right. `LTX-2.5` and
+//! `Wan 2.2` are each asked in their own words, as the web Studio's page
+//! asks them.
 
 use std::{cmp::Ordering, rc::Rc};
 
@@ -9,11 +11,11 @@ use nsh_core::prelude::*;
 
 use crate::{
     api::media::VideoQuality,
-    store::video::{self, VideoEntry, VideoState},
+    store::video::{self, VideoEntry, VideoModel, VideoState},
     ui::{
+        area::{AreaStyle, area},
         controls::{ghost_icon_button, ghost_row_button, secondary_button, toggle_field},
-        form::{bound_area, bound_field},
-        icons::{IconName, Tint, icon},
+        icons::{IconName, Tint, icon, spinning},
         palette,
         parts::{self, MONO, job_progress},
         web,
@@ -31,124 +33,502 @@ pub fn video_page() -> impl IntoElement {
         .child(gallery())
 }
 
-/// The column's head: the serif title, what the model is, and its badge.
+/// Whether a `Wan 2.2` model is the one a clip is asked of.
+fn wan_chosen() -> bool {
+    video::active_model().is_some_and(|model| model.is_wan())
+}
+
+/// The column's head: the serif title and what the model is.
 fn column_head() -> impl IntoElement {
+    let model = computed(video::active_model);
+    // The web's head of the column: `mb-3 flex items-start justify-between`,
+    // the title on a 28-point line and its line under it on a 16-point one,
+    // inside the column's own scroll.
     view()
         .w_full()
-        .flex_row()
-        .items_start()
-        .justify_between()
-        .gap_2()
-        .p_4()
-        .border_b_1()
-        .border_b_color(palette::border_soft())
-        .child(
-            view()
-                .flex_1()
-                .min_w_0()
-                .flex_col()
-                .gap_0p5()
-                .items_start()
-                .child(
-                    text("LTX-2.5 Video Studio")
-                        .text_size(px(16.0))
-                        .font_family(parts::SERIF)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette::text()),
-                )
-                .child(
-                    text("Joint 22B DiT video + synchronized 48 kHz stereo audio")
-                        .text_size(px(11.0))
-                        .number_of_lines(2)
-                        .text_color(palette::text_muted()),
-                ),
-        )
-        .child(view().flex_shrink_0().child(web::mono_badge(move || {
-            SharedString::from(video::model_id())
-        })))
-}
-fn form() -> impl IntoElement {
-    view()
-        .w(px(340.0))
         .flex_col()
+        .items_start()
+        .mb_3()
+        .child(web::heading(
+            text(move || SharedString::from(title_of(model.get().as_ref())))
+                .text_size(px(18.0))
+                .line_height(px(28.0))
+                .font_family(parts::SERIF)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette::text()),
+        ))
+        .child(
+            text(move || SharedString::from(tagline_of(model.get().as_ref())))
+                .text_size(px(11.0))
+                .line_height(px(16.0))
+                .number_of_lines(2)
+                .text_color(palette::text_muted()),
+        )
+}
+
+/// The column's title, as the web Studio words it: `Wan 2.2`'s while a Wan
+/// model is the one asked of, else `Video Studio`.
+fn title_of(model: Option<&VideoModel>) -> &'static str {
+    match model {
+        Some(model) if model.is_wan() => "Wan 2.2 Video Studio",
+        _ => "Video Studio",
+    }
+}
+
+/// What the model is, under the title, as the web Studio says of it.
+fn tagline_of(model: Option<&VideoModel>) -> &'static str {
+    match model {
+        Some(model) if model.is_wan() => {
+            if model.is_5b() {
+                "Apache 2.0 TI2V-5B · 48ch 16× 3D VAE"
+            } else {
+                "Apache 2.0 A14B MoE FP8 · Native Ada/Metal I2V & T2V"
+            }
+        }
+        _ => "Joint 22B DiT video + synchronized 48 kHz stereo audio",
+    }
+}
+
+fn form() -> impl IntoElement {
+    // Only the model decides which knobs show: a view rebuilt on every
+    // keystroke would take the keyboard from the prompt.
+    let wan = computed(wan_chosen);
+    view()
+        // The web's aside: `bg-[#F5F3EC]/70 p-4`, its head inside the scroll.
+        .w(px(360.0))
         .min_h_0()
         .flex_shrink_0()
-        .bg(palette::card())
+        .bg(AdaptiveColor::rgb(0x00F5_F3EC, 0x0018_1616).opacity(0.7))
         .border_r_1()
         .border_r_color(palette::border_page())
-        .overflow_hidden()
-        .child(column_head())
         .child(
             scroll().flex_1().child(
-                view()
-                    .w_full()
-                    .flex_col()
-                    .gap_3()
-                    .p_4()
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                text("Prompt")
-                                    .text_sm()
-                                    .text_color(move || theme().foreground),
-                            )
-                            .child(
-                                text("⌘+Enter to generate")
-                                    .text_xs()
-                                    .text_color(move || theme().muted_foreground),
-                            ),
-                    )
-                    .child(bound_area(
-                        video::video,
-                        "Describe camera motion, lighting, subject, and ambient sound…",
-                        120.0,
-                        |state| state.prompt.clone(),
-                        |state, value| state.prompt = value,
-                    ))
-                    .child(preset_chips())
-                    .child(field_label("Quality / Speed Preset"))
-                    .child(quality_cards())
-                    .child(size_and_frames())
-                    .child(final_output())
-                    .child(toggle_card(
-                        "Two-Stage ×2 Spatial Upscale",
-                        "Upscale Stage-1 latents ×2 and refine high-frequency detail",
-                        || video::video().with(|state| state.two_stage),
-                        |on| video::update(move |state| state.two_stage = on),
-                        || true,
-                    ))
-                    .child(toggle_card(
-                        "Fast 2-Step Stage-2 Refinement",
-                        "Distilled 2-step sigma schedule (~33% faster Stage-2)",
-                        || video::video().with(|state| state.fast_stage2),
-                        |on| video::update(move |state| state.fast_stage2 = on),
-                        || video::video().with(|state| state.two_stage),
-                    ))
-                    .child(toggle_card(
-                        "Synchronized 48 kHz Stereo Audio",
-                        "Joint audio-video DiT generation muxed directly into MP4",
-                        || video::video().with(|state| state.enable_audio),
-                        |on| video::update(move |state| state.enable_audio = on),
-                        || true,
-                    ))
-                    .child(image_to_video())
-                    .child(when(
-                        move || video::video().with(|state| state.error.is_some()),
-                        || {
-                            text(move || {
-                                video::video().with(|state| state.error.clone().unwrap_or_default())
-                            })
-                            .text_xs()
-                            .text_color(move || theme().destructive)
-                        },
-                    ))
-                    // The stages and the progress show on the stage, over the clip.
-                    .child(actions()),
+                view().w_full().flex_col().p_4().child(column_head()).child(
+                    view()
+                        .w_full()
+                        .flex_col()
+                        .gap_3()
+                        .child(model_choice())
+                        .child(first_frame())
+                        // The web's prompt block (`space-y-2`): its name, the
+                        // field — on a line of the page's text, 6 under it —
+                        // and the presets.
+                        .child(
+                            view()
+                                .w_full()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            text("Prompt")
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(palette::text_body),
+                                        )
+                                        .child(
+                                            text("⌘+Enter to generate")
+                                                .text_size(px(10.0))
+                                                .font_family(MONO)
+                                                .text_color(palette::text_subtle),
+                                        ),
+                                )
+                                .child(
+                                    web::takes_page_shortcut(area(
+                                        video::video,
+                                        "Describe camera motion, lighting, subject, and action...",
+                                        AreaStyle::CARD_RELAXED,
+                                        4,
+                                        |state| state.prompt.clone(),
+                                        |state, value| state.prompt = value,
+                                    ))
+                                    .mb(px(6.0)),
+                                )
+                                .child(preset_chips()),
+                        )
+                        // The web's controls stand `mt-4` under it: 4 over
+                        // the form's 12.
+                        .child(view().w_full().mt_1().child(dynamic(move || {
+                            if wan.get() {
+                                wan_controls().into_element()
+                            } else {
+                                ltx_controls().into_element()
+                            }
+                        })))
+                        .child(when(
+                            move || video::video().with(|state| state.error.is_some()),
+                            || {
+                                text(move || {
+                                    video::video()
+                                        .with(|state| state.error.clone().unwrap_or_default())
+                                })
+                                .text_xs()
+                                .text_color(move || theme().destructive)
+                            },
+                        ))
+                        // The stages and the progress show on the stage, over the clip.
+                        .child(actions()),
+                ),
             ),
         )
+}
+
+/// The model a clip is asked of, among those the server lists with the
+/// `video` capability; what to pull while it lists none, as the web Studio
+/// says. Only a change in the list rebuilds the choice, so a popup stays open
+/// while the rest of the runtime's state moves.
+fn model_choice() -> impl IntoElement {
+    let models = computed(video::models);
+    // The web's label stands over the chooser and over its word that there
+    // is no model alike.
+    view()
+        .flex_col()
+        .gap_1()
+        .items_start()
+        .child(field_label("Video Model"))
+        .child(dynamic(move || {
+            let models = models.get();
+            if models.is_empty() {
+                return view()
+                    .p_3()
+                    .rounded(px(12.0))
+                    .border_1()
+                    .border_dashed()
+                    .border_color(palette::border_soft())
+                    .child(
+                        text(
+                            "No video model cached. Run tensa pull wan-2.2-fp8 or tensa pull ltx.",
+                        )
+                        .text_size(px(11.0))
+                        .text_color(palette::text_muted()),
+                    )
+                    .into_element();
+            }
+            let items = models
+                .iter()
+                .map(|model| {
+                    (
+                        SharedString::from(model.id.clone()),
+                        SharedString::from(model.option()),
+                    )
+                })
+                .collect();
+            web::small_choice(
+                move || video::active_model().map(|model| SharedString::from(model.id)),
+                items,
+                "Video Model",
+                "Video Model",
+                |picked: &SharedString| video::pick_model(picked.as_str()),
+            )
+            .into_element()
+        }))
+}
+
+/// What an `LTX-2.5` clip is asked with: the quality preset, the size and
+/// the frames, the stages and the sound, and the frames to start and end at.
+fn ltx_controls() -> impl IntoElement {
+    view()
+        .flex_col()
+        .gap_3()
+        .child(field_label("Quality / Speed Preset"))
+        .child(quality_cards())
+        .child(size_and_frames())
+        .child(final_output())
+        .child(toggle_card(
+            "Two-Stage ×2 Spatial Upscale",
+            "Upscale Stage-1 latents ×2 and refine high-frequency detail",
+            || video::video().with(|state| state.two_stage),
+            |on| video::update(move |state| state.two_stage = on),
+            || true,
+        ))
+        .child(toggle_card(
+            "Fast 2-Step Stage-2 Refinement",
+            "Distilled 2-step sigma schedule (~33% faster Stage-2)",
+            || video::video().with(|state| state.fast_stage2),
+            |on| video::update(move |state| state.fast_stage2 = on),
+            || video::video().with(|state| state.two_stage),
+        ))
+        .child(toggle_card(
+            "Synchronized 48 kHz Stereo Audio",
+            "Joint audio-video DiT generation muxed directly into MP4",
+            || video::video().with(|state| state.enable_audio),
+            |on| video::update(move |state| state.enable_audio = on),
+            || true,
+        ))
+        .child(ltx_frame_extras())
+}
+
+/// What a `Wan 2.2` clip is asked with: the size, the frames, the steps, the
+/// guidance, the frame rate and the shift; the seed; the negative prompt,
+/// folded away until asked for; and the line under the knobs. The first frame
+/// is the shared section above the prompt, as the web Studio places it.
+fn wan_controls() -> impl IntoElement {
+    view()
+        .flex_col()
+        .gap_3()
+        .child(wan_grid())
+        .child(labelled_cell("Seed", seed_field()))
+        .child(negative_prompt())
+        .child(final_output())
+}
+
+/// `Wan 2.2`'s knobs, two to a row.
+fn wan_grid() -> impl IntoElement {
+    view()
+        .flex_col()
+        .gap_2()
+        .child(pair(
+            labelled_cell("Resolution", wan_size_choice()),
+            labelled_cell("Frames (4k+1)", wan_frames_choice()),
+        ))
+        .child(pair(
+            labelled_cell("Steps", wan_steps_choice()),
+            labelled_cell("CFG Guidance", wan_guidance_field()),
+        ))
+        .child(pair(
+            labelled_cell("Frame Rate", wan_rate_choice()),
+            labelled_cell("Flow Shift", wan_shift_field()),
+        ))
+}
+
+/// A control with its name above it, as the web's Wan controls word it:
+/// `block text-[11px] font-medium text-[#57564F]`, then 4.
+fn labelled_cell(label: &'static str, control: impl IntoElement) -> impl IntoElement {
+    view()
+        .flex_col()
+        .gap_1()
+        .items_start()
+        .child(
+            text(label)
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette::text_body),
+        )
+        .child(control)
+}
+
+/// Two columns of one row, even in width.
+fn pair(left: impl IntoElement, right: impl IntoElement) -> impl IntoElement {
+    view()
+        .flex_row()
+        .gap_2()
+        .items_start()
+        .child(view().flex_1().child(left))
+        .child(view().flex_1().child(right))
+}
+
+/// The size a `Wan 2.2` clip is made at, among the Studio's presets; a size
+/// put back from a kept clip that is none of them leaves the choice blank.
+fn wan_size_choice() -> impl IntoElement {
+    web::small_choice(
+        move || {
+            let (width, height) = video::video().with(|state| state.wan.size());
+            video::WAN_SIZE_PRESETS
+                .iter()
+                .find(|(_, preset_width, preset_height)| {
+                    *preset_width == width && *preset_height == height
+                })
+                .map(|(label, _, _)| SharedString::from(*label))
+        },
+        video::WAN_SIZE_PRESETS
+            .iter()
+            .map(|(label, _, _)| (SharedString::from(*label), SharedString::from(*label)))
+            .collect(),
+        "Resolution",
+        "Resolution",
+        |picked: &SharedString| {
+            if let Some((_, width, height)) = video::WAN_SIZE_PRESETS
+                .iter()
+                .find(|(label, _, _)| *label == picked.as_str())
+            {
+                let (width, height) = (*width, *height);
+                video::update(move |state| {
+                    state.wan.width = width.to_string();
+                    state.wan.height = height.to_string();
+                });
+            }
+        },
+    )
+}
+
+/// The frame count a `Wan 2.2` clip is made of, among the Studio's presets.
+fn wan_frames_choice() -> impl IntoElement {
+    web::small_choice(
+        move || {
+            let frames = video::video().with(|state| state.wan.num_frames.clone());
+            video::WAN_FRAME_PRESETS
+                .iter()
+                .find(|(count, _)| count.to_string() == frames)
+                .map(|(count, _)| SharedString::from(count.to_string()))
+        },
+        video::WAN_FRAME_PRESETS
+            .iter()
+            .map(|(count, label)| {
+                (
+                    SharedString::from(count.to_string()),
+                    SharedString::from(*label),
+                )
+            })
+            .collect(),
+        "Frames",
+        "Frames (4k+1)",
+        |picked: &SharedString| {
+            if let Some(count) = video::WAN_FRAME_PRESETS
+                .iter()
+                .map(|(count, _)| *count)
+                .find(|count| count.to_string() == picked.as_str())
+            {
+                let frames = count.to_string();
+                video::update(move |state| state.wan.num_frames = frames);
+            }
+        },
+    )
+}
+
+/// The denoising steps a `Wan 2.2` clip is made in, among the Studio's
+/// presets: the chosen model's own until another is chosen.
+fn wan_steps_choice() -> impl IntoElement {
+    web::small_choice(
+        move || {
+            let defaults = video::WanDefaults::of(video::active_model().as_ref());
+            let steps = video::video().with(|state| state.wan.steps_text(defaults));
+            video::WAN_STEP_PRESETS
+                .iter()
+                .find(|(count, _)| count.to_string() == steps)
+                .map(|(count, _)| SharedString::from(count.to_string()))
+        },
+        video::WAN_STEP_PRESETS
+            .iter()
+            .map(|(count, label)| {
+                (
+                    SharedString::from(count.to_string()),
+                    SharedString::from(*label),
+                )
+            })
+            .collect(),
+        "Steps",
+        "Steps",
+        |picked: &SharedString| {
+            if let Some(count) = video::WAN_STEP_PRESETS
+                .iter()
+                .map(|(count, _)| *count)
+                .find(|count| count.to_string() == picked.as_str())
+            {
+                let steps = Some(count.to_string());
+                video::update(move |state| state.wan.steps = steps);
+            }
+        },
+    )
+}
+
+/// Classifier-free guidance, mono at the web's size: the chosen model's own
+/// number until another is typed.
+fn wan_guidance_field() -> impl IntoElement {
+    web::small_field(
+        video::video,
+        "CFG Guidance",
+        true,
+        |state| {
+            let defaults = video::WanDefaults::of(video::active_model().as_ref());
+            state.wan.guidance_text(defaults)
+        },
+        |state, value| state.wan.guidance = Some(value),
+    )
+}
+
+/// `FlowMatch` timestep shift, mono at the web's size.
+fn wan_shift_field() -> impl IntoElement {
+    web::small_field(
+        video::video,
+        "Flow Shift",
+        true,
+        |state| state.wan.shift.clone(),
+        |state, value| state.wan.shift = value,
+    )
+}
+
+/// The frame rate a `Wan 2.2` clip plays at: its own, or the cinema's; the
+/// chosen model's own until another is chosen.
+fn wan_rate_choice() -> impl IntoElement {
+    web::small_choice(
+        move || {
+            let defaults = video::WanDefaults::of(video::active_model().as_ref());
+            let rate = video::video().with(|state| state.wan.rate_text(defaults));
+            video::WAN_RATE_PRESETS
+                .iter()
+                .find(|(count, _)| count.to_string() == rate)
+                .map(|(count, _)| SharedString::from(count.to_string()))
+        },
+        video::WAN_RATE_PRESETS
+            .iter()
+            .map(|(count, label)| {
+                (
+                    SharedString::from(count.to_string()),
+                    SharedString::from(*label),
+                )
+            })
+            .collect(),
+        "Frame Rate",
+        "Frame Rate",
+        |picked: &SharedString| {
+            if let Some(count) = video::WAN_RATE_PRESETS
+                .iter()
+                .map(|(count, _)| *count)
+                .find(|count| count.to_string() == picked.as_str())
+            {
+                let rate = Some(count.to_string());
+                video::update(move |state| state.wan.frame_rate = rate);
+            }
+        },
+    )
+}
+
+/// The negative prompt, folded away until asked for (the web Studio's
+/// "Custom Negative Prompt (CFG > 1)"): blank, the model keeps its own out.
+fn negative_prompt() -> impl IntoElement {
+    let shown = move || video::video().with(|state| state.wan.show_negative);
+    view()
+        .flex_col()
+        .gap_2()
+        .items_start()
+        .child(
+            button()
+                .on_press(move || {
+                    video::update(|state| state.wan.show_negative = !state.wan.show_negative);
+                })
+                .accessibility_label(move || {
+                    SharedString::from(if shown() {
+                        "Hide the negative prompt"
+                    } else {
+                        "Show the negative prompt"
+                    })
+                })
+                .child(
+                    text(move || {
+                        SharedString::from(if shown() {
+                            "▾ Hide Negative Prompt"
+                        } else {
+                            "▸ Custom Negative Prompt (CFG > 1)"
+                        })
+                    })
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || theme().muted_foreground),
+                ),
+        )
+        .child(when(shown, move || {
+            area(
+                video::video,
+                "Leave blank to use Wan 2.2 default negative prompt...",
+                AreaStyle::CARD_WIDE,
+                2,
+                |state| state.wan.negative_prompt.clone(),
+                |state, value| state.wan.negative_prompt = value,
+            )
+        }))
 }
 
 /// Whether a clip can be asked for now: the prompt says something, and no
@@ -163,6 +543,17 @@ fn can_generate() -> bool {
 fn actions() -> impl IntoElement {
     let busy = move || video::video().with(VideoState::busy);
     let ready = move || can_generate();
+    // The web's button names what it asks for: a clip from a first frame is
+    // an image-to-video one.
+    let label = move || {
+        SharedString::from(if busy() {
+            "Generating…"
+        } else if video::video().with(|state| state.first_frame.is_some()) {
+            "Generate I2V"
+        } else {
+            "Generate Video"
+        })
+    };
     view()
         .w_full()
         .flex_row()
@@ -174,38 +565,29 @@ fn actions() -> impl IntoElement {
                     let _ = video::generate();
                 })
                 .disabled(move || !ready())
-                .accessibility_label(move || {
-                    SharedString::from(if busy() {
-                        "Generating…"
-                    } else {
-                        "Generate Video"
-                    })
-                })
+                .accessibility_label(label)
                 .flex_1()
                 .min_w_0()
                 .flex_row()
                 .items_center()
                 .justify_center()
                 .gap_2()
+                .h(px(40.0))
                 .px_4()
                 .py_2()
                 .rounded(move || theme().radius)
                 .bg(move || theme().primary)
                 .opacity(move || if ready() { 1.0_f32 } else { 0.5_f32 })
                 .disabled_style(|style| style.opacity(0.5))
-                .child(when(busy, spinner))
+                .child(when(busy, move || {
+                    spinning(IconName::LoaderCircle, 16.0, theme().primary_foreground)
+                }))
                 .child(
-                    text(move || {
-                        SharedString::from(if busy() {
-                            "Generating…"
-                        } else {
-                            "Generate Video"
-                        })
-                    })
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .number_of_lines(1)
-                    .text_color(move || theme().primary_foreground),
+                    text(label)
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .number_of_lines(1)
+                        .text_color(move || theme().primary_foreground),
                 ),
         )
         .child(when(busy, || {
@@ -228,45 +610,149 @@ fn actions() -> impl IntoElement {
         }))
 }
 
-/// A glyph turning in place while it is shown: the web Studio's spinner.
-fn spinner() -> impl IntoElement {
-    const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-    let frame = signal(0_usize);
-    let turning = frame;
-    // The glyph is shown only while a clip renders; the turns stop with it.
-    drop(spawn(async move {
-        let mut tick = 0_usize;
-        while video::video().with(VideoState::busy) {
-            turning.set(tick % FRAMES.len());
-            tick += 1;
-            timer(std::time::Duration::from_millis(90)).await;
-        }
-    }));
-    text(move || SharedString::from(FRAMES[frame.get()]))
-        .text_sm()
-        .text_color(move || theme().primary_foreground)
+/// What `LTX-2.5` takes beyond the web Studio's knobs: the last frame to end
+/// at, the loop, and the clip's frame rate.
+fn ltx_frame_extras() -> impl IntoElement {
+    view().flex_col().gap_2().child(last_frame_row()).child(
+        view()
+            .flex_row()
+            .items_center()
+            .gap_3()
+            .child(view().flex_1().min_w_0().child(toggle_field(
+                "Loop the first frame",
+                || video::video().with(|state| state.loop_image),
+                |on| video::update(move |state| state.loop_image = on),
+            )))
+            .child(view().flex_shrink_0().child(fps_field())),
+    )
 }
 
-/// The frames a clip starts and ends at, the loop, and the frame rate: what
-/// the web Studio leaves out and the server takes.
-fn image_to_video() -> impl IntoElement {
+/// The frame a clip starts from (the web Studio's First Frame, under the
+/// model chooser): none, and the clip starts from the prompt alone. The
+/// server calls it the image-to-video conditioning.
+fn first_frame() -> impl IntoElement {
+    let picked = move || video::video().with(|state| state.first_frame.clone());
     view()
         .flex_col()
-        .gap_2()
-        .child(field_label("Image-to-video (optional)"))
-        .child(frame_row("First frame", true))
-        .child(frame_row("Last frame", false))
+        // The web's `space-y-1.5`.
+        .gap_1p5()
         .child(
             view()
                 .flex_row()
                 .items_center()
-                .gap_3()
-                .child(view().flex_1().min_w_0().child(toggle_field(
-                    "Loop the first frame",
-                    || video::video().with(|state| state.loop_image),
-                    |on| video::update(move |state| state.loop_image = on),
-                )))
-                .child(view().flex_shrink_0().child(fps_field())),
+                .justify_between()
+                .child(field_label("First Frame (Optional I2V)"))
+                .child(when(
+                    move || picked().is_some(),
+                    move || {
+                        button()
+                            .on_press(move || video::update(|state| state.first_frame = None))
+                            .accessibility_label("Clear the first frame")
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .active(|s| s.opacity(0.6))
+                            .child(
+                                icon()
+                                    .name(IconName::XClose)
+                                    .size(10.0)
+                                    .tint(move || Tint::from(palette::accent())),
+                            )
+                            .child(
+                                text("Clear")
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(palette::accent),
+                            )
+                    },
+                )),
+        )
+        .child(when(move || picked().is_none(), first_frame_upload))
+        .child(when(move || picked().is_some(), first_frame_preview))
+}
+
+/// The box that picks the first frame, as the web Studio's upload button.
+fn first_frame_upload() -> impl IntoElement {
+    button()
+        .on_press(video::pick_first_frame)
+        .accessibility_label("Upload first-frame image (PNG / JPEG / WebP)")
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .w_full()
+        .px_3()
+        .py_2p5()
+        .rounded(px(12.0))
+        .border_1()
+        .border_color(palette::border())
+        .active(|s| s.bg(move || theme().accent))
+        .child(
+            icon()
+                .name(IconName::ImagePlus)
+                .size(16.0)
+                .tint(move || Tint::from(palette::accent())),
+        )
+        .child(
+            text("Upload first-frame image (PNG / JPEG / WebP)")
+                .text_xs()
+                .text_color(palette::text_muted),
+        )
+}
+
+/// The first frame picked: its picture, its name and that the clip starts
+/// from it.
+fn first_frame_preview() -> impl IntoElement {
+    let picked = move || video::video().with(|state| state.first_frame.clone());
+    view()
+        .w_full()
+        .flex_col()
+        .rounded(px(12.0))
+        .border_1()
+        .border_color(palette::accent().opacity(0.5))
+        .overflow_hidden()
+        .bg(AdaptiveColor::rgb(0x0000_0000, 0x0000_0000))
+        .child(
+            image(move || {
+                SharedString::from(picked().map_or_else(String::new, |frame| frame.data_url))
+            })
+            .w_full()
+            .h(px(112.0))
+            .object_fit(ResizeMode::Cover),
+        )
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_2p5()
+                .py_1()
+                .bg(AdaptiveColor::rgb(0x0009_090B, 0x0009_090B).opacity(0.85))
+                .child(
+                    text(move || picked().map_or_else(String::new, |frame| frame.name))
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(10.0))
+                        .font_family(MONO)
+                        .number_of_lines(1)
+                        .text_color(AdaptiveColor::rgb(0x00D4_D4D8, 0x00D4_D4D8)),
+                )
+                .child(
+                    view()
+                        .flex_shrink_0()
+                        .rounded(px(4.0))
+                        .px_1p5()
+                        .py_0p5()
+                        .bg(palette::accent().opacity(0.25))
+                        .child(
+                            text("I2V Active")
+                                .text_size(px(10.0))
+                                .font_family(MONO)
+                                .text_color(AdaptiveColor::rgb(0x00F4_B49E, 0x00F4_B49E)),
+                        ),
+                ),
         )
 }
 
@@ -276,30 +762,14 @@ fn size_and_frames() -> impl IntoElement {
     view()
         .flex_col()
         .gap_2()
-        .child(
-            view()
-                .flex_row()
-                .gap_2()
-                .items_start()
-                .child(view().flex_1().child(field_label("Stage-1 Resolution")))
-                .child(view().flex_1().child(field_label("Frames @ 24 fps"))),
-        )
-        .child(
-            view()
-                .flex_row()
-                .gap_2()
-                .items_start()
-                .child(view().flex_1().child(size_choice()))
-                .child(view().flex_1().child(frames_choice())),
-        )
-        .child(
-            view()
-                .flex_row()
-                .gap_2()
-                .items_start()
-                .child(view().flex_1().child(seed_field()))
-                .child(view().flex_1().child(context_choice())),
-        )
+        .child(pair(
+            labelled_cell("Stage-1 Resolution", size_choice()),
+            labelled_cell("Frames @ 24 fps", frames_choice()),
+        ))
+        .child(pair(
+            labelled_cell("Seed", seed_field()),
+            labelled_cell("Text Context", context_choice()),
+        ))
 }
 
 /// A field's name above it.
@@ -313,14 +783,13 @@ fn preset_chips() -> impl IntoElement {
     view()
         .flex_row()
         .flex_wrap()
-        .gap_1()
+        // The web's: `flex flex-wrap gap-1.5`.
+        .gap_1p5()
         .children(video::PROMPT_PRESETS.iter().map(|(label, prompt)| {
             let prompt = *prompt;
-            web::chip(
-                label,
-                || false,
-                move || video::update(move |state| prompt.clone_into(&mut state.prompt)),
-            )
+            web::prompt_chip(label, move || {
+                video::update(move |state| prompt.clone_into(&mut state.prompt));
+            })
         }))
 }
 
@@ -364,38 +833,41 @@ fn quality_cards() -> impl IntoElement {
         }))
 }
 
-/// The seed, with the die beside it.
+/// The seed, mono at the web's size, with the die beside it.
 fn seed_field() -> impl IntoElement {
     view()
         .flex_row()
         .items_center()
         .gap_1()
-        .child(view().flex_1().child(bound_field(
+        .child(view().flex_1().child(web::small_field(
             video::video,
             "Seed",
+            true,
             |state| state.seed.clone(),
             |state, value| state.seed = value,
         )))
-        .child(view().pt(px(20.0)).child(ghost_icon_button(
-            IconName::Refresh,
-            "Pick another seed",
+        .child(web::icon_square(
+            IconName::Dice,
+            "Randomize seed",
             video::randomize_seed,
-        )))
+            || false,
+        ))
 }
 
 /// The frame rate, as typed (the web's is fixed at 24).
 fn fps_field() -> impl IntoElement {
-    view().w(px(96.0)).child(bound_field(
+    view().w(px(96.0)).child(web::small_field(
         video::video,
         "FPS",
+        false,
         |state| state.frame_rate.clone(),
         |state, value| state.frame_rate = value,
     ))
 }
 
-/// What the clip will be, as the web's Final Output box.
+/// What the clip will be, as the web's Final Output box: `LTX-2.5`'s line,
+/// or `Wan 2.2`'s while a Wan model is the one asked of.
 fn final_output() -> impl IntoElement {
-    let state = move || video::video().get();
     view()
         .w_full()
         .flex_row()
@@ -415,31 +887,14 @@ fn final_output() -> impl IntoElement {
             ),
         )
         .child(
-            text(move || {
-                let state = state();
-                let (width, height) = state.final_size();
-                let stage_name = if !state.two_stage {
-                    "1-stage"
-                } else if state.fast_stage2 {
-                    "2-step S2"
-                } else {
-                    "3-step S2"
-                };
-                #[allow(clippy::cast_precision_loss)] // a short clip's frames
-                let seconds = state.frames() as f32 / state.fps();
-                format!(
-                    "{width}×{height} · {}f ({seconds:.1}s) · {stage_name} · ctx {}",
-                    state.frames(),
-                    state.text_context_len.trim()
-                )
-            })
-            .flex_1()
-            .min_w_0()
-            .number_of_lines(2)
-            .text_xs()
-            .font_family(MONO)
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(palette::text),
+            text(move || SharedString::from(video::summary()))
+                .flex_1()
+                .min_w_0()
+                .number_of_lines(2)
+                .text_xs()
+                .font_family(MONO)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette::text),
         )
 }
 
@@ -511,7 +966,7 @@ fn toggle_card(
                     move || shown(),
                     move || {
                         text("✓")
-                            .text_size(px(12.0))
+                            .text_xs()
                             .font_weight(FontWeight::BOLD)
                             .text_color(move || theme().primary_foreground)
                     },
@@ -560,7 +1015,7 @@ impl StageStand {
 
 /// The three stages of the render, even in width: the ones done ticked in
 /// green, the one it is on in the brand's color, the rest faint, as the web
-/// Studio's strip over the clip.
+/// Studio's strip over the clip. The stages are the chosen model's.
 fn stage_strip() -> impl IntoElement {
     view()
         .flex_row()
@@ -569,7 +1024,7 @@ fn stage_strip() -> impl IntoElement {
         .w_full()
         .child(each(
             || {
-                video::STAGES
+                video::stages(video::active_model().as_ref())
                     .iter()
                     .enumerate()
                     .map(|(index, label)| (index, SharedString::from(*label)))
@@ -597,25 +1052,23 @@ fn stage_strip() -> impl IntoElement {
                     .flex_1()
                     .min_w_0()
                     .items_center()
-                    .px_2p5()
+                    .px_2()
                     .py_1p5()
                     .rounded(px(8.0))
                     .border_1()
                     .border_color(move || tint().colors().0)
                     .bg(move || tint().colors().1)
                     .child(
-                        text(move || {
-                            let (index, label) = item.get();
-                            SharedString::from(if phase() > index {
-                                format!("✓ {label}")
-                            } else {
-                                label.to_string()
-                            })
-                        })
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .number_of_lines(1)
-                        .text_color(move || stand().colors().2),
+                        // As the web's tiles: the name alone; the ones done are
+                        // told apart by their colour.
+                        text(move || item.get().1)
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .number_of_lines(1)
+                            // `Wan 2.2`'s stage names are the longer; at a narrow
+                            // stage a ticked one is shrunk rather than cut.
+                            .shrink_to_fit(0.7)
+                            .text_color(move || stand().colors().2),
                     )
             },
         ))
@@ -684,7 +1137,7 @@ fn context_choice() -> impl IntoElement {
             video::CTX_PRESETS
                 .iter()
                 .find(|tokens| tokens.to_string() == context)
-                .map(|tokens| SharedString::from(format!("{tokens} tokens")))
+                .map(|tokens| SharedString::from(tokens.to_string()))
         },
         video::CTX_PRESETS
             .iter()
@@ -709,29 +1162,16 @@ fn context_choice() -> impl IntoElement {
     )
 }
 
-/// A frame's picker: the button, what was picked, and a way to drop it.
-fn frame_row(label: &'static str, first: bool) -> impl IntoElement {
-    let pick = move || {
-        if first {
-            video::pick_first_frame();
-        } else {
-            video::pick_last_frame();
-        }
-    };
-    let picked = move || {
-        video::video().with(|state| {
-            if first {
-                state.first_frame.clone()
-            } else {
-                state.last_frame.clone()
-            }
-        })
-    };
+/// The last frame's picker: the button, what was picked, and a way to drop
+/// it. The server takes it with the first frame; the web Studio has no field
+/// for it.
+fn last_frame_row() -> impl IntoElement {
+    let picked = move || video::video().with(|state| state.last_frame.clone());
     view()
         .flex_row()
         .items_center()
         .gap_2()
-        .child(secondary_button(label, pick))
+        .child(secondary_button("Last frame", video::pick_last_frame))
         .child(
             text(move || picked().map_or_else(|| "none: text only".to_owned(), |frame| frame.name))
                 .text_xs()
@@ -742,14 +1182,8 @@ fn frame_row(label: &'static str, first: bool) -> impl IntoElement {
         .child(when(
             move || picked().is_some(),
             move || {
-                ghost_icon_button(IconName::Trash, "Drop the frame", move || {
-                    video::update(move |state| {
-                        if first {
-                            state.first_frame = None;
-                        } else {
-                            state.last_frame = None;
-                        }
-                    });
+                ghost_icon_button(IconName::Trash, "Drop the last frame", move || {
+                    video::update(|state| state.last_frame = None);
                 })
             },
         ))
@@ -767,6 +1201,11 @@ fn stage_text() -> AdaptiveColor {
 }
 
 fn stage() -> impl IntoElement {
+    // Only which clip is shown rebuilds the player: a view rebuilt on every
+    // keystroke beside it would start the clip again. The line under the
+    // stage says what the server notes of the clip, so it reads the clip.
+    let shown = computed(move || video::video().with(video::VideoState::play_source));
+    let shown_line = computed(move || video::video().with(|state| state.shown().cloned()));
     view()
         .flex_1()
         .flex_col()
@@ -783,10 +1222,10 @@ fn stage() -> impl IntoElement {
                 .justify_center()
                 .p_4()
                 .child(dynamic(move || {
-                    let Some(clip) = video::video().with(|state| state.shown().cloned()) else {
+                    let Some((_, url)) = shown.get() else {
                         return empty_stage().into_element();
                     };
-                    video(clip.url())
+                    video(url)
                         .controls(true)
                         .repeat(true)
                         .paused(false)
@@ -795,32 +1234,34 @@ fn stage() -> impl IntoElement {
                         .aspect_ratio(16.0 / 9.0)
                         .rounded(move || theme().radius)
                         .into_element()
-                })),
+                }))
+                // The stages and the progress float over the picture alone,
+                // at its foot: near-black on the near-black stage, as the
+                // web Studio's frosted card, and clear of what the stage
+                // says of the clip under the picture.
+                .child(when(
+                    move || video::video().with(VideoState::busy),
+                    || {
+                        view()
+                            .absolute()
+                            .left(px(24.0))
+                            .right(px(24.0))
+                            .bottom(px(24.0))
+                            .z_index(10)
+                            .flex_col()
+                            .gap_3()
+                            .p_4()
+                            .rounded(px(16.0))
+                            .border_1()
+                            .border_color(move || stage_text().opacity(0.15))
+                            .bg(AdaptiveColor::rgb(0x0016_1616, 0x0016_1616).opacity(0.85))
+                            .child(stage_strip())
+                            .child(job_progress(move || {
+                                video::video().with(|state| state.job.clone())
+                            }))
+                    },
+                )),
         )
-        // The stages and the progress float over the clip, near-black
-        // on the near-black stage, as the web Studio's frosted card.
-        .child(when(
-            move || video::video().with(VideoState::busy),
-            || {
-                view()
-                    .absolute()
-                    .left(px(24.0))
-                    .right(px(24.0))
-                    .bottom(px(24.0))
-                    .z_index(10)
-                    .flex_col()
-                    .gap_3()
-                    .p_4()
-                    .rounded(px(16.0))
-                    .border_1()
-                    .border_color(move || stage_text().opacity(0.15))
-                    .bg(AdaptiveColor::rgb(0x0016_1616, 0x0016_1616).opacity(0.85))
-                    .child(stage_strip())
-                    .child(job_progress(move || {
-                        video::video().with(|state| state.job.clone())
-                    }))
-            },
-        ))
         .child(
             view()
                 .flex_col()
@@ -828,7 +1269,7 @@ fn stage() -> impl IntoElement {
                 .p_3()
                 .bg(stage_bg())
                 .child(dynamic(move || {
-                    let Some(clip) = video::video().with(|state| state.shown().cloned()) else {
+                    let Some(clip) = shown_line.get() else {
                         return view().into_element();
                     };
                     meta_bar(&clip).into_element()
@@ -836,7 +1277,10 @@ fn stage() -> impl IntoElement {
         )
 }
 
+/// The stage while no clip is shown: `Wan 2.2`'s while a Wan model is the
+/// one asked of, else the web Studio's.
 fn empty_stage() -> impl IntoElement {
+    let wan = computed(wan_chosen);
     view()
         .flex_col()
         .items_center()
@@ -844,10 +1288,23 @@ fn empty_stage() -> impl IntoElement {
         .gap_2()
         .py(px(40.0))
         .child(
-            text("LTX-2.5 Cinema Stage")
-                .text_size(px(20.0))
-                .font_family(crate::ui::parts::SERIF)
-                .text_color(stage_text),
+            icon()
+                .name(IconName::Film)
+                .size(48.0)
+                .tint(move || Tint::from(stage_text().opacity(0.3))),
+        )
+        .child(
+            text(move || {
+                SharedString::from(if wan.get() {
+                    "Wan 2.2 Cinema Stage"
+                } else {
+                    "Tensa Cinema Stage"
+                })
+            })
+            .text_size(px(20.0))
+            .line_height(px(28.0))
+            .font_family(parts::SERIF)
+            .text_color(stage_text),
         )
         .child(
             text(move || {
@@ -858,166 +1315,303 @@ fn empty_stage() -> impl IntoElement {
                     )
                 });
                 format!(
-                    "Choose a scene preset or describe your shot on the left, then press ⌘+Enter \
-                     to render native joint audio-video MP4 on {device}."
+                    "Choose a video model, optionally upload a first frame for I2V, and press \
+                     ⌘+Enter to render native MP4 on {device}."
                 )
             })
-            .text_sm()
+            .text_xs()
             .text_center()
-            .max_w(px(420.0))
+            .max_w(px(340.0))
             .text_color(move || stage_text().opacity(0.7)),
         )
 }
 
 fn meta_bar(clip: &VideoEntry) -> impl IntoElement {
     let id = clip.id().to_owned();
-    let facts = clip_facts(clip);
+    // The web's `flex flex-wrap items-start justify-between gap-3`: the
+    // clip's words and its chips take what the two buttons leave. There the
+    // column may shrink to nothing, its words cut off at a narrow stage;
+    // here it keeps 200, and the buttons drop under it (`shrink-0`) where
+    // that does not fit, so nothing is drawn over the words.
     view()
         .flex_row()
-        .items_center()
+        .flex_wrap()
+        .items_start()
         .gap_3()
         .child(
             view()
                 .flex_col()
-                .gap_0p5()
+                .gap_1p5()
                 .items_start()
                 .flex_1()
-                .min_w_0()
+                .min_w(px(200.0))
                 .child(
+                    // The web's: `text-xs leading-relaxed`, two lines of 19.5.
                     text(clip.shows().to_owned())
-                        .text_sm()
-                        .number_of_lines(2)
-                        .text_color(stage_text),
-                )
-                .child(
-                    text(facts)
                         .text_xs()
-                        .font_family(MONO)
-                        .text_color(move || stage_text().opacity(0.7)),
+                        .line_height(px(19.5))
+                        .number_of_lines(2)
+                        .text_color(stage_text()),
+                )
+                // The web's line of chips: the model in the brand's tint,
+                // the figures in white, what the first frame and the sound
+                // say in emerald.
+                .child(
+                    view().flex_row().flex_wrap().gap_1p5().children(
+                        clip_facts(clip)
+                            .into_iter()
+                            .map(|(kind, words)| fact_chip(kind, words)),
+                    ),
                 ),
         )
         .child(
-            button()
-                .on_press(move || video::reuse_entry(&id))
-                .accessibility_label("Reuse Seed")
+            view()
                 .flex_row()
+                .flex_shrink_0()
                 .items_center()
-                .gap_1()
-                .px_3()
-                .py_1p5()
-                .rounded(move || theme().radius)
-                .border_1()
-                .border_color(move || stage_text().opacity(0.3))
-                .active(|s| s.opacity(0.7))
-                .child(text("Reuse Seed").text_xs().text_color(stage_text)),
-        )
-        .child(
-            button()
-                .on_press(video::save_shown)
-                .accessibility_label("Save the clip as a file")
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .px_3()
-                .py_1p5()
-                .rounded(move || theme().radius)
-                .bg(move || theme().primary)
-                .active(|s| s.opacity(0.7))
+                .gap_2()
                 .child(
-                    icon()
-                        .name(IconName::Download)
-                        .size(12.0)
-                        .tint(move || Tint::from(theme().primary_foreground)),
+                    button()
+                        .on_press(move || video::reuse_entry(&id))
+                        .accessibility_label("Reuse Seed")
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .px_3()
+                        .py_1p5()
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(move || stage_text().opacity(0.15))
+                        .bg(move || stage_text().opacity(0.05))
+                        .active(|s| s.bg(stage_text().opacity(0.1)))
+                        .child(
+                            icon()
+                                .name(IconName::RotateCcw)
+                                .size(14.0)
+                                .tint(move || Tint::from(stage_text().opacity(0.9))),
+                        )
+                        .child(
+                            text("Reuse Seed")
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || stage_text().opacity(0.9)),
+                        ),
                 )
                 .child(
-                    text("Download MP4")
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || theme().primary_foreground),
+                    button()
+                        .on_press(video::save_shown)
+                        .accessibility_label("Save the clip as a file")
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .px_3()
+                        .py_1p5()
+                        .rounded(px(8.0))
+                        .bg(palette::accent)
+                        .active(|s| s.bg(palette::accent_deep))
+                        .child(
+                            icon()
+                                .name(IconName::Download)
+                                .size(14.0)
+                                .tint(move || Tint::from(palette::on_accent())),
+                        )
+                        .child(
+                            text("Download MP4")
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette::on_accent),
+                        ),
                 ),
         )
 }
 
-/// `{size} · {frames}f @ {fps}fps · seed {seed} · {secs}s · 48kHz Stereo ·
-/// Metal 4 NAX`, each part only once the server noted it.
-fn clip_facts(clip: &VideoEntry) -> String {
+/// One fact of a clip, and how the web Studio's bar colors it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FactKind {
+    /// The model, or the Metal 4 NAX mark: the brand's tint, peach words.
+    Model,
+    /// A figure in zinc on a wash of white.
+    Plain,
+    /// The size, in brighter white.
+    Bright,
+    /// `I2V`: emerald.
+    FirstFrame,
+    /// The sound: with its mark, emerald; silent, a crossed-out zinc one.
+    Sound(bool),
+}
+
+impl FactKind {
+    /// The chip's fill.
+    fn fill(self) -> AdaptiveColor {
+        match self {
+            Self::Model => palette::accent().opacity(0.2),
+            Self::FirstFrame => emerald().opacity(0.2),
+            Self::Plain | Self::Bright | Self::Sound(_) => white().opacity(0.08),
+        }
+    }
+
+    /// The chip's words.
+    fn text(self) -> AdaptiveColor {
+        match self {
+            Self::Model => AdaptiveColor::rgb(0x00F4_B49E, 0x00F4_B49E),
+            Self::Plain => AdaptiveColor::rgb(0x00A1_A1AA, 0x00A1_A1AA),
+            Self::Bright | Self::Sound(_) => AdaptiveColor::rgb(0x00E4_E4E7, 0x00E4_E4E7),
+            Self::FirstFrame => AdaptiveColor::rgb(0x006E_E7B7, 0x006E_E7B7),
+        }
+    }
+
+    /// The mark before the words, and its color.
+    fn icon(self) -> Option<(IconName, AdaptiveColor)> {
+        match self {
+            Self::Sound(true) => Some((
+                IconName::Volume,
+                AdaptiveColor::rgb(0x0034_D399, 0x0034_D399),
+            )),
+            Self::Sound(false) => Some((
+                IconName::VolumeX,
+                AdaptiveColor::rgb(0x0071_717A, 0x0071_717A),
+            )),
+            _ => None,
+        }
+    }
+}
+
+/// White.
+fn white() -> AdaptiveColor {
+    AdaptiveColor::rgb(0x00FF_FFFF, 0x00FF_FFFF)
+}
+
+/// Emerald, as the web Studio's `emerald-500`.
+fn emerald() -> AdaptiveColor {
+    AdaptiveColor::rgb(0x0010_B981, 0x0010_B981)
+}
+
+/// One of the web's chips (`rounded px-2 py-0.5 font-mono text-[10px]`),
+/// its mark before its words.
+fn fact_chip(kind: FactKind, words: String) -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .px_2()
+        .py_0p5()
+        .rounded(px(4.0))
+        .bg(kind.fill())
+        .children(
+            kind.icon()
+                .map(|(name, tone)| icon().name(name).size(12.0).tint(move || Tint::from(tone))),
+        )
+        .child(web::text_mono(SharedString::from(words), 10.0, move || {
+            kind.text()
+        }))
+}
+
+/// `{model} · {size} · {frames}f @ {fps}fps · {steps} steps · I2V · seed {seed}
+/// · {secs}s · 48kHz Stereo | Silent · Metal 4 NAX`, each part only once the
+/// server noted it; a `Wan 2.2` clip has no sound to speak of.
+fn clip_facts(clip: &VideoEntry) -> Vec<(FactKind, String)> {
     let meta = &clip.meta;
-    let mut facts = Vec::new();
+    let mut facts = vec![(FactKind::Model, clip.entry.model_id.clone())];
     if let Some(size) = meta.size() {
-        facts.push(size);
+        facts.push((FactKind::Bright, size));
     }
     if let Some(frames) = meta.num_frames {
         // A frame rate is a small whole number (24); the server sends 24.0,
         // and the Studio's 24 stands in when it sent none.
         #[allow(clippy::cast_possible_truncation)]
         let fps = meta.rate() as i64;
-        facts.push(format!("{frames}f @ {fps}fps"));
+        facts.push((FactKind::Plain, format!("{frames}f @ {fps}fps")));
+    }
+    if let Some(steps) = meta.steps {
+        facts.push((FactKind::Plain, format!("{steps} steps")));
+    }
+    if meta.has_first_frame == Some(true) {
+        facts.push((FactKind::FirstFrame, "I2V".to_owned()));
     }
     if let Some(seed) = meta.seed {
-        facts.push(format!("seed {seed}"));
+        facts.push((FactKind::Plain, format!("seed {seed}")));
     }
     if let Some(secs) = meta.generation_secs {
-        facts.push(format!("{secs:.1}s"));
+        facts.push((FactKind::Plain, format!("{secs:.1}s")));
     }
-    facts.push(if meta.enable_audio == Some(false) {
-        "Silent".to_owned()
-    } else {
-        "48kHz Stereo".to_owned()
-    });
+    if !meta.is_wan() {
+        let audible = meta.enable_audio != Some(false);
+        facts.push((
+            FactKind::Sound(audible),
+            if audible {
+                "48kHz Stereo".to_owned()
+            } else {
+                "Silent".to_owned()
+            },
+        ));
+    }
     if meta.metal4_nax == Some(true) {
-        facts.push("Metal 4 NAX".to_owned());
+        facts.push((FactKind::Model, "Metal 4 NAX".to_owned()));
     }
-    facts.join(" · ")
+    facts
 }
 
-/// The clips the server kept: the one shown marked, each one click to show
-/// and with a way to delete it.
+/// The clips the server kept: the column on the right, as the web Studio's
+/// gallery — its header over a scrolling list, the chosen clip marked and
+/// each with a way to delete it.
 fn gallery() -> impl IntoElement {
-    view().w(px(300.0)).flex_col().min_h_0().gap_2().child(
-        view()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .gap_2()
-            .p_4()
-            .rounded(move || theme().radius)
-            .bg(move || theme().card)
-            .border_1()
-            .border_color(move || theme().border)
-            .child(
+    view()
+        .w(px(310.0))
+        .flex_col()
+        .min_h_0()
+        .border_l_1()
+        .border_l_color(palette::border_page())
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .px_4()
+                .py_2p5()
+                .border_b_1()
+                .border_b_color(palette::border_soft())
+                .child(
+                    text(move || {
+                        format!(
+                            "Gallery ({})",
+                            video::video().with(|state| state.history.len())
+                        )
+                    })
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette::text),
+                )
+                .child(ghost_icon_button(
+                    IconName::Refresh,
+                    "Refresh the gallery",
+                    video::refresh_history,
+                )),
+        )
+        .child(
+            scroll().flex_1().child(
                 view()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        text(move || {
-                            format!(
-                                "Gallery ({})",
-                                video::video().with(|state| state.history.len())
-                            )
-                        })
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || theme().foreground),
-                    )
-                    .child(ghost_icon_button(
-                        IconName::Refresh,
-                        "Refresh the gallery",
-                        video::refresh_history,
-                    )),
-            )
-            .child(when(
-                move || video::video().with(|state| state.history.is_empty()),
-                || {
-                    text("Generated videos will appear here.")
-                        .text_sm()
-                        .text_color(move || theme().muted_foreground)
-                },
-            ))
-            .child(
-                scroll()
-                    .flex_1()
-                    .child(view().flex_col().gap_2().child(each(
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .child(when(
+                        move || video::video().with(|state| state.history.is_empty()),
+                        || {
+                            view()
+                                .w_full()
+                                .items_center()
+                                .p_5()
+                                .rounded(px(12.0))
+                                .border_1()
+                                .border_color(palette::border_soft())
+                                .child(
+                                    text("Generated videos will appear here.")
+                                        .text_xs()
+                                        .text_center()
+                                        .text_color(palette::text_muted),
+                                )
+                        },
+                    ))
+                    .child(each(
                         || {
                             video::video().with(|state| {
                                 state
@@ -1029,9 +1623,9 @@ fn gallery() -> impl IntoElement {
                         },
                         Clone::clone,
                         |id, _| gallery_row(id),
-                    ))),
+                    )),
             ),
-    )
+        )
 }
 fn gallery_row(id: ReadSignal<String>) -> impl IntoElement {
     let entry = move || {
@@ -1110,18 +1704,13 @@ fn gallery_row(id: ReadSignal<String>) -> impl IntoElement {
         }))
 }
 
-/// `seed {seed} · AV | Video · {age}`: what a gallery line ends with.
+/// `{model} · I2V · {age}`: what a gallery line ends with, as the web's does;
+/// the mark only of a clip made from a first frame.
 fn gallery_footnote(clip: &VideoEntry) -> String {
-    let meta = &clip.meta;
-    let mut parts = Vec::new();
-    if let Some(seed) = meta.seed {
-        parts.push(format!("seed {seed}"));
+    let mut parts = vec![clip.entry.model_id.clone()];
+    if clip.meta.has_first_frame == Some(true) {
+        parts.push("I2V".to_owned());
     }
-    parts.push(if meta.enable_audio == Some(false) {
-        "Video".to_owned()
-    } else {
-        "AV".to_owned()
-    });
     parts.push(clip.age());
     parts.join(" · ")
 }

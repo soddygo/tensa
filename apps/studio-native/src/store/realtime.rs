@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use futures_util::{SinkExt as _, StreamExt as _};
-use nsh_core::prelude::*;
+use nsh_core::{file_dialog::FileFilter, prelude::*};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -16,7 +16,7 @@ use crate::{
         realtime::{self, AudioChatMessage, AudioChatRequest, AudioChatResult, ServerEvent},
     },
     audio::{mic::MicStream, output::PcmPlayer},
-    store::{self, media as runner},
+    store::{self, ask_for_file, media as runner},
 };
 
 /// The web Studio's first instructions.
@@ -319,16 +319,7 @@ pub fn set_instructions(instructions: &str) {
 /// Picks the WAV the reasoning test hears.
 pub fn pick_wav() {
     runner::root_spawn(async move {
-        let filter = nsh_core::file_dialog::FileFilter::new("WAV", ["wav"]);
-        let picked =
-            store::pick_paths(nsh_core::file_dialog::OpenDialog::files().filter(filter)).await;
-        let Some(path) = picked
-            .unwrap_or_else(|error| {
-                log::warn!("realtime wav: {error}");
-                None
-            })
-            .and_then(|paths| paths.into_iter().next())
-        else {
+        let Some(path) = ask_for_file("realtime wav", FileFilter::new("WAV", ["wav"])).await else {
             return;
         };
         let bytes = tokio::fs::read(&path).await.unwrap_or_default();
@@ -355,7 +346,7 @@ pub fn set_chat_prompt(prompt: &str) {
 
 /// Runs the reasoning test on the picked clip.
 pub fn run_audio_chat() {
-    let Some((name, data)) = realtime().with(|state| state.wav.clone()) else {
+    let Some((_, data)) = realtime().with(|state| state.wav.clone()) else {
         return;
     };
     let (instructions, prompt) =
@@ -399,7 +390,7 @@ pub fn run_audio_chat() {
         update(move |state| {
             state.chat_busy = false;
             if let Err(error) = outcome {
-                state.chat_error = Some(format!("{name}: {error}"));
+                state.chat_error = Some(error);
             }
         });
     });
@@ -426,32 +417,112 @@ pub fn load() {
 /// and the reply's audio goes to the speaker until it is cut or done.
 async fn run_call(instructions: String, mut commands: mpsc::Receiver<Command>) {
     let outcome = call(instructions, &mut commands).await;
+    // As the web's `stopCall`: the call ends and the meter rests; what was
+    // heard stays until the next call clears it.
     update(|state| {
         state.call = CallState::Disconnected;
         state.mic_level = 0.0;
-        state.live_transcript.clear();
     });
-    match outcome {
-        Ok(()) => note(
-            EventKind::System,
-            "Disconnected",
-            "Realtime voice session closed",
-        ),
-        Err(error) => note(EventKind::Error, "Call Failed", error),
+    // The web's rows: the failure under its own name, then the socket's
+    // closing, which its `onclose` notes whatever happened.
+    if let Err(failure) = outcome {
+        // What went wrong, for the log: the web's row says only its word.
+        log::debug!("realtime call ended: {}", failure.detail());
+        note(EventKind::Error, failure.label(), failure.reason());
+    }
+    note(
+        EventKind::System,
+        "Disconnected",
+        "Realtime voice session closed",
+    );
+}
+
+/// Why a call could not go on, by the row the web Studio words for it.
+#[derive(Debug)]
+enum CallFailure {
+    /// The socket could not be opened, kept or heard.
+    Socket(String),
+    /// The microphone or the speaker could not be opened.
+    Audio(String),
+    /// The session could not be configured or asked.
+    Session(String),
+}
+
+impl CallFailure {
+    /// The row's name, as the web's `onerror` and its catch word them.
+    fn label(&self) -> &'static str {
+        match self {
+            CallFailure::Socket(_) | CallFailure::Session(_) => "WebSocket Error",
+            CallFailure::Audio(_) => "Mic / Connection Failed",
+        }
+    }
+
+    /// The row's detail: the web's fixed word for the socket, the device's
+    /// own reason for the audio.
+    fn reason(&self) -> String {
+        match self {
+            CallFailure::Socket(_) | CallFailure::Session(_) => {
+                "Connection to /v1/realtime failed".to_owned()
+            }
+            CallFailure::Audio(reason) => reason.clone(),
+        }
+    }
+
+    /// What went wrong, in the client's own words, for the log.
+    fn detail(&self) -> &str {
+        match self {
+            CallFailure::Socket(reason)
+            | CallFailure::Session(reason)
+            | CallFailure::Audio(reason) => reason,
+        }
     }
 }
 
-async fn call(instructions: String, commands: &mut mpsc::Receiver<Command>) -> Result<(), String> {
+/// Awaits `step`, a call's opening move (the socket, the devices, the
+/// session), unless the page hangs up first: `None` says it did. An
+/// Interrupt before the session is up changes nothing, as the web's
+/// `sendCancel` does before its socket opens.
+async fn opening<T>(
+    commands: &mut mpsc::Receiver<Command>,
+    step: impl Future<Output = T>,
+) -> Option<T> {
+    let mut step = Box::pin(step);
+    loop {
+        tokio::select! {
+            value = &mut step => return Some(value),
+            command = commands.recv() => match command {
+                Some(Command::Interrupt) => {}
+                Some(Command::HangUp) | None => return None,
+            },
+        }
+    }
+}
+
+async fn call(
+    instructions: String,
+    commands: &mut mpsc::Receiver<Command>,
+) -> Result<(), CallFailure> {
+    use CallFailure::{Audio, Session, Socket};
     // The socket first: when the models are not there, the microphone and
     // the speaker are never opened.
-    let (socket, _) = tokio_tungstenite::connect_async(realtime::ws_url())
-        .await
-        .map_err(|error| format!("could not open /v1/realtime: {error}"))?;
+    let Some(socket) = opening(
+        commands,
+        tokio_tungstenite::connect_async(realtime::ws_url()),
+    )
+    .await
+    else {
+        return Ok(());
+    };
+    let (socket, _) =
+        socket.map_err(|error| Socket(format!("could not open /v1/realtime: {error}")))?;
     let (mut sink, mut stream) = socket.split();
-    let (mut microphone, speaker) = store::off_thread(open_call_audio).await?;
+    let Some(opened) = opening(commands, store::off_thread(open_call_audio)).await else {
+        return Ok(());
+    };
+    let (mut microphone, speaker) = opened.map_err(Audio)?;
     sink.send(Message::text(realtime::session_update(&instructions)))
         .await
-        .map_err(|error| format!("could not configure the session: {error}"))?;
+        .map_err(|error| Session(format!("could not configure the session: {error}")))?;
     // The session is configured: the models behind it are in use (the web
     // Studio's `onModelActivity`).
     store::refresh_runtime();
@@ -462,7 +533,7 @@ async fn call(instructions: String, commands: &mut mpsc::Receiver<Command>) -> R
                     Some(Command::Interrupt) | None => {
                         sink.send(Message::text(realtime::response_cancel()))
                             .await
-                            .map_err(|error| format!("could not cancel the reply: {error}"))?;
+                            .map_err(|error| Session(format!("could not cancel the reply: {error}")))?;
                         speaker.clear();
                         if command.is_none() {
                             break Ok(());
@@ -478,7 +549,7 @@ async fn call(instructions: String, commands: &mut mpsc::Receiver<Command>) -> R
                 update(move |state| state.mic_level = level);
                 sink.send(Message::text(realtime::append_audio(&pcm16_base64(&chunk))))
                     .await
-                    .map_err(|error| format!("could not send the microphone: {error}"))?;
+                    .map_err(|error| Socket(format!("could not send the microphone: {error}")))?;
             }
             incoming = stream.next() => {
                 match incoming {
@@ -487,7 +558,7 @@ async fn call(instructions: String, commands: &mut mpsc::Receiver<Command>) -> R
                     }
                     Some(Ok(Message::Close(_))) | None => break Ok(()),
                     Some(Ok(_)) => {}
-                    Some(Err(error)) => break Err(format!("the realtime socket failed: {error}")),
+                    Some(Err(error)) => break Err(Socket(format!("the realtime socket failed: {error}"))),
                 }
             }
         }

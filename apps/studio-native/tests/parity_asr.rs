@@ -1,8 +1,10 @@
 //! The Transcribe page's parity with the web Studio: the result shown
 //! follows the mode, the JSON export is the server's own JSON, a script-less
 //! alignment is refused with the web's words, a loaded file shows its size,
-//! the history says when it is empty and refreshes, the player pauses, and
-//! the recording studio asks for clips in the natural delivery by default.
+//! the history says when it is empty, refreshes, and fills a mode without
+//! emptying the others, the transcript is text and not Markdown, the player
+//! pauses, and the recording studio asks for clips in the natural delivery
+//! by default.
 
 #![allow(clippy::unwrap_used)]
 
@@ -53,8 +55,8 @@ const DUAL: &str = r#"{"verbatim":"um hello there","clean":"hello there","words"
 fn asr_with_file(routes: Vec<(&str, StubResponse)>, name: &str) -> Headless {
     let file = audio_fixture(name);
     let mut app = start_with(vec![], routes);
-    app.on_pick_paths(vec![file]).unwrap();
-    app.press("role:button[ASR]").unwrap();
+    app.on_open_dialog(vec![file]).unwrap();
+    app.press("role:button[Transcribe]").unwrap();
     app.press("role:button[Choose a file]").unwrap();
     app.wait_until("the file loaded", WAIT, |screen| {
         screen.texts().iter().any(|text| text.starts_with(name))
@@ -86,7 +88,7 @@ fn wait_not_shows(app: &mut Headless, what: &str, needle: &str) {
 fn saved(app: &mut Headless, button: &str, extension: &str) -> String {
     let path = std::env::temp_dir().join(format!("tensa-studio-parity-asr.{extension}"));
     let _ = std::fs::remove_file(&path);
-    app.on_pick_save_path(Some(path.clone())).unwrap();
+    app.on_save_dialog(Some(path.clone())).unwrap();
     app.press(&format!("{button} >> nth=0")).unwrap();
     let read = || {
         std::fs::read_to_string(&path)
@@ -123,40 +125,41 @@ fn the_result_shown_follows_the_mode_and_the_json_export_is_the_servers() {
         request.ends_with("/v1/audio/transcribe/dual")
     });
     app.wait_until("the dual card", WAIT, |screen| {
-        shows_containing_screen(screen, "As said and as written")
+        shows_containing_screen(screen, "Clean Transcript")
     })
     .unwrap();
-    // The web's telemetry bar, with what the server said of the cost.
-    wait_shows(
-        &mut app,
-        "the telemetry",
-        "2 words · 1.5 s of audio · 50.0× real time · enc 20ms · dec 11ms (41 tok/s) · align 5ms \
-         · total 39ms",
-    );
+    // The web's telemetry bar, with what the server said of the cost: the
+    // factor as its pill, the rest as it words them.
+    wait_shows(&mut app, "the factor", "50.0× realtime");
+    wait_shows(&mut app, "the encoder", "enc 20ms");
+    wait_shows(&mut app, "the decoder", "· dec 11ms (41 tok/s)");
+    wait_shows(&mut app, "the aligner", "· align 5ms");
+    wait_shows(&mut app, "the total", "· total 39ms");
     // Switched to Transcribe: the dual card goes, though its result is had.
-    app.press("role:button[Transcribe]").unwrap();
-    wait_not_shows(&mut app, "the dual card gone", "As said and as written");
+    app.press("role:button[Transcribe] >> nth=1").unwrap();
+    wait_not_shows(&mut app, "the dual card gone", "Clean Transcript");
     app.press("role:button[Transcribe Audio]").unwrap();
-    wait_shows(&mut app, "Transcript", "Transcript");
-    assert_eq!(
-        app.screen().count("text:As said and as written").unwrap(),
-        0
-    );
+    wait_shows(&mut app, "Transcript", "hello there");
+    assert_eq!(app.screen().count("text:Transcript").unwrap(), 1);
+    assert_eq!(app.screen().count("text:Clean Transcript").unwrap(), 0);
     assert!(!shows_containing(
         &app,
         "Verbatim vs Clean Interactive Diff"
     ));
     // Back to Dual: the dual read is shown again, not the transcript.
     app.press("role:button[Dual Diff]").unwrap();
-    wait_shows(&mut app, "the dual card back", "As said and as written");
-    wait_not_shows(&mut app, "the transcript gone", "Transcript");
+    wait_shows(&mut app, "the dual card back", "Clean Transcript");
+    app.wait_until("the transcript gone", WAIT, |screen| {
+        !screen.shows("text:Transcript")
+    })
+    .unwrap();
     // To Align, with nothing placed: the empty state, no card at all.
     app.press("role:button[Align 10ms]").unwrap();
     wait_shows(&mut app, "the empty state", "Ready to Transcribe & Align");
-    wait_not_shows(&mut app, "no card in Align", "As said and as written");
+    wait_not_shows(&mut app, "no card in Align", "Clean Transcript");
     // The JSON export is the server's payload of the mode's result, with
     // what this client does not read kept.
-    app.press("role:button[Transcribe]").unwrap();
+    app.press("role:button[Transcribe] >> nth=1").unwrap();
     let json = saved(&mut app, "role:button[JSON]", "json");
     let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(parsed["extra_field"], 7, "{json}");
@@ -198,6 +201,29 @@ fn a_loaded_file_shows_its_size_beside_its_name() {
 }
 
 #[test]
+fn the_exports_belong_to_the_result_card_alone() {
+    let transcript = ok(
+        r#"{"text":"hello there","language":"en","duration":1.5,"words":[{"text":"hello","start":0.5,"end":0.9}]}"#,
+    );
+    let mut app = asr_with_file(
+        vec![(
+            "POST http://127.0.0.1:8420/v1/audio/transcriptions",
+            transcript,
+        )],
+        "tensa-studio-parity-exports.wav",
+    );
+    app.press("role:button[Transcribe] >> nth=1").unwrap();
+    app.press("role:button[Transcribe Audio]").unwrap();
+    wait_shows(&mut app, "the transcript", "hello there");
+    // The left column's cards keep their titles alone: the ways to copy and
+    // export a result are the result card's, once each.
+    for name in ["JSON", "TXT", "SRT"] {
+        let count = app.screen().count(&format!("role:button[{name}]")).unwrap();
+        assert_eq!(count, 1, "{name} is offered {count} times");
+    }
+}
+
+#[test]
 fn the_history_says_when_it_is_empty_and_refreshes_from_the_server() {
     let empty = ok(r#"{"items":[]}"#);
     let mut app = asr_with_file(
@@ -208,13 +234,15 @@ fn the_history_says_when_it_is_empty_and_refreshes_from_the_server() {
         "tensa-studio-parity-history.wav",
     );
     wait_shows(&mut app, "History (0)", "History (0)");
+    dismiss_notices(&mut app);
     app.press("role:button[History]").unwrap();
+    app.wait_for("text:ASR History (0)").unwrap();
     wait_shows(
         &mut app,
         "No saved transcriptions yet.",
         "No saved transcriptions yet.",
     );
-    app.press("role:button[Refresh]").unwrap();
+    app.press("role:button[Refresh the history]").unwrap();
     wait_for_request(&mut app, "the history read again", |request| {
         request.contains("/v1/history?capability=asr&limit=40")
     });
@@ -281,13 +309,20 @@ fn the_recording_studio_asks_for_clips_in_the_natural_delivery_by_default() {
     app.press("role:button[Speech]").unwrap();
     app.wait_for("role:button[LoRA Recording Studio]").unwrap();
     app.press("role:button[LoRA Recording Studio]").unwrap();
-    wait_shows(&mut app, "Datasets", "Datasets");
-    wait_shows(&mut app, "my-voice", "my-voice");
-    app.press("label:my-voice").unwrap();
+    // The first dataset opens by itself, named in the toolbar's select with
+    // the web's figures.
+    wait_shows(
+        &mut app,
+        "the dataset in the toolbar",
+        "my-voice (0/1 · 0s)",
+    );
     wait_shows(&mut app, "Hello there.", "Hello there.");
-    app.type_text("text:Text to add as clips", "Another line.")
-        .unwrap();
-    app.press("role:button[Add clips]").unwrap();
+    app.type_text(
+        "text:Paste lines (auto-splits by punctuation)…",
+        "Another line.",
+    )
+    .unwrap();
+    app.press("role:button[Add]").unwrap();
     wait_for_request(&mut app, "the clips added", |request| {
         request.ends_with("/v1/audio/datasets/my-voice/clips") && request.starts_with("POST ")
     });
@@ -300,22 +335,77 @@ fn the_recording_studio_asks_for_clips_in_the_natural_delivery_by_default() {
     );
 }
 
-/// The words come as the web's chips: the word and its start in seconds,
-/// each a press that plays from it.
+const TRANSCRIPT: &str = r#"{"text":"hello there","language":"en","duration":1.5,"words":[{"text":"hello","start":0.5,"end":0.9},{"text":"there","start":0.9,"end":1.3}]}"#;
+
+/// The words come as the web's chips under a transcript: the word and its
+/// start in seconds, each a press that plays from it.
 #[test]
 fn the_words_come_as_chips_with_their_start_in_seconds() {
     let mut app = asr_with_file(
         vec![(
-            "POST http://127.0.0.1:8420/v1/audio/transcribe/dual",
-            ok(DUAL),
+            "POST http://127.0.0.1:8420/v1/audio/transcriptions",
+            ok(TRANSCRIPT),
         )],
         "tensa-studio-parity-chips.wav",
     );
-    app.press("role:button[Run Dual CutDesk Diff]").unwrap();
-    app.wait_for("text:Verbatim vs Clean Interactive Diff (click any word to seek)")
+    app.press("role:button[Transcribe] >> nth=1").unwrap();
+    app.press("role:button[Transcribe Audio]").unwrap();
+    app.wait_for("text:Transcript").unwrap();
+    app.wait_for("text:Word Timestamps (2 words — click to jump)")
         .unwrap();
     app.wait_for("text:0.50s").unwrap();
     app.wait_for("text:0.90s").unwrap();
     app.wait_for("role:button[Play from hello]").unwrap();
     app.wait_for("role:button[Play from there]").unwrap();
+}
+
+/// A history entry fills its own mode and shows it, leaves what the other
+/// modes found, and shuts the drawer: the web Studio's `handleLoadHistory`.
+/// Its row says what kind it is, what was said and what it cost.
+#[test]
+fn a_history_entry_fills_its_own_mode_keeps_the_others_and_shuts_the_drawer() {
+    let transcript = ok(
+        r#"{"text":"um *hello* there","language":"en","duration":1.5,"words":[{"text":"um","start":0.0,"end":0.2}]}"#,
+    );
+    let history = ok(
+        r#"{"items":[{"id":"art-align","capability":"asr","title":"tensa-flow-align.wav","createdAtUnixS":1700000000,"metadata":{"kind":"align","preview":"hello there, placed","realtimeFactor":120.0}}]}"#,
+    );
+    let entry = ok(
+        r#"{"kind":"align","result":{"text":"hello there","words":[{"text":"hello","start":0.0,"end":0.2}]}}"#,
+    );
+    let mut app = asr_with_file(
+        vec![
+            (
+                "POST http://127.0.0.1:8420/v1/audio/transcriptions",
+                transcript,
+            ),
+            (
+                "GET http://127.0.0.1:8420/v1/history?capability=asr&limit=40",
+                history,
+            ),
+            ("GET http://127.0.0.1:8420/v1/artifacts/art-align", entry),
+        ],
+        "tensa-studio-parity-history-load.wav",
+    );
+    app.press("role:button[Transcribe] >> nth=1").unwrap();
+    app.press("role:button[Transcribe Audio]").unwrap();
+    // The transcript is text: its asterisks are characters, not emphasis.
+    wait_shows(&mut app, "the transcript", "um *hello* there");
+    // The drawer: the web's row for the entry.
+    dismiss_notices(&mut app);
+    app.press("role:button[History]").unwrap();
+    app.wait_for("text:ASR History (1)").unwrap();
+    app.wait_for("text:ALIGN").unwrap();
+    app.wait_for("text:hello there, placed").unwrap();
+    app.wait_for("text:120.0× RT").unwrap();
+    app.press("label:tensa-flow-align.wav").unwrap();
+    // The entry's mode is shown, and the drawer shut behind it.
+    app.wait_until("the alignment placed", WAIT, |screen| {
+        shows_containing_screen(screen, "Aligned Script")
+    })
+    .unwrap();
+    wait_not_shows(&mut app, "the drawer shut", "ASR History (1)");
+    // The earlier transcription is still had under its own mode.
+    app.press("role:button[Transcribe] >> nth=1").unwrap();
+    wait_shows(&mut app, "the transcript kept", "um *hello* there");
 }

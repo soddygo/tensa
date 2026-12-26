@@ -24,6 +24,13 @@ pub enum IconName {
     Mic,
     /// A radio: a dot between two arcs on each side.
     Radio,
+    /// A flame: the Training Studio.
+    Flame,
+    /// A ring missing its upper-right arc: lucide's `loader-circle`
+    /// (`Loader2`), which the web Studio turns while something works.
+    LoaderCircle,
+    /// A wand with four sparks: lucide's `Wand2` (`wand-sparkles`).
+    Wand,
     /// A note.
     Music,
     /// A film frame.
@@ -63,6 +70,10 @@ pub enum IconName {
     Copy,
     /// A tick.
     Check,
+    /// A ring with a tick: the load that became ready.
+    CheckCircle,
+    /// A ring with a mark: the load that failed.
+    AlertCircle,
     /// A branch forking.
     Fork,
     /// A filled play triangle.
@@ -73,6 +84,8 @@ pub enum IconName {
     Download,
     /// An arrow up out of a tray.
     Upload,
+    /// A speaker with its two arcs of sound.
+    Volume,
     /// A speaker put on mute.
     VolumeX,
     /// Circular arrows: retry.
@@ -90,6 +103,18 @@ pub enum IconName {
     Bookmark,
     /// A magnifier.
     Search,
+    /// A magnifier with a minus in it: smaller.
+    ZoomOut,
+    /// A magnifier with a plus in it: larger.
+    ZoomIn,
+    /// Three sheets stacked, the top one whole: a dataset.
+    Layers,
+    /// A picture: a frame with a sun and a mountain in it.
+    Image,
+    /// A pushpin, standing on its point.
+    Pin,
+    /// A clock wound back: the history.
+    History,
     /// A die showing five.
     Dice,
     /// A chevron pointing down.
@@ -108,6 +133,28 @@ pub enum IconName {
     Expand,
     /// Scissors: a cut.
     Scissors,
+    /// A pulse: a line that peaks and dips twice.
+    Activity,
+    /// A database: a disc over two lines of ones.
+    Database,
+    /// An arrow pointing right.
+    ArrowRight,
+    /// An open book: a spine between two pages.
+    BookOpen,
+    /// A ring with a question in it.
+    HelpCircle,
+    /// A speech bubble with a corner: a conversation.
+    MessageSquare,
+    /// A rocket.
+    Rocket,
+    /// A cloud with an arrow up out of it.
+    CloudUpload,
+    /// A frame open at its upper right, an arrow leaving for it.
+    ExternalLink,
+    /// A triangle with a mark: a warning.
+    TriangleAlert,
+    /// Two arrows, one going each way: a comparison.
+    ArrowRightLeft,
 }
 
 nsh_core::static_reactive!(IconName: IconName);
@@ -175,6 +222,18 @@ pub fn Icon(props: IconProps) -> impl IntoElement {
         )
 }
 
+/// A glyph turning in place: the web Studio's `animate-spin`, one
+/// clockwise turn a second, with its size and colour unchanged.
+pub fn spinning(name: IconName, size: f32, tint: AdaptiveColor) -> impl IntoElement {
+    view()
+        .size(move || px(size))
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .animate_spin()
+        .child(icon().name(name).size(size).tint(move || Tint::from(tint)))
+}
+
 fn line(painter: Painter, points: &[f32]) -> Painter {
     let mut painter = painter.begin_path().move_to(points[0], points[1]);
     for xy in points[2..].as_chunks::<2>().0 {
@@ -213,6 +272,12 @@ fn tray(painter: Painter) -> Painter {
     )
 }
 
+/// A cubic curve on from where the path is: its two handles and its end.
+fn curve(painter: Painter, first: [f32; 2], second: [f32; 2], to: [f32; 2]) -> Painter {
+    let at = |[x, y]: [f32; 2]| point(px(x), px(y));
+    painter.bezier_curve_to(at(first), at(second), at(to))
+}
+
 /// A closed polygon, stroked.
 fn polygon(painter: Painter, points: &[f32]) -> Painter {
     let mut painter = painter.begin_path().move_to(points[0], points[1]);
@@ -220,6 +285,100 @@ fn polygon(painter: Painter, points: &[f32]) -> Painter {
         painter = painter.line_to(xy[0], xy[1]);
     }
     painter.close_path().stroke()
+}
+
+/// A picture: a frame with a sun and a mountain in it.
+fn draw_picture(painter: Painter) -> Painter {
+    let frame = rect(painter, 3.0, 3.0, 18.0, 18.0, 2.0);
+    let sun = circle(frame, 9.0, 9.0, 2.0, false);
+    lines(
+        sun,
+        &[
+            [21.0, 15.0, 18.0, 12.0],
+            [18.0, 12.0, 15.0, 12.0],
+            [15.0, 12.0, 12.0, 15.0],
+            [12.0, 15.0, 6.0, 21.0],
+        ],
+    )
+}
+
+/// A pushpin: the knob whole, the body widening to its wings above the
+/// point, and the point below.
+fn draw_pushpin(painter: Painter) -> Painter {
+    let knob = rect(painter, 8.0, 2.0, 8.0, 4.5, 2.0);
+    let body = polygon(
+        knob,
+        &[
+            9.0, 6.5, 9.0, 10.76, 7.89, 12.55, 6.11, 13.45, 5.0, 15.24, 5.0, 16.0, 6.0, 17.0, 18.0,
+            17.0, 19.0, 16.0, 19.0, 15.24, 17.89, 13.45, 16.11, 12.55, 15.0, 10.76, 15.0, 6.5,
+        ],
+    );
+    line(body, &[12.0, 17.0, 12.0, 22.0])
+}
+
+/// The history: a clock's face open where an arrow turns back into it,
+/// and its hands.
+fn draw_history(painter: Painter) -> Painter {
+    use std::f32::consts::{FRAC_PI_2, PI, TAU};
+    // The face from its left around its bottom and right to its top, then
+    // bending in to the arrow's end.
+    let face = painter
+        .begin_path()
+        .arc_counterclockwise(12.0, 12.0, 9.0, PI, PI + FRAC_PI_2)
+        .arc_counterclockwise(12.0, 12.0, 9.0, TAU - FRAC_PI_2, TAU - 0.86 * PI)
+        .line_to(3.0, 8.0)
+        .stroke();
+    // The arrow's head, and the hands.
+    lines(
+        face,
+        &[
+            [3.0, 3.0, 3.0, 8.0],
+            [3.0, 8.0, 8.0, 8.0],
+            [12.0, 7.0, 12.0, 12.0],
+            [12.0, 12.0, 16.0, 14.0],
+        ],
+    )
+}
+
+/// A chip: its package, its die, and a pin at each of its eight places.
+fn draw_cpu(painter: Painter) -> Painter {
+    lines(
+        rect(
+            rect(painter, 4.0, 4.0, 16.0, 16.0, 2.0),
+            9.0,
+            9.0,
+            6.0,
+            6.0,
+            1.0,
+        ),
+        &[
+            [15.0, 2.0, 15.0, 4.0],
+            [15.0, 20.0, 15.0, 22.0],
+            [2.0, 15.0, 4.0, 15.0],
+            [2.0, 9.0, 4.0, 9.0],
+            [20.0, 15.0, 22.0, 15.0],
+            [20.0, 9.0, 22.0, 9.0],
+            [9.0, 2.0, 9.0, 4.0],
+            [9.0, 20.0, 9.0, 22.0],
+        ],
+    )
+}
+
+/// The sun: a disc and eight rays.
+fn draw_sun(painter: Painter) -> Painter {
+    lines(
+        circle(painter, 12.0, 12.0, 4.0, false),
+        &[
+            [12.0, 2.0, 12.0, 4.0],
+            [12.0, 20.0, 12.0, 22.0],
+            [4.93, 4.93, 6.34, 6.34],
+            [17.66, 17.66, 19.07, 19.07],
+            [2.0, 12.0, 4.0, 12.0],
+            [20.0, 12.0, 22.0, 12.0],
+            [6.34, 17.66, 4.93, 19.07],
+            [19.07, 4.93, 17.66, 6.34],
+        ],
+    )
 }
 
 impl IconName {
@@ -230,39 +389,8 @@ impl IconName {
                 rect(painter, 3.0, 3.0, 18.0, 14.0, 2.0),
                 &[7.0, 17.0, 3.0, 21.0],
             ),
-            IconName::Cpu => lines(
-                rect(
-                    rect(painter, 4.0, 4.0, 16.0, 16.0, 2.0),
-                    9.0,
-                    9.0,
-                    6.0,
-                    6.0,
-                    1.0,
-                ),
-                &[
-                    [15.0, 2.0, 15.0, 4.0],
-                    [15.0, 20.0, 15.0, 22.0],
-                    [2.0, 15.0, 4.0, 15.0],
-                    [2.0, 9.0, 4.0, 9.0],
-                    [20.0, 15.0, 22.0, 15.0],
-                    [20.0, 9.0, 22.0, 9.0],
-                    [9.0, 2.0, 9.0, 4.0],
-                    [9.0, 20.0, 9.0, 22.0],
-                ],
-            ),
-            IconName::Sun => lines(
-                circle(painter, 12.0, 12.0, 4.0, false),
-                &[
-                    [12.0, 2.0, 12.0, 4.0],
-                    [12.0, 20.0, 12.0, 22.0],
-                    [4.93, 4.93, 6.34, 6.34],
-                    [17.66, 17.66, 19.07, 19.07],
-                    [2.0, 12.0, 4.0, 12.0],
-                    [20.0, 12.0, 22.0, 12.0],
-                    [6.34, 17.66, 4.93, 19.07],
-                    [19.07, 4.93, 17.66, 6.34],
-                ],
-            ),
+            IconName::Cpu => draw_cpu(painter),
+            IconName::Sun => draw_sun(painter),
             IconName::Moon => painter
                 .begin_path()
                 .arc(12.0, 12.0, 9.0, 0.9, 4.46)
@@ -287,6 +415,7 @@ impl IconName {
             ),
             IconName::AudioLines
             | IconName::Radio
+            | IconName::Flame
             | IconName::Mic
             | IconName::Music
             | IconName::Film
@@ -298,20 +427,26 @@ impl IconName {
             | IconName::Sliders
             | IconName::Copy
             | IconName::Check
+            | IconName::CheckCircle
+            | IconName::AlertCircle
             | IconName::Fork
             | IconName::Play
             | IconName::Pause
             | IconName::Download
             | IconName::Upload
-            | IconName::VolumeX
             | IconName::Refresh
             | IconName::RotateCcw
-            | IconName::Power => self.draw_tools(painter),
+            | IconName::Power
+            | IconName::LoaderCircle
+            | IconName::Wand => self.draw_tools(painter),
             IconName::Expand | IconName::Scissors => self.draw_frames(painter),
             IconName::Disc
             | IconName::Library
             | IconName::Bookmark
             | IconName::Search
+            | IconName::ZoomOut
+            | IconName::ZoomIn
+            | IconName::Layers
             | IconName::Dice
             | IconName::ChevronDown
             | IconName::ChevronUp
@@ -319,11 +454,73 @@ impl IconName {
             | IconName::XClose
             | IconName::WarmSpark
             | IconName::PanelLeft => self.draw_studio(painter),
+            IconName::Image => draw_picture(painter),
+            IconName::Pin => draw_pushpin(painter),
+            IconName::History => draw_history(painter),
             IconName::Phone | IconName::PhoneOff => self.draw_phone(painter),
+            IconName::Activity | IconName::Database => self.draw_status(painter),
+            IconName::ArrowRight
+            | IconName::BookOpen
+            | IconName::HelpCircle
+            | IconName::MessageSquare
+            | IconName::Rocket
+            | IconName::CloudUpload
+            | IconName::ExternalLink
+            | IconName::TriangleAlert
+            | IconName::ArrowRightLeft => self.draw_train(painter),
+            IconName::Volume | IconName::VolumeX => self.draw_sound(painter),
         }
     }
 }
+
 impl IconName {
+    /// What the Runtime page's side cards are named by: a pulse for the
+    /// jobs, a stack of discs for the states kept.
+    fn draw_status(self, painter: Painter) -> Painter {
+        match self {
+            IconName::Activity => line(
+                painter,
+                &[
+                    2.0, 12.0, 4.5, 12.0, 6.4, 10.5, 8.8, 2.2, 9.2, 2.2, 14.8, 21.8, 15.2, 21.8,
+                    17.6, 13.5, 19.5, 12.0, 22.0, 12.0,
+                ],
+            ),
+            IconName::Database => {
+                // A cylinder: the top disc whole, the sides, and the front
+                // of the two lower rims (their lower halves, where a
+                // cylinder's rims show).
+                let disc = size(px(9.0), px(3.0));
+                let front = |painter: Painter, y: f32| {
+                    painter
+                        .begin_path()
+                        .ellipse(
+                            point(px(12.0), px(y)),
+                            disc,
+                            Radians(0.0),
+                            Radians(0.0),
+                            Radians(PI),
+                            false,
+                        )
+                        .stroke()
+                };
+                let top = painter
+                    .begin_path()
+                    .ellipse(
+                        point(px(12.0), px(5.0)),
+                        disc,
+                        Radians(0.0),
+                        Radians(0.0),
+                        Radians(TAU),
+                        false,
+                    )
+                    .stroke();
+                let sides = lines(top, &[[3.0, 5.0, 3.0, 19.0], [21.0, 5.0, 21.0, 19.0]]);
+                front(front(sides, 19.0), 12.0)
+            }
+            _ => painter,
+        }
+    }
+
     /// The glyphs of what opens and what cuts: two arrows out, scissors.
     fn draw_frames(self, painter: Painter) -> Painter {
         match self {
@@ -352,7 +549,8 @@ impl IconName {
     }
 
     /// The glyphs of the studio's own pages: a disc, a library, a bookmark,
-    /// a magnifier, a die.
+    /// a magnifier (plain, with a minus, with a plus), a stack of sheets, a
+    /// die.
     fn draw_studio(self, painter: Painter) -> Painter {
         match self {
             IconName::Disc => circle(
@@ -412,6 +610,27 @@ impl IconName {
                 circle(painter, 11.0, 11.0, 8.0, false),
                 &[21.0, 21.0, 16.65, 16.65],
             ),
+            IconName::ZoomOut => lines(
+                line(
+                    circle(painter, 11.0, 11.0, 8.0, false),
+                    &[21.0, 21.0, 16.65, 16.65],
+                ),
+                &[[8.0, 11.0, 14.0, 11.0]],
+            ),
+            IconName::ZoomIn => lines(
+                line(
+                    circle(painter, 11.0, 11.0, 8.0, false),
+                    &[21.0, 21.0, 16.65, 16.65],
+                ),
+                &[[8.0, 11.0, 14.0, 11.0], [11.0, 8.0, 11.0, 14.0]],
+            ),
+            IconName::Layers => {
+                // The top sheet whole, then the front edges of the two under
+                // it: two chevrons.
+                let top = polygon(painter, &[12.0, 2.5, 21.5, 7.0, 12.0, 11.5, 2.5, 7.0]);
+                let under = line(top, &[2.5, 12.65, 12.0, 16.8, 21.5, 12.65]);
+                line(under, &[2.5, 17.65, 12.0, 21.8, 21.5, 17.65])
+            }
             IconName::Dice => {
                 let painter = rect(painter, 3.0, 3.0, 18.0, 18.0, 2.0);
                 let painter = circle(painter, 8.0, 8.0, 1.0, true);
@@ -457,6 +676,7 @@ impl IconName {
                     .stroke();
                 circle(painter, 12.0, 12.0, 2.0, true)
             }
+            IconName::Flame => Self::draw_flame(painter),
             IconName::Mic => {
                 let painter = line(painter, &[12.0, 19.0, 12.0, 22.0]);
                 let painter = painter
@@ -522,8 +742,39 @@ impl IconName {
         }
     }
 }
+
 impl IconName {
-    /// The glyphs of actions: delete, edit, settings, copy, confirm, fork.
+    /// The speaker, sounding and muted.
+    fn draw_sound(self, painter: Painter) -> Painter {
+        match self {
+            IconName::Volume => {
+                let speaker = polygon(
+                    painter,
+                    &[
+                        4.0, 9.0, 8.0, 9.0, 13.0, 4.0, 13.0, 20.0, 8.0, 15.0, 4.0, 15.0,
+                    ],
+                );
+                let near = speaker
+                    .begin_path()
+                    .arc(16.0, 12.0, 5.0, -PI / 2.0, PI / 2.0)
+                    .stroke();
+                near.begin_path()
+                    .arc(19.5, 12.0, 9.0, -PI / 2.0, PI / 2.0)
+                    .stroke()
+            }
+            IconName::VolumeX => lines(
+                polygon(
+                    painter,
+                    &[
+                        4.0, 9.0, 8.0, 9.0, 13.0, 4.0, 13.0, 20.0, 8.0, 15.0, 4.0, 15.0,
+                    ],
+                ),
+                &[[17.0, 9.0, 22.0, 14.0], [22.0, 9.0, 17.0, 14.0]],
+            ),
+            _ => painter,
+        }
+    }
+
     /// The telephone: a handset, and the same put down.
     fn draw_phone(self, painter: Painter) -> Painter {
         match self {
@@ -594,6 +845,70 @@ impl IconName {
         }
     }
 
+    /// The Training Studio's flame: an outer tongue and a smaller one.
+    fn draw_flame(painter: Painter) -> Painter {
+        let painter = painter
+            .begin_path()
+            .move_to(12.0, 2.0)
+            .bezier_curve_to(
+                point(px(14.0), px(7.0)),
+                point(px(19.0), px(9.0)),
+                point(px(19.0), px(14.0)),
+            )
+            .bezier_curve_to(
+                point(px(19.0), px(18.5)),
+                point(px(15.5), px(22.0)),
+                point(px(12.0), px(22.0)),
+            )
+            .bezier_curve_to(
+                point(px(8.5), px(22.0)),
+                point(px(5.0), px(18.5)),
+                point(px(5.0), px(14.0)),
+            )
+            .bezier_curve_to(
+                point(px(5.0), px(10.0)),
+                point(px(8.0), px(8.0)),
+                point(px(9.0), px(5.0)),
+            )
+            .bezier_curve_to(
+                point(px(9.5), px(8.0)),
+                point(px(11.0), px(9.5)),
+                point(px(12.0), px(9.5)),
+            )
+            .bezier_curve_to(
+                point(px(13.5), px(7.0)),
+                point(px(12.5), px(4.5)),
+                point(px(12.0), px(2.0)),
+            )
+            .close_path()
+            .stroke();
+        painter
+            .begin_path()
+            .move_to(12.0, 12.0)
+            .bezier_curve_to(
+                point(px(13.5), px(14.0)),
+                point(px(15.0), px(15.0)),
+                point(px(15.0), px(17.0)),
+            )
+            .bezier_curve_to(
+                point(px(15.0), px(19.0)),
+                point(px(13.5), px(20.0)),
+                point(px(12.0), px(20.0)),
+            )
+            .bezier_curve_to(
+                point(px(10.5), px(20.0)),
+                point(px(9.0), px(19.0)),
+                point(px(9.0), px(17.0)),
+            )
+            .bezier_curve_to(
+                point(px(9.0), px(15.5)),
+                point(px(10.5), px(14.0)),
+                point(px(12.0), px(12.0)),
+            )
+            .close_path()
+            .stroke()
+    }
+
     /// The counter-clockwise arrow: the ring open at the upper left, where
     /// the arrow's corner is (lucide's `M3 3v5h5`), drawn from the top
     /// round to it.
@@ -605,6 +920,36 @@ impl IconName {
         line(painter, &[3.0, 3.0, 3.0, 8.0, 8.0, 8.0])
     }
 
+    /// The ring is open at the upper right, as lucide's
+    /// `M21 12a9 9 0 1 1-6.219-8.56`.
+    fn draw_loader(painter: Painter) -> Painter {
+        painter
+            .begin_path()
+            .arc(12.0, 12.0, 9.0, 0.0, 1.6 * PI)
+            .stroke()
+    }
+
+    /// The diagonal wand, its join and four sparks: lucide's `Wand2`.
+    fn draw_wand(painter: Painter) -> Painter {
+        let painter = polygon(
+            painter,
+            &[21.64, 3.64, 20.36, 2.36, 2.36, 20.36, 3.64, 21.64],
+        );
+        lines(
+            painter,
+            &[
+                [14.0, 7.0, 17.0, 10.0],
+                [5.0, 6.0, 5.0, 10.0],
+                [19.0, 14.0, 19.0, 18.0],
+                [10.0, 2.0, 10.0, 4.0],
+                [7.0, 8.0, 3.0, 8.0],
+                [21.0, 16.0, 17.0, 16.0],
+                [11.0, 3.0, 9.0, 3.0],
+            ],
+        )
+    }
+
+    /// The glyphs of actions: delete, edit, settings, copy, confirm, fork.
     fn draw_tools(self, painter: Painter) -> Painter {
         match self {
             IconName::Trash => lines(
@@ -646,6 +991,15 @@ impl IconName {
                 ],
             ),
             IconName::Check => line(painter, &[20.0, 6.0, 9.0, 17.0, 4.0, 12.0]),
+            IconName::CheckCircle => {
+                let painter = circle(painter, 12.0, 12.0, 9.0, false);
+                line(painter, &[8.0, 12.0, 11.0, 15.0, 16.0, 9.0])
+            }
+            IconName::AlertCircle => {
+                let painter = circle(painter, 12.0, 12.0, 9.0, false);
+                let painter = line(painter, &[12.0, 7.0, 12.0, 13.0]);
+                circle(painter, 12.0, 16.5, 0.6, true)
+            }
             IconName::Fork => {
                 let painter = line(painter, &[6.0, 9.0, 6.0, 12.0, 18.0, 12.0, 18.0, 9.0]);
                 let painter = circle(painter, 6.0, 6.0, 3.0, false);
@@ -671,15 +1025,6 @@ impl IconName {
                 line(painter, &[12.0, 15.0, 12.0, 3.0]),
                 &[7.0, 8.0, 12.0, 3.0, 17.0, 8.0],
             )),
-            IconName::VolumeX => lines(
-                polygon(
-                    painter,
-                    &[
-                        4.0, 9.0, 8.0, 9.0, 13.0, 4.0, 13.0, 20.0, 8.0, 15.0, 4.0, 15.0,
-                    ],
-                ),
-                &[[17.0, 9.0, 22.0, 14.0], [22.0, 9.0, 17.0, 14.0]],
-            ),
             IconName::Refresh => {
                 let painter = painter
                     .begin_path()
@@ -695,6 +1040,8 @@ impl IconName {
                     .stroke();
                 line(painter, &[12.0, 2.0, 12.0, 12.0])
             }
+            IconName::LoaderCircle => Self::draw_loader(painter),
+            IconName::Wand => Self::draw_wand(painter),
             IconName::AudioLines
             | IconName::Mic
             | IconName::Music
@@ -704,4 +1051,179 @@ impl IconName {
             _ => painter,
         }
     }
+}
+
+impl IconName {
+    /// The glyphs of the Training Studio: lucide's, each drawn where its
+    /// own path goes (an arc's center is its path's, found from the points
+    /// it joins).
+    fn draw_train(self, painter: Painter) -> Painter {
+        const HALF: f32 = PI / 2.0;
+        const THREE_HALVES: f32 = 3.0 * PI / 2.0;
+        match self {
+            IconName::ArrowRight => line(
+                line(painter, &[5.0, 12.0, 19.0, 12.0]),
+                &[12.0, 5.0, 19.0, 12.0, 12.0, 19.0],
+            ),
+            IconName::BookOpen => draw_book_open(painter),
+            // The question: a hook that arcs over from the left, then bends
+            // down and back to the middle; the dot below it.
+            IconName::HelpCircle => {
+                let hook = curve(
+                    circle(painter, 12.0, 12.0, 10.0, false)
+                        .begin_path()
+                        .move_to(9.09, 9.0)
+                        .arc(11.92, 10.0, 3.0, 3.481, TAU),
+                    [14.92, 12.0],
+                    [11.92, 13.0],
+                    [11.92, 13.0],
+                )
+                .stroke();
+                line(hook, &[12.0, 17.0, 12.01, 17.0])
+            }
+            IconName::MessageSquare => painter
+                .begin_path()
+                .move_to(21.0, 15.0)
+                .arc(19.0, 15.0, 2.0, 0.0, HALF)
+                .line_to(7.0, 17.0)
+                .line_to(3.0, 21.0)
+                .line_to(3.0, 5.0)
+                .arc(5.0, 5.0, 2.0, PI, THREE_HALVES)
+                .line_to(19.0, 3.0)
+                .arc(19.0, 5.0, 2.0, THREE_HALVES, TAU)
+                .close_path()
+                .stroke(),
+            IconName::Rocket => draw_rocket(painter),
+            // A cloud whose top is one long arc and whose right foot a
+            // short one; the arrow rises out of it.
+            IconName::CloudUpload => {
+                let cloud = painter
+                    .begin_path()
+                    .move_to(4.0, 14.899)
+                    .arc(9.0, 10.0, 7.0, 2.3662, 5.9929)
+                    .line_to(17.5, 8.0)
+                    .arc(17.5, 12.5, 4.5, 4.7124, 7.266)
+                    .stroke();
+                line(
+                    line(cloud, &[12.0, 13.0, 12.0, 21.0]),
+                    &[8.0, 17.0, 12.0, 13.0, 16.0, 17.0],
+                )
+            }
+            IconName::ExternalLink => {
+                let frame = painter
+                    .begin_path()
+                    .move_to(18.0, 13.0)
+                    .line_to(18.0, 19.0)
+                    .arc(16.0, 19.0, 2.0, 0.0, HALF)
+                    .line_to(5.0, 21.0)
+                    .arc(5.0, 19.0, 2.0, HALF, PI)
+                    .line_to(3.0, 8.0)
+                    .arc(5.0, 8.0, 2.0, PI, THREE_HALVES)
+                    .line_to(11.0, 6.0)
+                    .stroke();
+                lines(
+                    frame,
+                    &[
+                        [15.0, 3.0, 21.0, 3.0],
+                        [21.0, 3.0, 21.0, 9.0],
+                        [10.0, 14.0, 21.0, 3.0],
+                    ],
+                )
+            }
+            // The triangle's three corners are round; the mark and the dot
+            // stand in it.
+            IconName::TriangleAlert => {
+                let triangle = painter
+                    .begin_path()
+                    .move_to(21.73, 18.0)
+                    .line_to(13.73, 4.0)
+                    .arc_counterclockwise(11.99, 4.99, 2.0, 5.768, 3.6568)
+                    .line_to(2.25, 18.0)
+                    .arc_counterclockwise(3.98, 19.0, 2.0, 3.6658, 1.5612)
+                    .line_to(20.0, 21.0)
+                    .arc_counterclockwise(20.0, 19.0, 2.0, HALF, 5.7596)
+                    .stroke();
+                line(
+                    line(triangle, &[12.0, 9.0, 12.0, 13.0]),
+                    &[12.0, 17.0, 12.01, 17.0],
+                )
+            }
+            // An arrow to the right along the top, one to the left along the
+            // bottom.
+            IconName::ArrowRightLeft => lines(
+                painter,
+                &[
+                    [16.0, 3.0, 20.0, 7.0],
+                    [20.0, 7.0, 16.0, 11.0],
+                    [20.0, 7.0, 4.0, 7.0],
+                    [8.0, 21.0, 4.0, 17.0],
+                    [4.0, 17.0, 8.0, 13.0],
+                    [4.0, 17.0, 20.0, 17.0],
+                ],
+            ),
+            _ => painter,
+        }
+    }
+}
+
+/// The open book: two pages round at their upper corners, each rolled
+/// toward the spine, and a notch at the bottom's middle; the spine runs
+/// from their meeting down into the notch.
+fn draw_book_open(painter: Painter) -> Painter {
+    const HALF: f32 = PI / 2.0;
+    const THREE_HALVES: f32 = 3.0 * PI / 2.0;
+    let pages = painter
+        .begin_path()
+        .move_to(3.0, 18.0)
+        .arc(3.0, 17.0, 1.0, HALF, PI)
+        .line_to(2.0, 4.0)
+        .arc(3.0, 4.0, 1.0, PI, THREE_HALVES)
+        .line_to(8.0, 3.0)
+        .arc(8.0, 7.0, 4.0, THREE_HALVES, TAU)
+        .arc(16.0, 7.0, 4.0, PI, THREE_HALVES)
+        .line_to(21.0, 3.0)
+        .arc(21.0, 4.0, 1.0, THREE_HALVES, TAU)
+        .line_to(22.0, 17.0)
+        .arc(21.0, 17.0, 1.0, 0.0, HALF)
+        .line_to(15.0, 18.0)
+        .arc(12.0, 18.0, 3.0, 0.0, HALF)
+        .arc(12.0, 18.0, 3.0, HALF, PI)
+        .close_path()
+        .stroke();
+    line(pages, &[12.0, 7.0, 12.0, 21.0])
+}
+
+/// The rocket: its body's two long sides and its nose are arcs of so wide
+/// a radius that they read as curves; the fin at its tail is a loop, and a
+/// window sits on each side.
+fn draw_rocket(painter: Painter) -> Painter {
+    let fin = painter.begin_path().move_to(4.5, 16.5);
+    let fin = curve(fin, [3.0, 17.76], [2.5, 21.5], [2.5, 21.5]);
+    let fin = curve(fin, [2.5, 21.5], [6.24, 21.0], [7.5, 19.5]);
+    let fin = curve(fin, [8.21, 18.66], [8.2, 17.37], [7.41, 16.59]);
+    let body = fin
+        .arc_counterclockwise(5.905, 18.167, 2.18, 5.474, 4.011)
+        .close_path()
+        .stroke()
+        .begin_path()
+        .move_to(12.0, 15.0)
+        .line_to(9.0, 12.0)
+        .arc(29.52, 19.91, 22.0, 3.5095, 3.7115)
+        .arc(21.918, 14.879, 12.88, 3.7007, 4.7188);
+    let body = curve(body, [22.0, 4.72], [21.22, 9.5], [16.0, 13.0]);
+    let left = body
+        .arc(4.054, -5.892, 22.35, 1.0074, 1.2074)
+        .close_path()
+        .stroke()
+        .begin_path()
+        .move_to(9.0, 12.0)
+        .line_to(4.0, 12.0);
+    let left = curve(left, [4.0, 12.0], [4.55, 8.97], [6.0, 8.0]);
+    let right = curve(left, [7.62, 6.92], [11.0, 8.0], [11.0, 8.0])
+        .stroke()
+        .begin_path()
+        .move_to(12.0, 15.0)
+        .line_to(12.0, 20.0);
+    let right = curve(right, [12.0, 20.0], [15.03, 19.45], [16.0, 18.0]);
+    curve(right, [17.08, 16.38], [16.0, 13.0], [16.0, 13.0]).stroke()
 }

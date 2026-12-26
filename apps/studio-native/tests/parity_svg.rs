@@ -14,16 +14,52 @@ use std::{
 };
 
 use common::*;
-use nsh_core::{element::EngineContext, file_dialog::FileRequest};
+use nsh_core::{Checked, Point, Points, element::EngineContext, file_dialog::FileRequest};
 use nsh_engine::{EngineConfig, Root};
-use nsh_testing::{Headless, StubNetwork, StubResponse};
+use nsh_testing::{DragOptions, Headless, StubNetwork, StubResponse};
 use tensa_studio_native::api::{
     Streams,
-    sse::{EventRx, EventSource, SseEvent, StreamRequest},
+    sse::{EventRx, EventSource, SseError, SseEvent, StreamRequest},
 };
 
 /// What the streams' requests carried: each stream's URL and body.
 type Bodies = Arc<Mutex<Vec<(String, String)>>>;
+
+/// The test's end of a stream: where its events go.
+type Sender = tokio::sync::mpsc::Sender<Result<SseEvent, SseError>>;
+
+/// A stream the test feeds itself, one event at a time: the app's open of
+/// its suffix is kept as a sender.
+#[derive(Clone)]
+struct Held {
+    suffix: &'static str,
+    senders: Arc<Mutex<Vec<Sender>>>,
+}
+
+impl Held {
+    fn new(suffix: &'static str) -> Self {
+        Self {
+            suffix,
+            senders: Arc::default(),
+        }
+    }
+
+    /// Whether the app has opened the stream yet.
+    fn opened(&self) -> bool {
+        !self.senders.lock().unwrap().is_empty()
+    }
+
+    /// Sends one event to the stream.
+    fn send(&self, event: &str, data: &str) {
+        self.senders.lock().unwrap()[0]
+            .try_send(Ok(SseEvent {
+                event: (!event.is_empty()).then(|| event.to_owned()),
+                data: data.to_owned(),
+                id: None,
+            }))
+            .unwrap();
+    }
+}
 
 /// The app's streams, scripted as `common` scripts them, and recording what
 /// each stream's request carried: a trace goes out as a stream, past the
@@ -32,6 +68,7 @@ type Bodies = Arc<Mutex<Vec<(String, String)>>>;
 struct Recording {
     scripts: Arc<Mutex<Scripts>>,
     bodies: Arc<Mutex<Vec<(String, String)>>>,
+    held: Option<Held>,
 }
 
 impl EventSource for Recording {
@@ -41,6 +78,12 @@ impl EventSource for Recording {
             .lock()
             .unwrap()
             .push((request.url.clone(), request.body.unwrap_or_default()));
+        if let Some(held) = self.held.as_ref()
+            && request.url.ends_with(held.suffix)
+        {
+            held.senders.lock().unwrap().push(tx);
+            return rx;
+        }
         let mut scripts = self.scripts.lock().unwrap();
         if let Some((_, queue)) = scripts
             .iter_mut()
@@ -62,6 +105,15 @@ impl EventSource for Recording {
 
 /// `common::start_full`, with the streams' requests recorded.
 fn start_recording(routes: Vec<(&str, StubResponse)>, scripts: Scripts) -> (Headless, Bodies) {
+    start_recording_held(routes, scripts, None)
+}
+
+/// `start_recording`, with `held`'s stream fed by the test itself.
+fn start_recording_held(
+    routes: Vec<(&str, StubResponse)>,
+    scripts: Scripts,
+    held: Option<Held>,
+) -> (Headless, Bodies) {
     let mut status = StubResponse::default();
     status.status = 200;
     status.body = STATUS.as_bytes().to_vec();
@@ -88,6 +140,7 @@ fn start_recording(routes: Vec<(&str, StubResponse)>, scripts: Scripts) -> (Head
     let recording = Recording {
         scripts: Arc::new(Mutex::new(all_scripts)),
         bodies: Arc::default(),
+        held,
     };
     let bodies = Arc::clone(&recording.bodies);
     let mut app = Headless::start(EngineConfig {
@@ -130,7 +183,7 @@ fn png_bytes() -> Vec<u8> {
 fn kept_trace_routes(metadata: &str) -> Vec<(&'static str, StubResponse)> {
     vec![
         (
-            "GET http://127.0.0.1:8420/v1/history?capability=svg&limit=20",
+            "GET http://127.0.0.1:8420/v1/history?capability=svg&limit=50",
             ok(&format!(
                 r#"{{"items":[{{"id":"art-cat","capability":"svg","modelId":"unlimited-svg","mimeType":"image/svg+xml","extension":"svg","sizeBytes":1200,"createdAtUnixS":1700000000,"title":"a cat.svg","metadata":{metadata}}}]}}"#
             )),
@@ -182,13 +235,23 @@ fn history_load_restores_the_source_the_name_and_the_views() {
     // The entry's image is the source, named by the title, and the split
     // view stays: there is an image to split with.
     app.wait_until("the source restored", WAIT, |screen| {
-        shows_containing_screen(screen, "a cat.svg · 320 × 200 px")
+        shows_containing_screen(screen, "a cat.svg")
     })
     .unwrap();
     assert!(view_chosen(&app, "Split Compare"));
     assert!(!view_chosen(&app, "Vector Only"));
-    // The image is beside the drawing, and the row is the active one.
-    assert!(shows_containing(&app, "Image"));
+    // The image is under the drawing, divided half way by the slider's
+    // line; the row is the active one.
+    assert!(shows_containing(&app, "Original"));
+    app.wait_for("text:Vector (50%)").unwrap();
+    // The slider moves the line: dragged to its end, the vector covers all.
+    app.drag(
+        "label:Split position",
+        Point::new(Points(600.0), Points(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("text:Vector (100%)").unwrap();
     let active = app
         .screen()
         .view_style("role:button[Show the trace]")
@@ -206,7 +269,7 @@ fn history_load_restores_the_source_the_name_and_the_views() {
     // Export goes by the loaded name, and writes the loaded markup.
     let path = std::env::temp_dir().join("tensa-studio-parity-export.svg");
     let _ = std::fs::remove_file(&path);
-    app.on_pick_save_path(Some(path.clone())).unwrap();
+    app.on_save_dialog(Some(path.clone())).unwrap();
     app.press("role:button[Export .svg]").unwrap();
     app.wait_until("the file written", WAIT, |_| {
         std::fs::read_to_string(&path).is_ok_and(|written| {
@@ -246,48 +309,62 @@ fn history_without_an_image_shows_the_vector_alone() {
     reason = "a test writes its fixture before the engine, which the async file system needs"
 )]
 fn the_partial_svg_is_drawn_while_the_trace_streams() {
-    let script: Script = vec![
-        (
-            "status",
-            r#"{"stage":"loading","message":"Loading the model…"}"#,
-        ),
-        (
-            "token",
-            r#"{"text":"<svg xmlns=\"http://www.w3.org/2000/svg\"><g><path d=\"M0 0\"","tokensGenerated":1,"tokensPerSec":50.0}"#,
-        ),
-        (
-            "token",
-            r#"{"text":"/><rect/></g></svg>","tokensGenerated":3,"tokensPerSec":50.0}"#,
-        ),
-    ];
-    let mut app = start_full(
-        vec![],
-        vec![],
-        vec![("/v1/svg/trace/stream", VecDeque::from([script]))],
-    );
+    let held = Held::new("/v1/svg/trace/stream");
+    let (mut app, _) = start_recording_held(vec![], vec![], Some(held.clone()));
     let file = std::env::temp_dir().join("tensa-studio-parity-svg.png");
     std::fs::write(&file, png_bytes()).unwrap();
-    app.on_pick_paths(vec![file]).unwrap();
+    app.on_open_dialog(vec![file]).unwrap();
     app.press("role:button[SVG]").unwrap();
     app.wait_for("text:Unlimited-SVG").unwrap();
     app.press("role:button[Choose an image]").unwrap();
-    app.wait_for("text:tensa-studio-parity-svg.png · 320 × 200 px")
-        .unwrap();
+    app.wait_for("text:tensa-studio-parity-svg.png").unwrap();
     app.press("role:button[Trace to Vector SVG]").unwrap();
-    // Before `done`, the markup closed up is drawn as a live SVG, and the
-    // Stop button counts what arrived.
-    app.wait_until("the partial svg drawn", WAIT, |screen| {
-        screen
-            .layout_nodes()
-            .iter()
-            .any(|node| node.test_id.as_deref() == Some("svg-drawing"))
+    app.wait_until("the stream opened", WAIT, |_| held.opened())
+        .unwrap();
+    held.send(
+        "status",
+        r#"{"stage":"loading","message":"Loading the model…"}"#,
+    );
+    // Before an `<svg>` is written the stage keeps to the image, as the web's
+    // does; the source view shows the text as it arrives, and follows it as
+    // it grows: nothing but the text changed to rebuild the stage (not the
+    // view, nor the trace's being on).
+    dismiss_notices(&mut app);
+    app.press("role:button[SVG Source]").unwrap();
+    held.send(
+        "token",
+        r#"{"text":"<sv","tokensGenerated":1,"tokensPerSec":50.0}"#,
+    );
+    app.wait_until("the text so far", WAIT, |screen| screen.shows("<sv"))
+        .unwrap();
+    held.send(
+        "token",
+        r#"{"text":"g","tokensGenerated":2,"tokensPerSec":50.0}"#,
+    );
+    app.wait_until("the text grown", WAIT, |screen| screen.shows("<svg"))
+        .unwrap();
+    // Once the opening tag is closed, the markup closed up is drawn as a
+    // live SVG, and the Stop button counts what arrived. The tokens after
+    // it grow the markup the stage is rebuilt from, the same way.
+    app.press("role:button[Split Compare]").unwrap();
+    held.send(
+        "token",
+        r#"{"text":" xmlns=\"http://www.w3.org/2000/svg\"><g><path d=\"M0 0\"","tokensGenerated":3,"tokensPerSec":50.0}"#,
+    );
+    app.wait_until("the first markup drawn", WAIT, |screen| {
+        drawn_id(screen).is_some()
     })
     .unwrap();
-    assert!(!app.screen().shows("Done"));
+    held.send(
+        "token",
+        r#"{"text":"/><rect/></g></svg>","tokensGenerated":5,"tokensPerSec":50.0}"#,
+    );
     app.wait_until("the stop counts", WAIT, |screen| {
-        screen.shows("Stop (3t · 50.0 tok/s)")
+        screen.shows("Stop (5t · 50.0 tok/s)")
     })
     .unwrap();
+    assert!(drawn_id(app.screen()).is_some(), "still drawn");
+    assert!(!app.screen().shows("Completed"));
     // Copy works on the progressive markup.
     assert!(app.screen().enabled("role:button[Copy SVG]").unwrap());
     app.press("role:button[Copy SVG]").unwrap();
@@ -300,20 +377,82 @@ fn the_partial_svg_is_drawn_while_the_trace_streams() {
     .unwrap();
     // The vector view is honoured while streaming.
     app.press("role:button[Vector Only]").unwrap();
-    assert!(app.screen().shows("Stop (3t · 50.0 tok/s)"));
+    assert!(app.screen().shows("Stop (5t · 50.0 tok/s)"));
+    assert!(drawn_id(app.screen()).is_some());
+}
+
+#[test]
+fn the_stage_keeps_to_the_image_until_anything_is_drawn_of_it() {
+    let mut sample = StubResponse::default();
+    sample.status = 200;
+    sample.body = png_bytes();
+    let (mut app, _) = start_recording(
+        vec![
+            (
+                "GET http://127.0.0.1:8420/v1/history?capability=svg&limit=50",
+                ok(r#"{"items":[]}"#),
+            ),
+            (
+                "GET http://127.0.0.1:8420/samples/alpine-sunset.jpg",
+                sample,
+            ),
+        ],
+        vec![("/v1/svg/trace/stream", VecDeque::from([vec![]]))],
+    );
+    app.press("role:button[SVG]").unwrap();
+    app.wait_for("text:Unlimited-SVG").unwrap();
+    app.wait_for("text:No traced SVGs yet.").unwrap();
+    // The source view, before anything was written: the web's placeholder,
+    // shown as it is.
+    dismiss_notices(&mut app);
+    app.press("role:button[SVG Source]").unwrap();
+    app.wait_for("text:<!-- SVG source will stream live here -->")
+        .unwrap();
+    // Before an image, what the page does.
+    app.press("role:button[Split Compare]").unwrap();
+    app.wait_for("text:Turn Any Image into Clean, Editable SVG")
+        .unwrap();
+    // A sample loads the image and no more: the stage is the image under the
+    // line, with the slider, and nothing is drawn of it.
+    app.press("role:button[Trace the sample Alpine Sunset] >> nth=0")
+        .unwrap();
+    app.wait_for("text:alpine-sunset.jpg").unwrap();
+    app.wait_for("text:Click, drop, or press ⌘V to replace")
+        .unwrap();
+    app.wait_for("text:Vector (50%)").unwrap();
     assert!(
         app.screen()
-            .layout_nodes()
-            .iter()
-            .any(|node| node.test_id.as_deref() == Some("svg-drawing"))
+            .count("text:Turn Any Image into Clean, Editable SVG")
+            .unwrap()
+            == 0,
+        "the image replaced the empty state"
     );
+    assert!(drawn_id(app.screen()).is_none());
+    // Vector Only: the image alone, with no line to divide it.
+    app.press("role:button[Vector Only]").unwrap();
+    assert_eq!(app.screen().count("text:Vector (50%)").unwrap(), 0);
+    assert!(drawn_id(app.screen()).is_none());
+    // The background and the zoom are a drawing's: both gone in Source view.
+    dismiss_notices(&mut app);
+    app.press("role:button[SVG Source]").unwrap();
+    assert_eq!(app.screen().count("role:button[Checker]").unwrap(), 0);
+    assert_eq!(app.screen().count("role:button[Larger]").unwrap(), 0);
+}
+
+/// The layout id of the drawing on the stage, while one is drawn.
+fn drawn_id(screen: &nsh_testing::Screen) -> Option<u32> {
+    screen
+        .layout_nodes()
+        .iter()
+        .find(|node| node.test_id.as_deref() == Some("svg-drawing"))
+        .map(|node| node.id)
 }
 
 #[test]
 fn trace_is_disabled_without_an_image() {
     let (mut app, _) = start_recording(
         vec![(
-            "GET http://127.0.0.1:8420/v1/history?capability=svg&limit=20",
+            "GET http://127.0.0.1:8420/v1/history?capability=svg&limit=50",
             ok(r#"{"items":[]}"#),
         )],
         vec![("/v1/svg/trace/stream", VecDeque::from([Vec::new()]))],
@@ -342,7 +481,7 @@ fn a_sample_sets_the_temperature_and_the_request_carries_the_knobs() {
     let (mut app, bodies) = start_recording(
         vec![
             (
-                "GET http://127.0.0.1:8420/v1/history?capability=svg&limit=20",
+                "GET http://127.0.0.1:8420/v1/history?capability=svg&limit=50",
                 ok(r#"{"items":[]}"#),
             ),
             (
@@ -356,8 +495,7 @@ fn a_sample_sets_the_temperature_and_the_request_carries_the_knobs() {
     app.wait_for("text:Unlimited-SVG").unwrap();
     app.press("role:button[Trace the sample Alpine Sunset] >> nth=0")
         .unwrap();
-    app.wait_for("text:alpine-sunset.jpg · 320 × 200 px")
-        .unwrap();
+    app.wait_for("text:alpine-sunset.jpg").unwrap();
     app.wait_until("the sample's temperature", WAIT, |screen| {
         shows_containing_screen(screen, "0.60")
     })
@@ -389,4 +527,99 @@ fn a_sample_sets_the_temperature_and_the_request_carries_the_knobs() {
             .unwrap()
             .starts_with("data:image/jpeg;base64,")
     );
+}
+
+/// Stop lets the request go, as the web's abort does its stream; a stream
+/// that ends without a word leaves the phase and the error as they were.
+#[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "a test writes its fixture before the engine, which the async file system needs"
+)]
+fn stop_lets_the_request_go_and_an_early_end_leaves_the_phase() {
+    let held = Held::new("/v1/svg/trace/stream");
+    let (mut app, _) = start_recording_held(vec![], vec![], Some(held.clone()));
+    let file = std::env::temp_dir().join("tensa-studio-parity-svg-stop.png");
+    std::fs::write(&file, png_bytes()).unwrap();
+    app.on_open_dialog(vec![file]).unwrap();
+    app.press("role:button[SVG]").unwrap();
+    app.wait_for("text:Unlimited-SVG").unwrap();
+    app.press("role:button[Choose an image]").unwrap();
+    app.wait_for("text:tensa-studio-parity-svg-stop.png")
+        .unwrap();
+    app.press("role:button[Trace to Vector SVG]").unwrap();
+    app.wait_until("the stream opened", WAIT, |_| held.opened())
+        .unwrap();
+    held.send("status", r#"{"message":"Decoding SVG"}"#);
+    app.wait_for("text:Decoding SVG").unwrap();
+    // Stopped: the page says so, and the request is closed — the stream's
+    // sender finds no receiver on its end any more.
+    app.press("role:button[Stop the trace]").unwrap();
+    app.wait_for("text:Stopped").unwrap();
+    app.wait_until("the request closed", WAIT, |_| {
+        held.senders.lock().unwrap()[0]
+            .try_send(Ok(SseEvent {
+                event: None,
+                data: "{}".to_owned(),
+                id: None,
+            }))
+            .is_err()
+    })
+    .unwrap();
+    // Again: the stream ends without saying how. The web's reader only
+    // stops streaming; the phase stays where the stream left it, and no
+    // error is said.
+    app.press("role:button[Trace to Vector SVG]").unwrap();
+    app.wait_until("the second stream opened", WAIT, |_| {
+        held.senders.lock().unwrap().len() == 2
+    })
+    .unwrap();
+    held.senders.lock().unwrap().pop();
+    app.wait_until("streaming ended", WAIT, |screen| {
+        screen.matches("role:button[Trace to Vector SVG]").unwrap()
+    })
+    .unwrap();
+    assert!(
+        shows_containing_screen(app.screen(), "Loading model & encoding image…"),
+        "the phase stays as the stream left it"
+    );
+    assert!(
+        !shows_containing_screen(app.screen(), "ended without"),
+        "no error is said of it"
+    );
+    assert!(
+        !shows_containing_screen(app.screen(), "Ended without an answer"),
+        "nor a phase of its own"
+    );
+}
+
+/// The early stop is a checkbox, as the web's, on until a press turns it
+/// off.
+#[test]
+fn the_early_stop_is_a_checkbox_on_until_pressed() {
+    let (mut app, _) = start_recording(
+        vec![(
+            "GET http://127.0.0.1:8420/v1/history?capability=svg&limit=50",
+            ok(r#"{"items":[]}"#),
+        )],
+        vec![],
+    );
+    app.press("role:button[SVG]").unwrap();
+    app.wait_for("text:Unlimited-SVG").unwrap();
+    let early_stop = "role:checkbox[Early stop on </svg>]";
+    assert_eq!(app.screen().count(early_stop).unwrap(), 1);
+    assert_eq!(
+        app.screen()
+            .accessibility_state(early_stop)
+            .unwrap()
+            .checked,
+        Some(Checked::True)
+    );
+    app.press(early_stop).unwrap();
+    app.wait_until("the early stop off", WAIT, |screen| {
+        screen
+            .accessibility_state("role:checkbox[Early stop on </svg>]")
+            .is_ok_and(|state| state.checked == Some(Checked::False))
+    })
+    .unwrap();
 }

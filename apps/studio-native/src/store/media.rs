@@ -4,12 +4,11 @@
 
 use std::{cell::RefCell, future::Future, pin::Pin, rc::Rc};
 
-use nsh_core::{
-    file_dialog::{FileFilter, SaveDialog},
-    prelude::*,
-};
+use base64::Engine as _;
+use nsh_core::{file_dialog::FileFilter, prelude::*};
 use tokio::sync::mpsc;
 
+use super::ask_where_to_save;
 use crate::api::{self, dto::JobRecord, encode_path, sse::StreamRequest};
 
 type Task = Pin<Box<dyn Future<Output = ()>>>;
@@ -134,6 +133,65 @@ async fn watch(job_id: &str, sink: impl Fn(JobRecord), on_error: &dyn Fn(String)
     }
 }
 
+/// An image the client can write out: what the save dialog offers it as,
+/// and its bytes.
+struct ImageFile {
+    /// Its kind, as the save dialog names it.
+    kind: &'static str,
+    /// The extension it is saved with.
+    extension: &'static str,
+    /// Its bytes.
+    bytes: Vec<u8>,
+}
+
+/// The image in an attached image's `data:image/…;base64,…` URI; `None` for
+/// what is not one of the kinds the chat APIs take, or not whole base64.
+fn image_file(uri: &str) -> Option<ImageFile> {
+    let part = api::image_part(uri)?;
+    let (kind, extension) = match part.media_type.as_str() {
+        "image/png" => ("PNG", "png"),
+        "image/jpeg" => ("JPEG", "jpg"),
+        "image/webp" => ("WebP", "webp"),
+        _ => ("GIF", "gif"),
+    };
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(part.data)
+        .ok()?;
+    Some(ImageFile {
+        kind,
+        extension,
+        bytes,
+    })
+}
+
+/// Whether the image at `uri` is of a kind [`save_image`] writes out.
+#[must_use]
+pub fn image_savable(uri: &str) -> bool {
+    api::image_part(uri).is_some()
+}
+
+/// Saves the image at `uri` under `name`, where the user chooses, as a
+/// browser's Save image as does. Nothing when the user cancels, or when it
+/// is no image the client can write.
+pub fn save_image(uri: String, name: String) {
+    root_spawn(async move {
+        let Some(image) = image_file(&uri) else {
+            log::warn!("save image: not an image this client can write");
+            return;
+        };
+        let dialog = file_dialog()
+            .file_name(format!("{name}.{}", image.extension))
+            .filter(FileFilter::new(image.kind, [image.extension]))
+            .title("Save the image");
+        let Some(path) = ask_where_to_save("save image", dialog).await else {
+            return;
+        };
+        if let Err(error) = tokio::fs::write(&path, image.bytes).await {
+            log::warn!("save image: {error}");
+        }
+    });
+}
+
 /// A file name's worth of a title: letters and digits, everything else a
 /// dash, runs of dashes one, none at the ends.
 #[must_use]
@@ -162,14 +220,15 @@ pub fn save_artifact(
     let artifact_id = artifact_id.to_owned();
     let file_name = file_name.to_owned();
     root_spawn(async move {
-        let dialog = SaveDialog::new()
-            .file_name(file_name)
-            .filter(FileFilter::new(kind, [extension]))
-            .title("Save the file");
-        let Some(path) = pick_save_path(dialog).await.unwrap_or_else(|error| {
-            log::warn!("save: {error}");
-            None
-        }) else {
+        let Some(path) = ask_where_to_save(
+            "save",
+            file_dialog()
+                .file_name(file_name)
+                .filter(FileFilter::new(kind, [extension]))
+                .title("Save the file"),
+        )
+        .await
+        else {
             return;
         };
         match api::speech::artifact(&artifact_id).await {
@@ -195,14 +254,15 @@ pub fn save_url(
     let path = path.to_owned();
     let file_name = file_name.to_owned();
     root_spawn(async move {
-        let dialog = SaveDialog::new()
-            .file_name(file_name)
-            .filter(FileFilter::new(kind, [extension]))
-            .title("Save the file");
-        let Some(path_out) = pick_save_path(dialog).await.unwrap_or_else(|error| {
-            log::warn!("save: {error}");
-            None
-        }) else {
+        let Some(path_out) = ask_where_to_save(
+            "save",
+            file_dialog()
+                .file_name(file_name)
+                .filter(FileFilter::new(kind, [extension]))
+                .title("Save the file"),
+        )
+        .await
+        else {
             return;
         };
         match api::client::bytes(&path).await {
@@ -225,5 +285,39 @@ mod tests {
         assert_eq!(sanitize("Hello, world! (v2)"), "Hello-world-v2");
         assert_eq!(sanitize("   "), "");
         assert_eq!(sanitize("--already--dashed--"), "already-dashed");
+    }
+
+    #[test]
+    fn test_should_say_an_image_can_be_saved_by_its_kind_alone() {
+        for uri in [
+            "data:image/png;base64,iVBORw0KGgo=",
+            "data:image/jpeg;base64,/9j/",
+            " data:image/webp;base64,UklG ",
+            "data:image/gif;base64,R0lG",
+        ] {
+            assert!(image_savable(uri), "{uri}");
+        }
+        // A kind the chat APIs do not take, what is not an image, and a
+        // file that is not on the page as data.
+        for uri in [
+            "data:image/bmp;base64,Qk0=",
+            "data:text/plain;base64,aGk=",
+            "https://server/image.png",
+        ] {
+            assert!(!image_savable(uri), "{uri}");
+        }
+    }
+
+    #[test]
+    fn test_should_read_an_image_file_by_its_kind_and_its_bytes() {
+        let png = image_file("data:image/png;base64,iVBORw0KGgo=").unwrap();
+        assert_eq!((png.kind, png.extension), ("PNG", "png"));
+        assert_eq!(png.bytes, [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        assert_eq!(
+            image_file("data:image/jpeg;base64,/9j/").map(|file| (file.kind, file.extension)),
+            Some(("JPEG", "jpg"))
+        );
+        // Whole base64 or nothing.
+        assert!(image_file("data:image/png;base64,***").is_none());
     }
 }

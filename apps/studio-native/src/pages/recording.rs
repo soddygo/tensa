@@ -7,19 +7,21 @@ use nsh_base::{button, theme};
 use nsh_core::{keymap::When, prelude::*};
 
 use crate::{
-    store::recording::{self, STYLE_FILTERS, STYLES, StatusFilter},
+    audio::playback::Clip,
+    store::recording::{self, STYLES, StatusFilter},
     ui::{
-        controls::{choice_field, ghost_row_button, primary_button, secondary_button},
-        form::{bound_area, bound_field},
+        controls::{check_row, ghost_row_button},
         icons::{IconName, Tint, icon},
         palette,
-        parts::meter,
-        web::{self, chip, text_mono},
+        parts::capitalized,
+        playback::audio_controls,
+        web::{self, chip},
     },
 };
 
-/// The studio: the datasets on the left, the one open with its clips on the
-/// right.
+/// The studio, as the web Studio lays it out: the datasets in a toolbar
+/// over the one open, its clips in a column at the left and the booth at
+/// their right, or the empty studio's word and its way to a first dataset.
 pub fn recording_studio() -> impl IntoElement {
     // The web Studio's booth shortcuts, while this page is open: Space
     // records and stops, the arrows move, R replays.
@@ -58,365 +60,606 @@ pub fn recording_studio() -> impl IntoElement {
     recording::load();
     view()
         .flex_1()
-        .flex_row()
-        .min_h_0()
-        .gap_4()
-        .child(datasets())
-        .child(clips())
-}
-
-fn datasets() -> impl IntoElement {
-    view()
-        .w(px(300.0))
         .flex_col()
-        .gap_2()
         .min_h_0()
-        .child(
-            text("Datasets")
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().foreground),
-        )
-        .child(
-            scroll()
-                .flex_1()
-                .child(view().flex_col().gap_1().child(each(
-                    || {
-                        recording::recording().with(|state| {
-                            state
-                                .datasets
-                                .iter()
-                                .map(|dataset| dataset.name.clone())
-                                .collect::<Vec<_>>()
-                        })
-                    },
-                    Clone::clone,
-                    |name, _| dataset_row(name),
-                ))),
-        )
-        .child(
-            view()
-                .flex_col()
-                .gap_2()
-                .child(
-                    view()
-                        .flex_row()
-                        .items_end()
-                        .gap_2()
-                        .child(view().flex_1().child(bound_field(
-                            recording::recording,
-                            "New dataset",
-                            |state| state.new_name.clone(),
-                            |state, value| state.new_name = value,
-                        )))
-                        .child(web::border_button(
-                            "Create",
-                            None,
-                            || {
-                                let _ = recording::create();
-                            },
-                            || !recording::can_create(),
-                        )),
-                )
-                // The web's checkbox: whether the 70 curated prompts are seeded.
-                .child(check_row(
-                    "Pre-fill 70 curated bilingual prompts (Natural / Podcast / Energetic / Calm)",
-                    move || recording::recording().with(|state| state.new_seed),
-                    move |on| recording::update(move |state| state.new_seed = on),
-                )),
-        )
+        .child(toolbar())
+        .child(when(
+            move || recording::recording().with(|state| state.new_open),
+            new_dataset_form,
+        ))
+        .child(export_note())
+        .child(when(
+            move || recording::recording().with(|state| state.active_name().is_none()),
+            no_dataset,
+        ))
+        .child(when(
+            move || recording::recording().with(|state| state.active_name().is_some()),
+            open_dataset,
+        ))
 }
 
-fn dataset_row(name: ReadSignal<String>) -> impl IntoElement {
-    let summary = move || {
-        recording::recording().with(|state| {
+/// The toolbar over the studio (the web's): the datasets to open, the way
+/// to a new one and to drop the open one, and the export at its right.
+fn toolbar() -> impl IntoElement {
+    // The select is rebuilt only when the list of datasets changes (a name
+    // or its figures), not as the page's state moves (a recording's meter,
+    // a typed name).
+    let listed = move || {
+        vec![recording::recording().with(|state| {
             state
                 .datasets
                 .iter()
-                .find(|dataset| dataset.name == name.get())
-                .cloned()
-        })
+                .map(|dataset| format!("{} {}", dataset.name, dataset.figures()))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })]
     };
     view()
+        .flex_shrink_0()
         .flex_row()
-        .items_center()
-        .gap_1()
-        .child(
-            button()
-                .on_press(move || recording::open(&name.get_untracked()))
-                .accessibility_label(move || SharedString::from(name.get()))
-                .flex_col()
-                .items_start()
-                .flex_1()
-                .px_2()
-                .py_1p5()
-                .rounded(move || theme().radius)
-                .active(|s| s.bg(move || theme().accent))
-                .style_when(
-                    move || {
-                        recording::recording()
-                            .with(|state| state.active_name() == Some(name.get().as_str()))
-                    },
-                    |style| style.bg(theme().accent),
-                )
-                .child(
-                    text(move || name.get())
-                        .text_sm()
-                        .number_of_lines(1)
-                        .text_color(move || theme().foreground),
-                )
-                .child(
-                    text(move || {
-                        summary().map_or_else(String::new, |dataset| {
-                            format!(
-                                "{} / {} recorded · {:.0} s",
-                                dataset.recorded_clips,
-                                dataset.total_clips,
-                                dataset.recorded_duration_secs
-                            )
-                        })
-                    })
-                    .text_xs()
-                    .text_color(move || theme().muted_foreground),
-                ),
-        )
-        .child(ghost_row_button(
-            IconName::Trash,
-            "Delete the dataset",
-            move || {
-                recording::delete_dataset(&name.get_untracked());
-            },
-        ))
-}
-
-fn clips() -> impl IntoElement {
-    view()
-        .flex_1()
-        .flex_col()
-        .gap_3()
-        .min_h_0()
-        .child(dynamic(move || {
-            let Some(dataset) = recording::recording().with(|state| state.active.clone()) else {
-                return text("Pick a dataset on the left, or make one.")
-                    .text_sm()
-                    .text_color(move || theme().muted_foreground)
-                    .into_element();
-            };
-            view()
-                .flex_col()
-                .gap_3()
-                .min_h_0()
-                .flex_1()
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            text(dataset.name.clone())
-                                .text_lg()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(move || theme().foreground),
-                        )
-                        .child(secondary_button("Export for training", recording::export)),
-                )
-                .child(export_note())
-                .child(when(
-                    move || recording::recording().with(|state| state.recording),
-                    recording_meter,
-                ))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_start()
-                        .gap_4()
-                        .flex_1()
-                        .min_h_0()
-                        .child(
-                            view()
-                                .flex_col()
-                                .gap_2()
-                                .min_h_0()
-                                .flex_1()
-                                .min_w_0()
-                                .child(clip_filters())
-                                .child(scroll().flex_1().min_w_0().child(
-                                    view().flex_col().gap_1().child(each(
-                                        move || {
-                                            recording::recording().with(|state| {
-                                                state
-                                                    .filtered_clips()
-                                                    .into_iter()
-                                                    .map(|clip| clip.id.clone())
-                                                    .collect::<Vec<_>>()
-                                            })
-                                        },
-                                        Clone::clone,
-                                        |id, _| clip_row(id),
-                                    )),
-                                )),
-                        )
-                        .child(booth()),
-                )
-                .child(add_clip_row())
-                .into_element()
-        }))
-        .child(when(
-            move || recording::recording().with(|state| state.error.is_some()),
-            || {
-                text(move || {
-                    recording::recording().with(|state| state.error.clone().unwrap_or_default())
-                })
-                .text_xs()
-                .text_color(move || theme().destructive)
-            },
-        ))
-}
-
-/// The web Studio's teleprompter booth, at the list's right: the clip shown
-/// with its delivery's tip, the record button, the saved take with its
-/// quality, and the ways on.
-fn booth() -> impl IntoElement {
-    view().child(dynamic(move || {
-        let state = recording::recording().get();
-        let Some(clip) = state.booth_clip().cloned() else {
-            return view().into_element();
-        };
-        let (page, total) = state.booth_position();
-        let this_recording: Rc<dyn Fn() -> bool> = {
-            let id = clip.id.clone();
-            Rc::new(move || {
-                recording::recording().with(|state| {
-                    state.recording && state.recording_clip.as_deref() == Some(id.as_str())
-                })
-            })
-        };
-        let clip_id = Rc::new(clip.id.clone());
-        let clip: Rc<crate::api::speech::DatasetClip> = Rc::new(clip);
-        let tip = recording::STYLE_TIPS
-            .iter()
-            .find(|(style, _)| *style == clip.style)
-            .map_or(STYLE_TIPS_DEFAULT, |(_, tip)| *tip);
-        view()
-            .w(px(320.0))
-            .flex_shrink_0()
-            .flex_col()
-            .gap_3()
-            .p_4()
-            .rounded(px(16.0))
-            .border_1()
-            .border_color(move || theme().border)
-            .bg(move || theme().card)
-            .child(booth_head(&clip, page, total))
-            .child(
-                text(clip.text.clone())
-                    .text_size(px(18.0))
-                    .line_height(px(28.0))
-                    .text_color(move || theme().foreground),
-            )
-            .child(
-                text(format!("Tip: {tip}"))
-                    .text_xs()
-                    .text_color(move || theme().muted_foreground),
-            )
-            .child(
-                text("Shortcuts: Space = Rec/Stop · ←/→ = Prev/Next · R = Replay")
-                    .text_size(px(10.0))
-                    .text_color(move || theme().muted_foreground),
-            )
-            .child(booth_record_row(this_recording, &clip_id))
-            .child(when(clip.recorded, move || {
-                let clip = (*clip).clone();
-                take_card(clip)
-            }))
-            .child(booth_ways())
-            .into_element()
-    }))
-}
-
-/// The booth's head: where the clip sits in the dataset, and its delivery.
-fn booth_head(
-    clip: &Rc<crate::api::speech::DatasetClip>,
-    page: usize,
-    total: usize,
-) -> impl IntoElement {
-    let style = clip.style.clone();
-    view()
-        .flex_row()
+        .flex_wrap()
         .items_center()
         .justify_between()
-        .child(text_mono(
-            move || SharedString::from(format!("{page} / {total}")),
-            11.0,
-            move || theme().muted_foreground,
-        ))
-        .child(
-            view()
-                .px_2()
-                .py_0p5()
-                .rounded(px(999.0))
-                .bg(palette::accent().opacity(0.12))
-                .child(
-                    text(style)
-                        .text_size(px(10.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette::accent_deep()),
-                ),
-        )
-}
-
-/// Record or stop, and the meter while it records.
-fn booth_record_row(
-    this_recording: Rc<dyn Fn() -> bool>,
-    clip_id: &Rc<String>,
-) -> impl IntoElement {
-    let clip_id = clip_id.clone();
-    view()
-        .flex_row()
-        .items_center()
         .gap_2()
-        .child(dynamic({
-            let this_recording = this_recording.clone();
-            let clip_id = clip_id.clone();
-            move || {
-                if this_recording() {
-                    primary_button("Stop & Inspect (Space)", recording::stop_recording)
-                        .into_element()
-                } else {
-                    let clip_id = clip_id.clone();
-                    primary_button("Record Clip (Space)", move || {
-                        recording::start_recording(&clip_id);
-                    })
-                    .into_element()
-                }
-            }
-        }))
-        .child(when(move || this_recording(), recording_meter))
-}
-
-/// The ways on, and whether a saved take replays and moves the booth by
-/// itself.
-fn booth_ways() -> impl IntoElement {
-    view()
-        .flex_col()
-        .gap_2()
+        .px_5()
+        .py_2p5()
+        .border_b_1()
+        .border_b_color(palette::border_page())
+        .bg(palette::card())
         .child(
             view()
                 .flex_row()
                 .flex_wrap()
                 .items_center()
                 .gap_2()
-                .child(secondary_button("← Prev", || {
-                    recording::navigate_clip(-1);
+                .child(each(listed, Clone::clone, |_, _| dataset_choice()))
+                .child(web::card_button(
+                    web::Look::Plain,
+                    "New Dataset",
+                    Some(IconName::Plus),
+                    || false,
+                    || recording::show_new_form(None),
+                ))
+                .child(when(
+                    move || recording::recording().with(|state| state.active_name().is_some()),
+                    delete_button,
+                )),
+        )
+        .child(when(
+            move || recording::recording().with(|state| state.active_name().is_some()),
+            || {
+                web::card_button(
+                    web::Look::Fill,
+                    "Export 16 kHz LoRA Dataset",
+                    Some(IconName::Download),
+                    || false,
+                    recording::export,
+                )
+            },
+        ))
+}
+
+/// The web's `select` of the datasets: each named as it words an option,
+/// `My Voice (3/70 · 12s)`; `No datasets yet` with none. Picking one opens
+/// it.
+fn dataset_choice() -> impl IntoElement {
+    let items = recording::recording().with(|state| {
+        state
+            .datasets
+            .iter()
+            .map(|dataset| {
+                (
+                    SharedString::from(dataset.name.clone()),
+                    SharedString::from(format!("{} ({})", dataset.title(), dataset.figures())),
+                )
+            })
+            .collect::<Vec<_>>()
+    });
+    // The web's: the browser's select, its words `font-medium` (`px-2.5
+    // py-1.5 text-xs`), as wide as its widest option.
+    web::choice_in(
+        move || {
+            recording::recording().with(|state| {
+                state
+                    .active_name()
+                    .map(|name| SharedString::from(name.to_owned()))
+            })
+        },
+        items,
+        "No datasets yet",
+        "Dataset",
+        |picked: &SharedString| recording::open(picked),
+        web::Dress::new(web::Room::Regular, web::Fill::Cream).medium(),
+    )
+}
+
+/// The red word that drops the open dataset (the web's `Delete`).
+fn delete_button() -> impl IntoElement {
+    button()
+        .on_press(|| {
+            let name = recording::recording().with(|state| state.active_name().map(str::to_owned));
+            if let Some(name) = name {
+                recording::delete_dataset(&name);
+            }
+        })
+        .accessibility_label("Delete the dataset")
+        .h(px(32.0))
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(palette::danger().opacity(0.3))
+        .px_2p5()
+        .active(|s| s.bg(palette::danger().opacity(0.1)))
+        .child(
+            icon()
+                .name(IconName::Trash)
+                .size(14.0)
+                .tint(move || Tint::from(palette::danger())),
+        )
+        .child(
+            text("Delete")
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette::danger()),
+        )
+}
+
+/// The web's row for a new dataset, under the toolbar while it is open: the
+/// name (focused as it appears, where "Create First Dataset" puts the
+/// caret), whether the curated prompts are seeded, and the way to create it.
+fn new_dataset_form() -> impl IntoElement {
+    view()
+        .flex_shrink_0()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_3()
+        .px_5()
+        .py_3()
+        .border_b_1()
+        .border_b_color(palette::border_page())
+        .bg(palette::aside())
+        .child(
+            view().w(px(256.0)).child(
+                web::small_field(
+                    recording::recording,
+                    "Dataset name (e.g. my-podcast-voice)…",
+                    false,
+                    |state| state.new_name.clone(),
+                    |state, value| state.new_name = value,
+                )
+                .auto_focus(true),
+            ),
+        )
+        // The web's checkbox: whether the 70 curated prompts are seeded.
+        .child(check_row(
+            "Pre-fill 70 curated bilingual prompts (Natural / Podcast / Energetic / Calm)",
+            move || recording::recording().with(|state| state.new_seed),
+            move |on| recording::update(move |state| state.new_seed = on),
+        ))
+        .child(web::card_button(
+            web::Look::Fill,
+            "Create",
+            None,
+            || !recording::can_create(),
+            || {
+                let _ = recording::create();
+            },
+        ))
+}
+
+/// The open dataset: its clips in a 400-point column at the left (the
+/// web's aside: the filters, the list, the way to add clips at its foot)
+/// and the booth in the rest.
+fn open_dataset() -> impl IntoElement {
+    view()
+        .flex_1()
+        .min_h_0()
+        .flex_row()
+        .child(clip_column())
+        .child(booth())
+}
+
+/// The web's left column: the chip rows over the list, the list (every clip
+/// the filters leave), and `Add Custom Script` at its foot.
+fn clip_column() -> impl IntoElement {
+    view()
+        .w(px(400.0))
+        .flex_shrink_0()
+        .flex_col()
+        .min_h_0()
+        .border_r_1()
+        .border_r_color(palette::border_page())
+        .bg(palette::aside())
+        .child(
+            view()
+                .p_3()
+                .border_b_1()
+                .border_b_color(palette::border_soft())
+                .child(clip_filters()),
+        )
+        .child(
+            scroll()
+                .flex_1()
+                .min_h_0()
+                .p_3()
+                .child(view().flex_col().gap_1p5().child(each(
+                    move || {
+                        recording::recording().with(|state| {
+                            state
+                                .filtered_clips()
+                                .into_iter()
+                                .map(|clip| clip.id.clone())
+                                .collect::<Vec<_>>()
+                        })
+                    },
+                    Clone::clone,
+                    |id, index| clip_row(id, index.get_untracked()),
+                ))),
+        )
+        .child(add_clip_row())
+}
+
+/// The web Studio's empty studio: what it is for, and the way to a first
+/// dataset (the name field in the row it opens, its caret set).
+fn no_dataset() -> impl IntoElement {
+    view()
+        .flex_1()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_3()
+        .p_8()
+        .child(
+            icon()
+                .name(IconName::Layers)
+                .size(40.0)
+                .tint(move || Tint::from(palette::accent().opacity(0.6))),
+        )
+        .child(
+            text("VoxCPM2 LoRA Recording Studio")
+                .text_size(px(20.0))
+                .line_height(px(28.0))
+                .font_family(crate::ui::parts::SERIF)
+                .text_color(move || theme().foreground),
+        )
+        .child(
+            text(
+                "Create a recording dataset with 70 curated multi-style prompts, record with live \
+                 VU metering & automated audio quality inspection, and export 16 kHz JSONL \
+                 directly for LoRA fine-tuning.",
+            )
+            .text_xs()
+            .text_center()
+            .max_w(px(420.0))
+            .text_color(move || theme().muted_foreground),
+        )
+        .child(web::accent_button(
+            "Create First Dataset",
+            Some(IconName::Plus),
+            || recording::show_new_form(Some(true)),
+            || false,
+        ))
+}
+
+/// The web Studio's teleprompter booth, at the clips' right: the clip
+/// shown with its delivery's tip, the recorder, the saved take with its
+/// quality, and the ways on; in a column that scrolls when the window is
+/// short.
+fn booth() -> impl IntoElement {
+    scroll().flex_1().min_w_0().min_h_0().child(
+        view()
+            .w_full()
+            .flex_col()
+            .gap_5()
+            .p_6()
+            // The cards follow the clip shown, and the dataset whose
+            // take it is; a meter's tick while recording does not make
+            // them again.
+            .child(each(
+                move || vec![shown_clip()],
+                Clone::clone,
+                |key, _| booth_cards(key),
+            )),
+    )
+}
+
+/// The booth's clip and its dataset, as one key: two empty names without one.
+fn shown_clip() -> (String, String) {
+    recording::recording().with(|state| match (state.active_name(), state.booth_clip()) {
+        (Some(dataset), Some(clip)) => (dataset.to_owned(), clip.id.clone()),
+        _ => (String::new(), String::new()),
+    })
+}
+
+/// The booth's cards for `key` (its dataset and clip): the prompt card and
+/// the recorder, which holds the take's card while there is one. The take
+/// is read again as it changes (a new take, a cleared one).
+fn booth_cards(key: ReadSignal<(String, String)>) -> impl IntoElement {
+    let (dataset, clip_id) = key.get_untracked();
+    if clip_id.is_empty() {
+        return text("Select a prompt on the left to start recording.")
+            .text_xs()
+            .text_center()
+            .py_12()
+            .text_color(move || theme().muted_foreground)
+            .into_element();
+    }
+    let id = Rc::new(clip_id);
+    let clip = clip_of(Rc::clone(&id));
+    let Some(first) = clip() else {
+        return view().into_element();
+    };
+    let tip = recording::style_tip(&first.style);
+    let recorded = {
+        let clip = Rc::clone(&clip);
+        move || clip().is_some_and(|clip| clip.recorded)
+    };
+    view()
+        .w_full()
+        .flex_col()
+        .gap_5()
+        .child(
+            view()
+                .w_full()
+                .flex_col()
+                .gap_3()
+                .p_6()
+                .rounded(px(16.0))
+                .border_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().card)
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(style_badge(&first.style))
+                        .child(
+                            text("Shortcuts: Space = Rec/Stop · ←/→ = Prev/Next · R = Replay")
+                                .text_size(px(11.0))
+                                .font_family(crate::ui::parts::MONO)
+                                .text_color(palette::text_muted()),
+                        ),
+                )
+                .child(
+                    text(first.text.clone())
+                        .text_size(px(24.0))
+                        .line_height(px(36.0))
+                        .font_family(crate::ui::parts::SERIF)
+                        .text_color(move || theme().foreground),
+                )
+                .child(
+                    text(format!("Tip: {tip}"))
+                        .text_xs()
+                        .text_color(move || theme().muted_foreground),
+                ),
+        )
+        .child(
+            view()
+                .w_full()
+                .flex_col()
+                .gap_4()
+                .p_5()
+                .rounded(px(16.0))
+                .border_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().card)
+                // The web's recorder: the record button, its word and
+                // bar, the clip badge once one clipped.
+                .child(web::mic_recorder(
+                    move || recording::recording().with(|state| state.meter),
+                    "Record Clip (Space)",
+                    "Stop & Inspect (Space)",
+                    booth_toggle_recording,
+                ))
+                .child(when(recorded, {
+                    let url = recording::take_url(&dataset, &id);
+                    move || take_card(Rc::clone(&id), url.clone())
                 }))
-                .child(secondary_button("Next →", || {
-                    recording::navigate_clip(1);
-                }))
-                .child(secondary_button(
-                    "Next unrecorded →",
+                .child(booth_ways()),
+        )
+        .into_element()
+}
+
+/// The clip of the open dataset with `id`, read again as its take changes.
+fn clip_of(id: Rc<String>) -> Rc<dyn Fn() -> Option<crate::api::speech::DatasetClip>> {
+    Rc::new(move || {
+        recording::recording().with(|state| {
+            state
+                .active
+                .as_ref()
+                .and_then(|dataset| dataset.clips.iter().find(|clip| clip.id == id.as_str()))
+                .cloned()
+        })
+    })
+}
+
+/// Space: recording, or stopping and saving.
+fn booth_toggle_recording() {
+    if recording::recording().with(recording::RecordingState::recording) {
+        recording::stop_recording();
+    } else if let Some(clip) =
+        recording::recording().with(|state| state.booth_clip().map(|clip| clip.id.clone()))
+    {
+        recording::start_recording(&clip);
+    }
+}
+
+/// The web's pill over the prompt: its delivery, capitalized.
+fn style_badge(style: &str) -> impl IntoElement {
+    let style = capitalized(style);
+    view()
+        .px_3()
+        .py_0p5()
+        .rounded(px(999.0))
+        .bg(palette::accent().opacity(0.15))
+        .child(
+            text(style)
+                .text_xs()
+                .font_family(crate::ui::parts::MONO)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette::accent_deep()),
+        )
+}
+
+/// A saved take: its quality and what it measured, the player, and a way to
+/// clear it; read again as the take changes (a new take, a cleared one).
+fn take_card(id: Rc<String>, url: String) -> impl IntoElement {
+    let clip = clip_of(Rc::clone(&id));
+    // What the system's media controls call the take: the words read.
+    let read = clip().map_or_else(String::new, |clip| clip.text);
+    let good: Rc<dyn Fn() -> bool> = Rc::new({
+        let clip = Rc::clone(&clip);
+        move || {
+            clip().is_some_and(|clip| {
+                clip.metrics
+                    .is_some_and(|metrics| metrics.quality == "good")
+            })
+        }
+    });
+    let quality = {
+        let clip = Rc::clone(&clip);
+        move || {
+            clip().map_or_else(String::new, |clip| {
+                clip.metrics
+                    .filter(|metrics| !metrics.quality.is_empty())
+                    .map_or_else(|| "recorded".to_owned(), |metrics| metrics.quality)
+            })
+        }
+    };
+    let measured = {
+        let clip = Rc::clone(&clip);
+        move || {
+            clip().and_then(|clip| clip.metrics).map(|metrics| {
+                format!(
+                    "{:.2}s · {} Hz · Peak {:.1} dBFS · RMS {:.1} dBFS",
+                    metrics.duration_secs, metrics.sample_rate, metrics.peak_dbfs, metrics.rms_dbfs
+                )
+            })
+        }
+    };
+    let good_fill = Rc::clone(&good);
+    let good_text = Rc::clone(&good);
+    view()
+        .flex_col()
+        .gap_2p5()
+        .p_3p5()
+        .rounded(px(12.0))
+        .border_1()
+        .border_color(palette::border_soft())
+        .bg(palette::inner())
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    view()
+                        .px_2p5()
+                        .py_0p5()
+                        .rounded(px(999.0))
+                        .bg(move || {
+                            if good_fill() {
+                                palette::ok().opacity(0.15)
+                            } else {
+                                amber().opacity(0.15)
+                            }
+                        })
+                        .child(
+                            text(move || format!("Quality: {}", quality()))
+                                .text_size(px(11.0))
+                                .font_family(crate::ui::parts::MONO)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || {
+                                    if good_text() {
+                                        palette::ok()
+                                    } else {
+                                        amber_text()
+                                    }
+                                }),
+                        ),
+                )
+                // The measures beside the quality, once the take has any.
+                .child(
+                    text(move || measured().unwrap_or_default())
+                        .text_size(px(11.0))
+                        .font_family(crate::ui::parts::MONO)
+                        .text_color(palette::text_muted()),
+                ),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                // The web's `<audio controls>`: play, seek, and the time.
+                .child(audio_controls(Clip::new(format!("take-{id}"), url, read)))
+                .child(web::card_button(
+                    web::Look::Danger,
+                    "Clear Take",
+                    None,
+                    || false,
+                    move || recording::clear_take(&id),
+                )),
+        )
+}
+
+/// Amber as the web Studio's `amber-500` on a wash of itself (a take not
+/// graded good).
+fn amber() -> AdaptiveColor {
+    AdaptiveColor::rgb(0x00F5_9E0B, 0x00FB_BF24)
+}
+
+/// Amber as the web Studio's `amber-700` / `amber-300` words.
+fn amber_text() -> AdaptiveColor {
+    AdaptiveColor::rgb(0x00B4_5309, 0x00FB_BF24)
+}
+
+/// The ways on, and whether a saved take replays and moves the booth by
+/// itself.
+fn booth_ways() -> impl IntoElement {
+    view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .pt_3()
+        .border_t_1()
+        .border_t_color(palette::border_soft())
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(web::card_button(
+                    web::Look::Plain,
+                    "← Prev",
+                    None,
+                    || false,
+                    || recording::navigate_clip(-1),
+                ))
+                .child(web::card_button(
+                    web::Look::Tint,
+                    "Next Unrecorded",
+                    None,
+                    || false,
                     recording::jump_next_unrecorded,
                 ))
-                .child(secondary_button("↻ Replay (R)", recording::replay_clip)),
+                .child(web::card_button(
+                    web::Look::Plain,
+                    "Next →",
+                    None,
+                    || false,
+                    || recording::navigate_clip(1),
+                )),
         )
         .child(
             view()
@@ -436,185 +679,9 @@ fn booth_ways() -> impl IntoElement {
         )
 }
 
-/// The tip for a delivery the list does not name.
-const STYLE_TIPS_DEFAULT: &str = "Speak naturally at your everyday conversational pace and volume.";
-
-/// How loud a take must get, by its sample peak, to clip.
-const CLIP_LEVEL: f32 = crate::audio::recorder::CLIP_LEVEL;
-
-/// A saved take: its quality and what it measured, with a way to clear it.
-#[allow(
-    clippy::needless_pass_by_value,
-    reason = "the card's closures take the clip's id and metrics out of it"
-)]
-fn take_card(clip: crate::api::speech::DatasetClip) -> impl IntoElement {
-    let clip_id = clip.id;
-    let metrics = clip.metrics;
-    let good = metrics
-        .as_ref()
-        .is_some_and(|metrics| metrics.quality == "good");
-    view()
-        .flex_col()
-        .gap_1p5()
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .child(
-                    view()
-                        .px_2()
-                        .py_0p5()
-                        .rounded(px(999.0))
-                        .bg(move || {
-                            if good {
-                                palette::ok().opacity(0.15)
-                            } else {
-                                AdaptiveColor::rgb(0x00F5_9E0B, 0x00FB_BF24).opacity(0.15)
-                            }
-                        })
-                        .child(
-                            text(format!(
-                                "Quality: {}",
-                                metrics.as_ref().map_or_else(
-                                    || "recorded".to_owned(),
-                                    |metrics| metrics.quality.clone()
-                                )
-                            ))
-                            .text_size(px(10.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(move || {
-                                if good {
-                                    palette::ok()
-                                } else {
-                                    AdaptiveColor::rgb(0x00B4_5309, 0x00FB_BF24)
-                                }
-                            }),
-                        ),
-                )
-                .child(when(metrics.is_some(), move || {
-                    let Some(metrics) = metrics.clone() else {
-                        return view().into_element();
-                    };
-                    view()
-                        .child(text_mono(
-                            move || {
-                                SharedString::from(format!(
-                                    "{:.2}s · {} Hz · Peak {:.1} dBFS · RMS {:.1} dBFS",
-                                    metrics.duration_secs,
-                                    metrics.sample_rate,
-                                    metrics.peak_dbfs,
-                                    metrics.rms_dbfs
-                                ))
-                            },
-                            10.0,
-                            move || theme().muted_foreground,
-                        ))
-                        .into_element()
-                })),
-        )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .child(secondary_button("Play take", recording::replay_clip))
-                .child(secondary_button("Clear Take", move || {
-                    recording::clear_take(&clip_id);
-                })),
-        )
-}
-
-/// Space: recording, or stopping and saving.
-fn booth_toggle_recording() {
-    if recording::recording().with(|state| state.recording) {
-        recording::stop_recording();
-    } else if let Some(clip) =
-        recording::recording().with(|state| state.booth_clip().map(|clip| clip.id.clone()))
-    {
-        recording::start_recording(&clip);
-    }
-}
-
-/// The web's checkbox: an orange tick in a square, and its words.
-fn check_row(
-    label: &'static str,
-    on: impl Fn() -> bool + Copy + 'static,
-    set: impl Fn(bool) + Copy + 'static,
-) -> impl IntoElement {
-    button()
-        .on_press(move || set(!on()))
-        .accessibility_label(label)
-        .flex_row()
-        .items_center()
-        .gap_1p5()
-        .child(
-            view()
-                .size(px(14.0))
-                .items_center()
-                .justify_center()
-                .rounded(px(3.0))
-                .border_1()
-                .border_color(move || {
-                    if on() {
-                        palette::accent()
-                    } else {
-                        palette::border()
-                    }
-                })
-                .bg(move || {
-                    if on() {
-                        palette::accent()
-                    } else {
-                        palette::card()
-                    }
-                })
-                .child(when(on, || {
-                    icon()
-                        .name(IconName::Check)
-                        .size(10.0)
-                        .tint(move || Tint::from(palette::segment()))
-                })),
-        )
-        .child(text(label).text_xs().text_color(move || theme().foreground))
-}
-
-/// What the microphone hears while a clip records: the time and the level.
-fn recording_meter() -> impl IntoElement {
-    view()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .child(
-            text(move || {
-                recording::recording().with(|state| {
-                    format!(
-                        "Recording… {}.{} s",
-                        state.elapsed_ms / 1000,
-                        (state.elapsed_ms % 1000) / 100
-                    )
-                })
-            })
-            .text_xs()
-            .tabular_nums()
-            .text_color(move || theme().destructive),
-        )
-        .child(meter(px(200.0), px(16.0), move || {
-            vec![recording::recording().with(|state| state.level)]
-        }))
-        // The web's CLIP: the take got too loud.
-        .child(when(
-            move || recording::recording().with(|state| state.peak >= CLIP_LEVEL),
-            || {
-                text("CLIP")
-                    .text_size(px(10.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(palette::danger)
-            },
-        ))
-}
-
-fn clip_row(id: ReadSignal<String>) -> impl IntoElement {
+/// A clip of the list, the `index`-th shown: its number, its delivery, its
+/// take's quality, its text, and a way to drop it.
+fn clip_row(id: ReadSignal<String>, index: usize) -> impl IntoElement {
     let clip = move || {
         recording::recording().with(|state| {
             state.active.as_ref().and_then(|dataset| {
@@ -631,14 +698,23 @@ fn clip_row(id: ReadSignal<String>) -> impl IntoElement {
         recording::recording()
             .with(|state| state.booth_clip().is_some_and(|shown| shown.id == id.get()))
     };
+    let number = index + 1;
     view()
         .flex_row()
-        .items_center()
+        .items_start()
         .gap_2()
-        .px_2()
-        .py_1()
-        .rounded(px(8.0))
-        .style_when(shown, |style| style.bg(palette::accent().opacity(0.1)))
+        .px_2p5()
+        .py_2()
+        .rounded(px(12.0))
+        .border_1()
+        .border_color(move || {
+            if shown() {
+                palette::accent()
+            } else {
+                palette::border()
+            }
+        })
+        .style_when(shown, |style| style.bg(palette::accent().opacity(0.12)))
         .child(
             button()
                 .on_press(move || recording::select_clip(&id.get_untracked()))
@@ -648,37 +724,47 @@ fn clip_row(id: ReadSignal<String>) -> impl IntoElement {
                 .flex_1()
                 .min_w_0()
                 .flex_col()
-                .gap_1()
                 .items_start()
+                .gap_1()
                 .child(
-                    text(move || clip().map_or_default(|clip| clip.text))
-                        .text_sm()
-                        .number_of_lines(2)
-                        .text_color(move || theme().foreground),
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            text(format!("#{number}"))
+                                .text_size(px(10.0))
+                                .font_family(crate::ui::parts::MONO)
+                                .text_color(palette::text_muted()),
+                        )
+                        .child(when(
+                            move || clip().is_some(),
+                            move || {
+                                let style = capitalized(&clip().map_or_default(|clip| clip.style));
+                                view()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(px(4.0))
+                                    .bg(palette::track())
+                                    .child(
+                                        text(style)
+                                            .text_size(px(10.0))
+                                            .text_color(palette::text_body()),
+                                    )
+                            },
+                        ))
+                        .child(when(
+                            move || clip().is_some(),
+                            move || quality_badge(clip).into_element(),
+                        )),
                 )
                 .child(
-                    text(move || {
-                        clip().map_or_else(String::new, |clip| {
-                            let metrics = clip.metrics.map_or_else(String::new, |metrics| {
-                                format!(" · {:.1} s", metrics.duration_secs)
-                            });
-                            format!("{}{metrics}", clip.style)
-                        })
-                    })
-                    .text_xs()
-                    .text_color(move || theme().muted_foreground),
+                    text(move || clip().map_or_default(|clip| clip.text))
+                        .text_size(px(11.0))
+                        .number_of_lines(2)
+                        .text_color(move || theme().foreground),
                 ),
         )
-        .child(when(
-            move || clip().is_some(),
-            move || {
-                let Some(clip) = clip() else {
-                    return view().into_element();
-                };
-                quality_badge(clip).into_element()
-            },
-        ))
-        .child(recorded_play_button(id))
         .child(ghost_row_button(
             IconName::Trash,
             "Delete the clip",
@@ -701,7 +787,7 @@ fn clip_filters() -> impl IntoElement {
                 .flex_row()
                 .flex_wrap()
                 .gap_1()
-                .children(STYLE_FILTERS.iter().map(|(id, label)| {
+                .children(recording::STYLE_FILTERS.iter().map(|(id, label)| {
                     let id = *id;
                     chip(
                         label,
@@ -731,37 +817,49 @@ fn status_chips(
 
 /// The web's badge for a clip: its take's quality, green when `good` and
 /// amber otherwise (`recorded` when the server graded it nothing), and
-/// `pending` grey without a take.
-fn quality_badge(clip: crate::api::speech::DatasetClip) -> impl IntoElement {
-    let (word, good) = if clip.recorded {
-        let graded = clip.metrics.as_ref();
-        (
-            graded.map_or("recorded", |metrics| metrics.quality.as_str()),
-            graded.is_some_and(|metrics| metrics.quality == "good"),
-        )
-    } else {
-        ("pending", false)
+/// `pending` grey without a take. It reads the clip as it is now, so a take
+/// recorded, recorded again or cleared shows at once.
+fn quality_badge(
+    clip: impl Fn() -> Option<crate::api::speech::DatasetClip> + Copy + 'static,
+) -> impl IntoElement {
+    let recorded = move || clip().is_some_and(|clip| clip.recorded);
+    let good = move || {
+        clip().is_some_and(|clip| {
+            clip.recorded
+                && clip
+                    .metrics
+                    .is_some_and(|metrics| metrics.quality == "good")
+        })
     };
-    let word = if word.is_empty() {
-        "recorded".to_owned()
-    } else {
-        word.to_owned()
-    };
-    let recorded = clip.recorded;
-    drop(clip);
-    view()
-        .px_2()
-        .py_0p5()
-        .rounded(px(6.0))
-        .bg(move || {
-            if recorded {
-                if good {
-                    palette::ok().opacity(0.15)
+    let word = move || {
+        clip().map_or_else(String::new, |clip| {
+            if clip.recorded {
+                let graded = clip
+                    .metrics
+                    .map_or_else(String::new, |metrics| metrics.quality);
+                if graded.is_empty() {
+                    "recorded".to_owned()
                 } else {
-                    AdaptiveColor::rgb(0x00F5_9E0B, 0x00FB_BF24).opacity(0.15)
+                    graded
                 }
             } else {
-                palette::track()
+                "pending".to_owned()
+            }
+        })
+    };
+    view()
+        .px_1p5()
+        .py_0p5()
+        .rounded(px(4.0))
+        .bg(move || {
+            if recorded() {
+                if good() {
+                    palette::ok().opacity(0.15)
+                } else {
+                    amber().opacity(0.15)
+                }
+            } else {
+                palette::card()
             }
         })
         .child(
@@ -769,45 +867,15 @@ fn quality_badge(clip: crate::api::speech::DatasetClip) -> impl IntoElement {
                 .text_size(px(10.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(move || {
-                    if recorded {
-                        if good {
-                            palette::ok()
-                        } else {
-                            AdaptiveColor::rgb(0x00B4_5309, 0x00FB_BF24)
-                        }
+                    if recorded() {
+                        if good() { palette::ok() } else { amber_text() }
                     } else {
-                        theme().muted_foreground
+                        palette::text_muted()
                     }
                 }),
         )
 }
 
-/// Plays the recording of a clip, once it has one.
-fn recorded_play_button(id: ReadSignal<String>) -> impl IntoElement {
-    let recorded = move || {
-        recording::recording().with(|state| {
-            state
-                .active
-                .as_ref()
-                .and_then(|dataset| dataset.clips.iter().find(|clip| clip.id == id.get()))
-                .is_some_and(|clip| clip.recorded)
-        })
-    };
-    when(recorded, move || {
-        let url = recording::recording().with(|state| {
-            state
-                .active_name()
-                .map(|name| recording::take_url(name, &id.get_untracked()))
-        });
-        let Some(url) = url else {
-            return view().into_element();
-        };
-        crate::ui::playback::play_button(format!("dataset-clip-{}", id.get_untracked()), url)
-            .into_element()
-    })
-}
-
-/// The text of the next clips, its delivery, and the button that adds them.
 /// What exporting gave, once it did, with the web's Copy Path beside it.
 fn export_note() -> impl IntoElement {
     when(
@@ -817,95 +885,106 @@ fn export_note() -> impl IntoElement {
                 .flex_row()
                 .flex_wrap()
                 .items_center()
+                .justify_between()
                 .gap_2()
+                .px_3()
+                .py_2()
+                .border_b_1()
+                .border_b_color(palette::ok().opacity(0.3))
+                .bg(palette::ok().opacity(0.1))
                 .child(
                     text(move || {
                         recording::recording().with(|state| {
                             state.exported.as_ref().map_or_else(String::new, |export| {
                                 format!(
-                                    "Exported {} clips ({} train, {} validation) to {}",
+                                    "Exported {} clips ({} train / {} val · {:.1}s) to {}",
                                     export.total_exported,
                                     export.train_clips,
                                     export.val_clips,
+                                    export.total_duration_secs,
                                     export.export_dir
                                 )
                             })
                         })
                     })
                     .text_xs()
-                    .text_color(move || theme().muted_foreground),
+                    .text_color(move || theme().foreground),
                 )
                 // The web's Copy Path: the export's folder, to the clipboard.
-                .child(secondary_button("Copy Path", recording::copy_export_dir))
+                .child(web::compact_button(
+                    web::Look::Plain,
+                    "Copy Path",
+                    None,
+                    || false,
+                    recording::copy_export_dir,
+                ))
         },
     )
 }
 
+/// The web's "Add Custom Script": the text of the next clips in its
+/// delivery, and the button that adds them.
 fn add_clip_row() -> impl IntoElement {
+    let style = STYLES
+        .iter()
+        .map(|(value, label)| (SharedString::from(*value), SharedString::from(*label)))
+        .collect::<Vec<_>>();
     view()
         .flex_col()
         .gap_2()
-        .child(bound_area(
-            recording::recording,
-            "Text to add as clips",
-            70.0,
-            |state| state.new_text.clone(),
-            |state, value| state.new_text = value,
-        ))
+        .flex_shrink_0()
+        .p_3()
+        .border_t_1()
+        .border_t_color(palette::border_soft())
         .child(
             view()
                 .flex_row()
-                .items_end()
+                .items_center()
+                .justify_between()
                 .gap_2()
                 .child(
-                    view().flex_1().child(choice_field(
-                        "Delivery",
-                        move || {
-                            let style = recording::recording().with(|state| state.style.clone());
-                            STYLES
-                                .iter()
-                                .find(|(value, _)| *value == style)
-                                .map(|(_, label)| SharedString::from(*label))
-                                .or(Some(SharedString::from("Natural")))
-                        },
-                        STYLES
-                            .iter()
-                            .map(|(_, label)| {
-                                (SharedString::from(*label), SharedString::from(*label))
-                            })
-                            .collect(),
-                        "Delivery",
-                        |picked: &SharedString| {
-                            if let Some((value, _)) =
-                                STYLES.iter().find(|(_, label)| *label == picked.as_str())
-                            {
-                                let value = (*value).to_owned();
-                                recording::update(move |state| state.style = value);
-                            }
-                        },
-                    )),
+                    text("Add Custom Script")
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().foreground),
                 )
-                .child(web::border_button(
-                    "Add clips",
-                    None,
-                    || {
-                        let _ = recording::add_clips();
+                .child(web::small_choice(
+                    move || {
+                        let chosen = recording::recording().with(|state| state.style.clone());
+                        Some(SharedString::from(chosen))
                     },
-                    || {
+                    style,
+                    "",
+                    "Delivery",
+                    |picked: &SharedString| recording::pick_style(picked),
+                )),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                // The web's is a one-line field: lines pasted into it come
+                // out as one, and the server splits the text.
+                .child(view().flex_1().min_w_0().child(web::small_field(
+                    recording::recording,
+                    "Paste lines (auto-splits by punctuation)…",
+                    false,
+                    |state| state.new_text.clone(),
+                    |state, value| state.new_text = value,
+                )))
+                .child(web::card_button(
+                    web::Look::Fill,
+                    "Add",
+                    None,
+                    move || {
                         recording::recording().with(|state| {
                             state.active_name().is_none() || state.new_text.trim().is_empty()
                         })
                     },
+                    || {
+                        let _ = recording::add_clips();
+                    },
                 )),
-        )
-        .child(
-            text(move || {
-                format!(
-                    "Tip: {}",
-                    recording::style_tip(&recording::recording().with(|state| state.style.clone()))
-                )
-            })
-            .text_xs()
-            .text_color(move || theme().muted_foreground),
         )
 }

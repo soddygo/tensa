@@ -8,10 +8,13 @@ use crate::{
     api::{
         self,
         dto::{JobRecord, JobState},
-        media::{self, MusicMode, MusicPreset, MusicRequest, SavedSong, music_audio_url},
+        media::{self, MusicMode, MusicPreset, MusicRequest, SavedSong},
         speech::{HistoryEntry, artifact_url},
     },
-    audio::{playback, wav},
+    audio::{
+        playback::{self, Clip},
+        wav,
+    },
     store::{self, media as runner},
 };
 
@@ -84,10 +87,40 @@ impl ShownSong {
         artifact_url(&self.id)
     }
 
-    /// The plan the model wrote for the song, as the job noted it.
+    /// The plan the model wrote for the song: as the job noted it, else read
+    /// from what the server wrote down with the song, as the web's does.
     #[must_use]
-    pub fn plan(&self) -> Option<&serde_json::Value> {
-        self.metadata.get("plan").filter(|plan| plan.is_object())
+    pub fn plan(&self) -> Option<serde_json::Value> {
+        if let Some(plan) = self.metadata.get("plan").filter(|plan| plan.is_object()) {
+            return Some(plan.clone());
+        }
+        // As the web Studio reads them: a number that is not 0, a string that
+        // is not empty; anything else is nothing.
+        let number = |name: &str| {
+            self.metadata
+                .get(name)
+                .cloned()
+                .filter(|value| value.as_f64().is_some_and(|value| value != 0.0))
+        };
+        let text = |name: &str| {
+            self.metadata
+                .get(name)
+                .and_then(serde_json::Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(|value| serde_json::Value::String(value.to_owned()))
+        };
+        let bpm = number("bpm");
+        let keyscale = text("keyscale");
+        if bpm.is_none() && keyscale.is_none() {
+            return None;
+        }
+        Some(serde_json::json!({
+            "bpm": bpm,
+            "keyscale": keyscale,
+            "timesignature": text("timesignature"),
+            "language": text("language"),
+            "caption": text("refinedCaption"),
+        }))
     }
 
     /// The ABC score the model wrote, when it did.
@@ -199,8 +232,12 @@ pub struct MusicState {
     pub peaks: Vec<f32>,
     /// The songs the server kept as artifacts, newest first.
     pub recent: Vec<HistoryEntry>,
-    /// The name the shown song is kept under.
+    /// The name the shown song is kept under (the web's `saveTitle`): the
+    /// default until a preset, a remix or the server's own title sets it.
     pub title: String,
+    /// How long the song took, in milliseconds, once it ended: the elapsed
+    /// time stands where it stopped, as the web's does.
+    pub ended_elapsed_ms: Option<u64>,
     /// Whether a song is being kept.
     pub saving: bool,
     /// What keeping it said, for a moment.
@@ -233,7 +270,8 @@ impl Default for MusicState {
             made: None,
             peaks: Vec::new(),
             recent: Vec::new(),
-            title: String::new(),
+            title: UNTITLED.to_owned(),
+            ended_elapsed_ms: None,
             saving: false,
             saved_notice: None,
             copied_cli: false,
@@ -252,25 +290,22 @@ impl MusicState {
             .is_some_and(|job| !job.state.is_terminal())
     }
 
-    /// The plan the model wrote for the song: the job's while one runs, else
-    /// the shown song's.
+    /// The plan the model wrote for the song: the job's, whatever became of
+    /// the job, else the shown song's (the web's `jobMeta.plan ?? …`).
     #[must_use]
     pub fn plan(&self) -> Option<serde_json::Value> {
-        if self.busy()
-            && let Some(plan) = self.job.as_ref().and_then(|job| job.metadata.get("plan"))
+        if let Some(plan) = self.job.as_ref().and_then(|job| job.metadata.get("plan"))
             && plan.is_object()
         {
             return Some(plan.clone());
         }
-        self.shown.as_ref().and_then(|song| song.plan().cloned())
+        self.shown.as_ref().and_then(ShownSong::plan)
     }
 
     /// The ABC score the model wrote, with the plan.
     #[must_use]
     pub fn abc(&self) -> Option<String> {
-        if self.busy()
-            && let Some(abc) = self.job.as_ref().and_then(|job| job.metadata.get("abc"))
-        {
+        if let Some(abc) = self.job.as_ref().and_then(|job| job.metadata.get("abc")) {
             return abc
                 .as_str()
                 .map(str::to_owned)
@@ -419,14 +454,12 @@ pub async fn load_library() {
     }
 }
 
-/// Picks a preset to start from: its length and tempo come with it.
+/// Picks a preset to start from: its length and tempo come with it. The one
+/// picked is applied again when pressed again, as the web's card is; only
+/// [`clear_preset`] puts the choice away.
 pub fn pick_preset(id: &str) {
     let id = id.to_owned();
     update(move |state| {
-        if state.preset.as_deref() == Some(id.as_str()) {
-            state.preset = None;
-            return;
-        }
         let preset = presets()
             .get_untracked()
             .into_iter()
@@ -451,10 +484,7 @@ pub fn pick_preset(id: &str) {
 
 /// Picks a seed out of the clock, as the web Studio's die does.
 pub fn randomize_seed() {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.subsec_nanos());
-    update(move |state| state.seed = (nanos % 1_000_000).to_string());
+    update(move |state| state.seed = super::chance::below(1_000_000).to_string());
 }
 
 /// Shows the Library tab (`true`) or the Studio (`false`); the Library is
@@ -490,7 +520,7 @@ pub fn generate() -> bool {
                 .duration_secs
                 .clamp(DURATION_RANGE.0, DURATION_RANGE.1),
             bpm: bpm_of(&state.bpm),
-            seed: state.seed.trim().parse::<u64>().ok(),
+            seed: seed_of(&state.seed),
             mode: state.mode,
             use_abc: state.use_abc,
         })
@@ -498,29 +528,11 @@ pub fn generate() -> bool {
     let Some(request) = request else {
         return false;
     };
-    let title: String = music().with(|state| {
-        let prompt = state.prompt.trim();
-        if prompt.is_empty() {
-            state.preset.as_ref().map_or_else(
-                || "Untitled track".to_owned(),
-                |id| {
-                    presets()
-                        .get_untracked()
-                        .into_iter()
-                        .find(|preset| &preset.id == id)
-                        .map_or_else(|| id.clone(), |preset| preset.label)
-                },
-            )
-        } else {
-            prompt.chars().take(40).collect()
-        }
-    });
-    let typed_title = title.clone();
-    update(move |state| {
+    update(|state| {
         state.error = None;
         state.job = None;
         state.saved_notice = None;
-        state.title = typed_title;
+        state.ended_elapsed_ms = None;
     });
     runner::root_spawn(async move {
         match media::create_music(&request).await {
@@ -529,7 +541,11 @@ pub fn generate() -> bool {
                 store::refresh_runtime();
                 let id = job.id.clone();
                 update(move |state| state.job = Some(job));
-                runner::follow(&id, move |job| handle_job(&title, job));
+                // A stream that breaks and stays broken is said, as the web's
+                // `subscribeJobEvents` says it.
+                runner::follow_reporting(&id, handle_job, |error| {
+                    update(move |state| state.error = Some(error));
+                });
             }
             Err(error) => update(move |state| state.error = Some(error.to_string())),
         }
@@ -537,7 +553,6 @@ pub fn generate() -> bool {
     true
 }
 
-/// Takes a job's record into the page: the song plays the moment it is done.
 /// The beats per minute as the web reads the field: a finite number,
 /// rounded, then kept within 20..=300; nothing when it does not parse.
 fn bpm_of(text: &str) -> Option<u16> {
@@ -559,7 +574,39 @@ fn bpm_of(text: &str) -> Option<u16> {
 /// What a failed song says when the server gave no reason.
 pub const FAILED_MESSAGE: &str = "Music generation failed";
 
-fn handle_job(title: &str, job: JobRecord) {
+/// What a song is kept under until something names it, as the web's.
+pub const UNTITLED: &str = "Untitled Track";
+
+/// The seed as the web reads the field: a finite number, floored and never
+/// under 0; nothing when it does not parse.
+fn seed_of(text: &str) -> Option<u64> {
+    let seed = text
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|seed| seed.is_finite())?;
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "floored and at least 0, saturating at u64::MAX"
+    )]
+    {
+        Some(seed.max(0.0).floor() as u64)
+    }
+}
+
+/// How long the job has run by the server's clock, in milliseconds; never
+/// under, though the server's clock runs ahead.
+#[must_use]
+pub fn elapsed_ms_of(job: &JobRecord) -> u64 {
+    job.created_at_unix_s.map_or(0, |created| {
+        crate::api::dto::unix_millis().saturating_sub(created.saturating_mul(1000))
+    })
+}
+
+/// Takes a job's record into the page: the song plays the moment it is done,
+/// and is kept under the name the server gave it.
+fn handle_job(job: JobRecord) {
     let mut made: Option<String> = None;
     if job.state == JobState::Completed
         && let Some(artifact_id) = job.artifact_id.clone()
@@ -574,12 +621,13 @@ fn handle_job(title: &str, job: JobRecord) {
             let name = music().with(|state| {
                 let typed = state.title.trim();
                 if typed.is_empty() {
-                    title.to_owned()
+                    UNTITLED.to_owned()
                 } else {
                     typed.to_owned()
                 }
             });
             let listed = artifact_id.clone();
+            let meta_of = artifact_id.clone();
             let metadata = job.metadata.clone();
             update(move |state| {
                 let song = RecentSong {
@@ -595,6 +643,30 @@ fn handle_job(title: &str, job: JobRecord) {
                 state.peaks.clear();
                 state.error = None;
             });
+            // The server's own title is the name the song is kept under.
+            runner::root_spawn(async move {
+                let Ok(entry) = api::speech::artifact_meta(&meta_of).await else {
+                    return;
+                };
+                let title = entry.title.chars().take(48).collect::<String>();
+                let title = if title.trim().is_empty() {
+                    UNTITLED.to_owned()
+                } else {
+                    title
+                };
+                let (id, named) = (meta_of.clone(), title.clone());
+                update(move |state| {
+                    title.clone_into(&mut state.title);
+                    if let Some(shown) = state.shown.as_mut().filter(|shown| shown.id == id) {
+                        title.clone_into(&mut shown.title);
+                    }
+                    if let Some(made) = state.made.as_mut().filter(|made| made.id == id) {
+                        made.title = title;
+                    }
+                });
+                // The clip at hand, if this is it, takes the server's name.
+                playback::rename(&meta_of, &named);
+            });
             made = Some(artifact_id);
         }
     }
@@ -608,13 +680,21 @@ fn handle_job(title: &str, job: JobRecord) {
         update(move |state| state.error = Some(error));
     }
     let done = job.state.is_terminal();
-    update(move |state| state.job = Some(job));
+    let ended = done.then(|| elapsed_ms_of(&job));
+    update(move |state| {
+        state.job = Some(job);
+        state.ended_elapsed_ms = ended;
+    });
     if done {
         // The model was unloaded, or not: the runtime says so.
         store::refresh_runtime();
     }
     if let Some(artifact_id) = made {
-        playback::play(&artifact_id, &artifact_url(&artifact_id), None);
+        let title = music().with(|state| state.title.clone());
+        playback::play(
+            &Clip::new(&artifact_id, artifact_url(&artifact_id), title),
+            None,
+        );
         runner::root_spawn(async move { load_peaks(artifact_id.clone()).await });
     }
     if done {
@@ -690,7 +770,6 @@ pub async fn load_shown() {
             let mut song = RecentSong::from(&entry).shown();
             song.size_bytes = size_bytes;
             state.shown = Some(song);
-            state.title = entry.title.chars().take(48).collect();
         });
         load_peaks(id).await;
     }
@@ -722,7 +801,7 @@ pub fn toggle_latest() {
     let Some(song) = music().with(|state| state.shown.clone()) else {
         return;
     };
-    playback::toggle(&song.id, &song.url());
+    playback::toggle(&Clip::new(&song.id, song.url(), &song.title));
 }
 
 /// Shows a recent generation in the audition.
@@ -732,11 +811,9 @@ pub fn select_recent(id: &str) {
     else {
         return;
     };
-    let title: String = song.title.chars().take(48).collect();
     let id = song.id.clone();
     update(move |state| {
         state.shown = Some(song.shown());
-        state.title = title;
         state.saved_notice = None;
         state.peaks.clear();
     });
@@ -905,11 +982,6 @@ pub fn set_title(title: &str) {
     update(move |state| state.title = title);
 }
 
-/// Plays or stops a song of the library.
-pub fn toggle_song(id: &str) {
-    playback::toggle(id, &music_audio_url(id));
-}
-
 /// Keeps the shown song in the library under the name typed.
 pub fn save_latest() {
     let Some(artifact_id) = music().with(|state| state.shown.as_ref().map(|song| song.id.clone()))
@@ -931,7 +1003,7 @@ pub fn save_latest() {
             Ok(()) => {
                 update(move |state| {
                     state.saving = false;
-                    state.saved_notice = Some(format!("Saved \"{title}\" to Library."));
+                    state.saved_notice = Some(format!("Saved \"{title}\" to Library"));
                 });
                 load_library().await;
             }
@@ -974,7 +1046,7 @@ pub fn visible_presets(list: &[MusicPreset], category: Option<&str>) -> Vec<Musi
 /// the caption or the preset, any case.
 #[must_use]
 pub fn visible_songs<'a>(songs: &'a [SavedSong], query: &str) -> Vec<&'a SavedSong> {
-    let needle = query.trim().to_ascii_lowercase();
+    let needle = query.trim().to_lowercase();
     songs
         .iter()
         .filter(|song| needle.is_empty() || song_matches(song, &needle))
@@ -983,12 +1055,12 @@ pub fn visible_songs<'a>(songs: &'a [SavedSong], query: &str) -> Vec<&'a SavedSo
 
 /// Whether `needle` (lower-cased) is in the song's title, caption or preset.
 fn song_matches(song: &SavedSong, needle: &str) -> bool {
-    song.title.to_ascii_lowercase().contains(needle)
-        || song.caption.to_ascii_lowercase().contains(needle)
+    song.title.to_lowercase().contains(needle)
+        || song.caption.to_lowercase().contains(needle)
         || song
             .preset
             .as_deref()
-            .is_some_and(|preset| preset.to_ascii_lowercase().contains(needle))
+            .is_some_and(|preset| preset.to_lowercase().contains(needle))
 }
 
 /// One figure of a saved song's card.
@@ -1109,11 +1181,66 @@ pub fn copy_command() {
     }));
 }
 
+/// Which of the four stages a job is on, as the web Studio reads it from the
+/// job's stage and phase: `0` the plan, `1` the acoustic tokens, `2` the
+/// audio render, `3` the master WAV, and `4` once done; a job that ended
+/// another way is on none of them.
+#[must_use]
+pub fn stage_step(job: &JobRecord) -> usize {
+    if job.state.is_terminal() {
+        return usize::from(job.state == JobState::Completed) * 4;
+    }
+    let phase = job
+        .metadata
+        .get("phase")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let words = format!("{} {phase}", job.stage).to_ascii_lowercase();
+    let rendering = ["dit", "vae", "render", "decode"]
+        .iter()
+        .any(|word| words.contains(word));
+    let planning = ["lm", "token", "music"]
+        .iter()
+        .any(|word| words.contains(word));
+    if words.contains("completed") || words.contains("done") {
+        4
+    } else if words.contains("master") {
+        3
+    } else if rendering {
+        2
+    } else {
+        usize::from(planning)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    fn job(job_state: &str, stage: &str, phase: &str) -> JobRecord {
+        serde_json::from_value(serde_json::json!({
+            "id": "job", "capability": "music", "modelId": "ace-music-v1-flash",
+            "state": job_state, "stage": stage, "progress": 0.5, "artifactId": null,
+            "metadata": { "phase": phase },
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn test_should_place_a_job_on_the_stage_its_phase_names_as_the_web_does() {
+        // The server's phases, each on its own stage of the web's four.
+        assert_eq!(stage_step(&job("running", "running", "plan")), 0);
+        assert_eq!(stage_step(&job("running", "running", "lm")), 1);
+        assert_eq!(stage_step(&job("running", "running", "dit")), 2);
+        assert_eq!(stage_step(&job("running", "running", "vae")), 2);
+        assert_eq!(stage_step(&job("running", "running", "mastering")), 3);
+        assert_eq!(stage_step(&job("running", "completed", "done")), 4);
+        // A job that ended another way completed no stage.
+        assert_eq!(stage_step(&job("failed", "running", "dit")), 0);
+        assert_eq!(stage_step(&job("cancelled", "cancelled", "")), 0);
+    }
 
     #[test]
     fn test_should_start_with_the_web_studios_default_caption() {
@@ -1296,6 +1423,53 @@ mod tests {
         let texts: Vec<String> = figures.iter().map(|figure| figure.text.clone()).collect();
         assert_eq!(texts, ["90s", "1 KiB"]);
         assert!(figures.iter().all(|figure| !figure.accent));
+    }
+
+    #[test]
+    fn test_should_read_a_saved_songs_plan_from_what_the_server_noted() {
+        let mut song = ShownSong {
+            id: "s-1".to_owned(),
+            title: "A song".to_owned(),
+            size_bytes: 0,
+            created_at_unix_s: 0,
+            metadata: serde_json::json!({
+                "bpm": 96,
+                "keyscale": "A minor",
+                "timesignature": "4/4",
+                "language": "en",
+                "refinedCaption": "A slow song.",
+            }),
+            provisional: false,
+            duration_ms: 0.0,
+        };
+        assert_eq!(
+            song.plan(),
+            Some(serde_json::json!({
+                "bpm": 96,
+                "keyscale": "A minor",
+                "timesignature": "4/4",
+                "language": "en",
+                "caption": "A slow song.",
+            }))
+        );
+        // The job's own plan stands over what was noted beside the song.
+        song.metadata["plan"] = serde_json::json!({ "bpm": 120 });
+        assert_eq!(song.plan(), Some(serde_json::json!({ "bpm": 120 })));
+        // A 0 and an empty string say nothing, as the web's truthiness reads
+        // them: no plan.
+        song.metadata = serde_json::json!({ "bpm": 0, "keyscale": "" });
+        assert_eq!(song.plan(), None);
+        song.metadata = serde_json::json!({ "keyscale": "C major" });
+        assert_eq!(
+            song.plan(),
+            Some(serde_json::json!({
+                "bpm": null,
+                "keyscale": "C major",
+                "timesignature": null,
+                "language": null,
+                "caption": null,
+            }))
+        );
     }
 
     #[test]

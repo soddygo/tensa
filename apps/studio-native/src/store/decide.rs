@@ -3,19 +3,16 @@
 
 use std::path::PathBuf;
 
-use nsh_core::{
-    file_dialog::{FileFilter, OpenDialog},
-    prelude::*,
-};
+use nsh_core::{file_dialog::FileFilter, prelude::*};
 use serde_json::Value;
 
 use crate::{
     api,
     api::{
-        decide::{DecideRequest, DecideResponse, DecisionAnswer, QuestionKind},
+        decide::{DecideRequest, DecideResponse, QuestionKind},
         dto::{ModelSnapshot, ModelState, make_id},
     },
-    store::{self, media as runner, refresh_runtime},
+    store::{self, ask_for_files, media as runner, refresh_runtime},
 };
 
 /// The state the page starts with, as the web's does.
@@ -190,12 +187,12 @@ pub fn set_state_text(text: String) {
 /// Asks for image files to attach to the state.
 pub fn pick_images() {
     runner::root_spawn(async move {
-        let filter = FileFilter::new("Images", ["png", "jpg", "jpeg", "webp", "gif"]);
-        let picked = pick_paths(OpenDialog::files().multiple(true).filter(filter)).await;
-        let Some(paths) = picked.unwrap_or_else(|error| {
-            log::warn!("decide images: {error}");
-            None
-        }) else {
+        let Some(paths) = ask_for_files(
+            "decide images",
+            FileFilter::new("Images", ["png", "jpg", "jpeg", "webp", "gif"]),
+        )
+        .await
+        else {
             return;
         };
         for path in paths {
@@ -341,36 +338,6 @@ pub fn request_of(state: &DecideState) -> DecideRequest {
     request_for(state, active_model())
 }
 
-/// The answers in the page's question order, each read as the kind it says
-/// it is; a question the answer does not name comes last, by name.
-#[must_use]
-pub fn answers_in_order(result: &DecideResponse) -> Vec<(String, DecisionAnswer)> {
-    let mut answers = result.answers();
-    let names = decide().with(|state| {
-        state
-            .questions
-            .iter()
-            .map(|question| {
-                if question.name.trim().is_empty() {
-                    question.id.clone()
-                } else {
-                    question.name.trim().to_owned()
-                }
-            })
-            .collect::<Vec<_>>()
-    });
-    answers.sort_by(|a, b| {
-        let position = |name: &str| names.iter().position(|known| known == name);
-        match (position(&a.0), position(&b.0)) {
-            (Some(a), Some(b)) => a.cmp(&b),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => a.0.cmp(&b.0),
-        }
-    });
-    answers
-}
-
 /// Whether there is something to ask.
 #[must_use]
 pub fn can_run() -> bool {
@@ -395,7 +362,7 @@ pub fn run() -> bool {
             state.running = false;
             match outcome {
                 Ok(result) => state.result = Some(result),
-                Err(error) => state.error = Some(error.to_string()),
+                Err(error) => state.error = Some(api::decide::said(&error)),
             }
         });
         // The decider may have loaded: the runtime says so.

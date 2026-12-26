@@ -3,12 +3,7 @@
 //! the server's history of them; the microphone through
 //! [`crate::audio::recorder`].
 
-use std::{cell::RefCell, rc::Rc};
-
-use nsh_core::{
-    file_dialog::{FileFilter, SaveDialog},
-    prelude::*,
-};
+use nsh_core::{file_dialog::FileFilter, prelude::*};
 
 use crate::{
     api::{
@@ -17,15 +12,22 @@ use crate::{
             AlignResult, DualTranscript, HistoryEntry, Transcript, TranscriptStyle, WordTimestamp,
         },
     },
-    audio::{playback, recorder::Recorder, wav},
-    store::media as runner,
+    audio::{
+        decode::to_wav,
+        playback::{self, Clip},
+        wav,
+    },
+    store::{
+        Microphone, ask_for_file, ask_where_to_save, media as runner,
+        mic::{self, MicMeter},
+    },
 };
 
 /// How many bars the player's waveform draws, as the web Studio's does.
 pub const WAVEFORM_BARS: usize = 180;
 
-/// The bars shown for a file that could not be read (not a WAV): the web
-/// Studio's fallback, a gentle wave.
+/// The bars shown for a file that could not be read (none of the formats
+/// the client decodes): the web Studio's fallback, a gentle wave.
 #[must_use]
 pub fn fallback_waveform(bars: usize) -> Vec<f32> {
     (0..bars)
@@ -37,14 +39,51 @@ pub fn fallback_waveform(bars: usize) -> Vec<f32> {
         .collect()
 }
 
-/// The bars a picked file draws: its peaks when it is a WAV this client
-/// reads, else the fallback wave.
+/// A picked file read for the player: the bars it draws, and how long it is.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReadAudio {
+    /// The bars of its waveform, the fallback wave for what could not be
+    /// read.
+    pub peaks: Vec<f32>,
+    /// How long it is, in milliseconds; `None` when it could not be read,
+    /// until the player has loaded it.
+    pub length_ms: Option<u64>,
+}
+
+/// A picked file read for the player: the bars of its waveform and its
+/// length, from its samples when it is a WAV, else from what the client
+/// decodes it to; the fallback wave and no length for what it cannot read.
 #[must_use]
-pub fn waveform_of(bytes: &[u8]) -> Vec<f32> {
-    wav::read_wav(bytes).map_or_else(
-        |_| fallback_waveform(WAVEFORM_BARS),
-        |wav| wav::peaks(&wav.samples, WAVEFORM_BARS),
+pub fn read_audio(bytes: &[u8], extension: Option<&str>) -> ReadAudio {
+    let read = wav::read_wav(bytes)
+        .map(|wav| (wav.samples, wav.sample_rate))
+        .or_else(|_| decoded_samples(bytes, extension));
+    read.map_or_else(
+        |_| ReadAudio {
+            peaks: fallback_waveform(WAVEFORM_BARS),
+            length_ms: None,
+        },
+        |(samples, rate)| ReadAudio {
+            peaks: wav::peaks(&samples, WAVEFORM_BARS),
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                clippy::cast_precision_loss,
+                reason = "a clip's length: small and positive"
+            )]
+            length_ms: Some(
+                ((samples.len() as f64 / f64::from(rate.max(1))) * 1000.0).round() as u64,
+            ),
+        },
     )
+}
+
+/// The file's samples and rate once decoded to mono, whatever its format;
+/// `Err` for what the client cannot decode.
+fn decoded_samples(bytes: &[u8], extension: Option<&str>) -> Result<(Vec<f32>, u32), String> {
+    let decoded = to_wav(bytes, extension).map_err(|error| error.to_string())?;
+    let wav = wav::read_wav(&decoded.wav)?;
+    Ok((wav.samples, wav.sample_rate))
 }
 
 /// `12 KB` of a file's size, as the web Studio shows it beside the name.
@@ -60,6 +99,10 @@ pub struct PickedAudio {
     pub name: String,
     /// Its bytes.
     pub bytes: Vec<u8>,
+    /// How long it is, in milliseconds, as soon as the client could read it
+    /// (the web's player has an `<audio>`'s length at once); `None` until
+    /// the player has loaded one it could not.
+    pub length_ms: Option<u64>,
 }
 
 /// How the audio is read.
@@ -101,6 +144,7 @@ impl AsrMode {
 
 /// The Transcribe page.
 #[derive(Debug, Clone, PartialEq, Default)]
+#[allow(clippy::struct_excessive_bools)] // a form of switches: the switches themselves
 pub struct AsrState {
     /// The language heard (`en`, `zh`), empty for the model's guess.
     pub language: String,
@@ -110,16 +154,8 @@ pub struct AsrState {
     pub style: TranscriptStyle,
     /// The reference script to place on the audio, for [`AsrMode::Align`].
     pub script: String,
-    /// Whether the microphone records.
-    pub recording: bool,
-    /// How loud the microphone is while it records, 0..1: the chunk's RMS
-    /// as the web's bar scales it (`rms × 3.5`, at most 1).
-    pub level: f32,
-    /// The loudest sample the microphone got during the recording, 0..1 (a
-    /// take clips at [`crate::audio::recorder::CLIP_LEVEL`]).
-    pub peak: f32,
-    /// How long the recording has run, in milliseconds.
-    pub elapsed_ms: u64,
+    /// The microphone's meter while it records.
+    pub meter: MicMeter,
     /// The audio's peaks over time, for the player's waveform: the last
     /// recording's, the picked file's, or the fallback wave.
     pub waveform: Vec<f32>,
@@ -139,6 +175,8 @@ pub struct AsrState {
     pub raw_results: RawResults,
     /// The server's history of transcriptions.
     pub history: Vec<HistoryEntry>,
+    /// Whether the history's drawer shows.
+    pub history_open: bool,
     /// Whether the current result's text was copied just now.
     pub copied: bool,
 }
@@ -173,15 +211,6 @@ impl RawResults {
             AsrMode::Transcribe => &mut self.transcript,
             AsrMode::Align => &mut self.align,
         } = Some(raw);
-    }
-
-    /// Forgets `mode`'s.
-    pub fn forget(&mut self, mode: AsrMode) {
-        *match mode {
-            AsrMode::Dual => &mut self.dual,
-            AsrMode::Transcribe => &mut self.transcript,
-            AsrMode::Align => &mut self.align,
-        } = None;
     }
 }
 
@@ -296,15 +325,11 @@ pub fn asr() -> Signal<AsrState> {
     global()
 }
 
-/// The microphone while it records.
-#[derive(Debug, Default)]
-struct Microphone(Rc<RefCell<Option<Recorder>>>);
-
 /// Plays the audio at hand, or pauses it while it plays, or plays on from
 /// where a pause left it: the player's button.
 pub fn toggle_play() {
     if playback::is_current(PLAYER_ID) {
-        playback::toggle(PLAYER_ID, "");
+        playback::toggle(&Clip::again(PLAYER_ID, ""));
         return;
     }
     play_from(0.0);
@@ -327,8 +352,39 @@ pub fn play_from(seconds: f64) {
             });
             return;
         };
-        let url = format!("file://{}", path.display());
-        playback::play(PLAYER_ID, &url, Some(seconds * 1000.0));
+        let clip = Clip::new(PLAYER_ID, format!("file://{}", path.display()), &audio.name);
+        playback::play(&clip, Some(seconds * 1000.0));
+    });
+}
+
+/// Moves the playhead to `fraction` of the audio at hand, as the web's
+/// waveform does: the audio plays on if it played, and stays paused where
+/// it moved if it did not.
+pub fn seek(fraction: f32) {
+    let Some(audio) = asr().with(|state| state.audio.clone()) else {
+        return;
+    };
+    let sounding = playback::is_current(PLAYER_ID)
+        && playback::view()
+            .state
+            .with(|state| matches!(*state, playback::PlaybackState::Playing));
+    let length = playback::view().duration_ms.get().or_else(audio_length_ms);
+    runner::root_spawn(async move {
+        let path = temp_audio_path(&audio).await;
+        let Some(path) = path else {
+            asr().update(|state| {
+                state.error = Some("The audio could not be kept to play.".to_owned());
+            });
+            return;
+        };
+        let clip = Clip::new(PLAYER_ID, format!("file://{}", path.display()), &audio.name);
+        let from_ms = length.map(|length| f64::from(fraction.clamp(0.0, 1.0)) * length);
+        match (sounding, from_ms) {
+            (true, from_ms) => playback::play(&clip, from_ms),
+            (false, Some(from_ms)) => playback::load_paused(&clip, Some(from_ms)),
+            // Nothing to place the playhead by: loaded and left paused.
+            (false, None) => playback::load_paused(&clip, None),
+        }
     });
 }
 
@@ -359,6 +415,13 @@ pub async fn load_history() {
     }
 }
 
+/// Shows or shuts the history's drawer, reading the history again as the
+/// web Studio's button does at each press.
+pub fn toggle_history() {
+    asr().update(|state| state.history_open = !state.history_open);
+    refresh_history();
+}
+
 /// Reads the history again, as the web Studio's Refresh does.
 pub fn refresh_history() {
     runner::root_spawn(async move { load_history().await });
@@ -372,14 +435,11 @@ pub fn load() {
 /// Picks an audio file to transcribe.
 pub fn pick_audio() {
     runner::root_spawn(async move {
-        let filter = FileFilter::new("Audio", ["wav", "mp3", "m4a", "flac", "ogg", "webm"]);
-        let picked = pick_paths(nsh_core::file_dialog::OpenDialog::files().filter(filter)).await;
-        let Some(path) = picked
-            .unwrap_or_else(|error| {
-                log::warn!("pick audio: {error}");
-                None
-            })
-            .and_then(|paths| paths.into_iter().next())
+        let Some(path) = ask_for_file(
+            "pick audio",
+            FileFilter::new("Audio", ["wav", "mp3", "m4a", "flac", "ogg", "webm"]),
+        )
+        .await
         else {
             return;
         };
@@ -398,108 +458,51 @@ async fn take_audio(path: std::path::PathBuf) {
         || "audio.wav".to_owned(),
         |name| name.to_string_lossy().into_owned(),
     );
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_owned);
     let bytes = read(path).await.unwrap_or_default();
-    // Off the engine thread: a file's peaks are read sample by sample.
-    let peaks_of = bytes.clone();
-    let waveform = super::off_thread(move || Ok::<Vec<f32>, String>(waveform_of(&peaks_of)))
-        .await
-        .unwrap_or_default();
-    asr().update(|state| {
-        state.audio = Some(PickedAudio { name, bytes });
-        state.waveform = waveform;
-        clear_results(state);
+    // Off the engine thread: a file's peaks are read sample by sample, and a
+    // file that is not a WAV is decoded first.
+    let bytes_of = bytes.clone();
+    let read = super::off_thread(move || {
+        Ok::<ReadAudio, String>(read_audio(&bytes_of, extension.as_deref()))
+    })
+    .await
+    .unwrap_or_else(|_| ReadAudio {
+        peaks: fallback_waveform(WAVEFORM_BARS),
+        length_ms: None,
     });
-}
-
-/// Lets the audio go, with what was read of it.
-pub fn clear_audio() {
     asr().update(|state| {
-        state.audio = None;
-        clear_results(state);
+        // As the web's dropzone takes a file: what was read before stays
+        // until the next run's answer replaces it.
+        state.audio = Some(PickedAudio {
+            name,
+            bytes,
+            length_ms: read.length_ms,
+        });
+        state.waveform = read.peaks;
+        state.error = None;
     });
-}
-
-/// Forgets the mode's result, as a new run of it begins.
-fn clear_mode_result(state: &mut AsrState, mode: AsrMode) {
-    match mode {
-        AsrMode::Dual => state.dual_result = None,
-        AsrMode::Transcribe => state.transcript = None,
-        AsrMode::Align => state.align_result = None,
-    }
-    state.raw_results.forget(mode);
-}
-
-fn clear_results(state: &mut AsrState) {
-    state.transcript = None;
-    state.dual_result = None;
-    state.align_result = None;
-    state.raw_results = RawResults::default();
-    state.copied = false;
-    state.error = None;
-}
-
-/// How long a step of the meter is. The meter eases toward each chunk's
-/// loudness at this pace (the web's bar eases under a CSS transition); a
-/// faster tick re-renders the recording booth's controls faster than the
-/// macOS host settles their native views, as its test showed.
-pub const METER_FRAME: std::time::Duration = std::time::Duration::from_millis(50);
-
-/// How much of the way to the chunk's loudness the meter goes each step
-/// (about the web bar's 75 ms transition).
-pub const METER_EASE: f32 = 0.5;
-
-/// How high the meter stands for a chunk of RMS `rms`: the web Studio's
-/// `min(1, rms × 3.5)`, so a voice at a normal level shows.
-#[must_use]
-pub fn meter_level(rms: f32) -> f32 {
-    (rms * 3.5).min(1.0)
 }
 
 /// Starts recording the microphone; the meter follows it.
 pub fn start_recording() {
-    if asr().with(|state| state.recording) {
+    if asr().with(|state| state.meter.recording) {
         return;
     }
     runner::root_spawn(async move {
-        let opened = super::off_thread(Recorder::start).await;
+        let opened = Microphone::open().await;
         match opened {
             Ok(recorder) => {
-                global::<Microphone>().with(|microphone| microphone.0.replace(Some(recorder)));
+                Microphone::hold(recorder);
                 asr().update(|state| {
-                    state.recording = true;
-                    state.level = 0.0;
-                    state.peak = 0.0;
-                    state.elapsed_ms = 0;
-                    state.waveform.clear();
+                    state.meter = MicMeter::started();
                     state.error = None;
                 });
-                // The meter eases toward each chunk's loudness step by step, as
-                // the web's bar eases under its CSS transition; the waveform
-                // takes a point a step, as before.
-                let mut smoothed = 0.0_f32;
-                loop {
-                    timer(METER_FRAME).await;
-                    let live =
-                        global::<Microphone>().with(|microphone| {
-                            microphone.0.borrow().as_ref().map(|recorder| {
-                                (recorder.level(), recorder.peak(), recorder.elapsed())
-                            })
-                        });
-                    let Some((rms, peak, elapsed)) = live else {
-                        break;
-                    };
-                    smoothed += (meter_level(rms) - smoothed) * METER_EASE;
-                    asr().update(|state| {
-                        state.level = smoothed;
-                        state.peak = state.peak.max(peak);
-                        state.elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
-                        state.waveform.push(meter_level(rms));
-                        if state.waveform.len() > 240 {
-                            state.waveform.remove(0);
-                        }
-                    });
-                }
-                asr().update(|state| state.recording = false);
+                mic::follow(|noted| asr().update(move |state| state.meter = noted)).await;
+                asr().update(|state| state.meter.recording = false);
             }
             Err(error) => asr().update(|state| state.error = Some(error)),
         }
@@ -508,28 +511,30 @@ pub fn start_recording() {
 
 /// Stops the recording and transcribes it.
 pub fn stop_recording() {
-    let Some(recorder) = global::<Microphone>().with(|microphone| microphone.0.borrow_mut().take())
-    else {
-        asr().update(|state| state.recording = false);
+    let Some(recorder) = Microphone::take() else {
+        asr().update(|state| state.meter.recording = false);
         return;
     };
     runner::root_spawn(async move {
         let stopped = super::off_thread(move || recorder.stop()).await;
         match stopped {
             Ok(recording) => {
-                let name = format!(
-                    "tensa-studio-recording-{}.wav",
-                    crate::api::dto::make_id("")
-                );
+                // As the web names a recording it hands the dropzone.
+                let name = format!("mic-{}.wav", crate::api::dto::unix_millis());
+                let length_ms = u64::try_from(recording.duration().as_millis()).ok();
                 let bytes = recording.wav();
                 asr().update(|state| {
                     state.waveform = recording.peaks(WAVEFORM_BARS);
-                    state.audio = Some(PickedAudio { name, bytes });
+                    state.audio = Some(PickedAudio {
+                        name,
+                        bytes,
+                        length_ms,
+                    });
                 });
                 let _ = transcribe();
             }
             Err(error) => asr().update(|state| {
-                state.recording = false;
+                state.meter.recording = false;
                 state.error = Some(error);
             }),
         }
@@ -570,9 +575,8 @@ pub fn transcribe() -> bool {
     };
     asr().update(|state| {
         state.busy = true;
-        // Only the mode's own result goes: the web Studio keeps a dual read
-        // had before, and shows it again when the mode returns to it.
-        clear_mode_result(state, mode);
+        // What was read before stays until the answer replaces it, as the
+        // web Studio's does.
         state.copied = false;
         state.error = None;
     });
@@ -595,6 +599,9 @@ pub fn transcribe() -> bool {
             }
         };
         asr().update(|state| state.busy = false);
+        // The server has just run a model: its state is read again, as the
+        // web Studio does after any model's activity.
+        super::refresh_runtime();
         match outcome {
             Ok(Outcome::Single(served)) => {
                 asr().update(|state| {
@@ -636,8 +643,13 @@ pub fn load_history_item(id: &str) {
     runner::root_spawn(async move {
         match api::speech::artifact(&id).await {
             Ok(bytes) => match parse_history_payload(&bytes) {
+                // As the web Studio's: the entry fills its own mode's result
+                // and shows that mode; what the other modes found stays, and
+                // the drawer shuts.
                 Some(outcome) => asr().update(|state| {
-                    clear_results(state);
+                    state.copied = false;
+                    state.error = None;
+                    state.history_open = false;
                     match outcome {
                         Outcome::Single(served) => {
                             state.mode = AsrMode::Transcribe;
@@ -704,8 +716,27 @@ pub fn delete_history_item(id: &str) {
     });
 }
 
+/// How long the audio at hand is, in milliseconds: as the transcription
+/// said, else as the client read the file or made the recording; the
+/// player's own measure stands over it.
+#[must_use]
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "a clip's length in milliseconds is small"
+)]
+pub fn audio_length_ms() -> Option<f64> {
+    asr().with(|state| {
+        state
+            .transcript
+            .as_ref()
+            .and_then(|transcript| transcript.duration)
+            .map(|secs| secs * 1000.0)
+            .or_else(|| state.audio.as_ref()?.length_ms.map(|millis| millis as f64))
+    })
+}
+
 /// The words of the result the mode shows: what was said, or the script's
-/// on the audio, with their times.
+/// words and their times.
 #[must_use]
 pub fn active_words(state: &AsrState) -> Vec<WordTimestamp> {
     state.shown().map_or_else(Vec::new, Shown::words)
@@ -838,18 +869,19 @@ fn save_text(
     let file_name = file_name.to_owned();
     let extension = extension.to_owned();
     runner::root_spawn(async move {
-        let dialog = SaveDialog::new()
-            .file_name(file_name)
-            .filter(FileFilter::new(kind, [extension.as_str()]))
-            .title(if vtt {
-                "Save the subtitles"
-            } else {
-                "Save the transcript"
-            });
-        let Some(path) = pick_save_path(dialog).await.unwrap_or_else(|error| {
-            log::warn!("asr save: {error}");
-            None
-        }) else {
+        let Some(path) = ask_where_to_save(
+            "asr save",
+            file_dialog()
+                .file_name(file_name)
+                .filter(FileFilter::new(kind, [extension.as_str()]))
+                .title(if vtt {
+                    "Save the subtitles"
+                } else {
+                    "Save the transcript"
+                }),
+        )
+        .await
+        else {
             return;
         };
         if let Err(error) = tokio::fs::write(path, content).await {
@@ -1064,10 +1096,14 @@ mod tests {
 
     #[test]
     fn test_should_draw_a_picked_file_from_its_peaks_or_the_fallback_wave() {
-        let quiet = waveform_of(b"RIFFfake");
+        let quiet = read_audio(b"RIFFfake", None).peaks;
         assert_eq!(quiet.len(), WAVEFORM_BARS);
         assert!((quiet[0] - 0.25).abs() < 1e-6, "{quiet:?}");
         assert!(quiet.iter().all(|bar| *bar > 0.24 && *bar < 0.66));
+        // Bytes that decode to nothing draw the fallback wave too, and say
+        // nothing of their length.
+        assert_eq!(read_audio(&[], Some("mp3")).peaks, quiet);
+        assert_eq!(read_audio(b"", None).length_ms, None);
         let recording = crate::audio::recorder::Recording {
             // Quiet, then loud: the first bars low, the last at full height.
             samples: (0..18_000_u32)
@@ -1076,9 +1112,11 @@ mod tests {
             sample_rate: 16_000,
             channels: 1,
         };
-        let bars = waveform_of(&recording.wav());
+        let bars = read_audio(&recording.wav(), None).peaks;
         assert_eq!(bars.len(), WAVEFORM_BARS);
         assert_eq!(bars.last(), Some(&1.0));
+        // A WAV says how long it is at once: 18,000 samples at 16 kHz.
+        assert_eq!(read_audio(&recording.wav(), None).length_ms, Some(1_125));
         assert!(bars[0] < 0.05);
         // The same bars from the samples as from the WAV they are written
         // to, within a 16-bit sample's rounding.
@@ -1090,8 +1128,48 @@ mod tests {
         }
         assert_eq!(size_label(0), "1 KB");
         assert_eq!(size_label(12_288), "12 KB");
-        assert!((meter_level(0.2) - 0.7).abs() < 1e-6);
-        assert_eq!(meter_level(0.9), 1.0);
+    }
+
+    /// A file that is not a WAV is decoded first, as the web Studio's
+    /// browser decodes it for its player: the same bars as its samples.
+    #[test]
+    #[allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        reason = "a unit test converts a fixture before the engine, which the async process and \
+                  file system need"
+    )]
+    fn test_should_draw_a_file_that_is_not_a_wav_from_its_decoded_samples() {
+        use crate::audio::decode::tests::afconvert_to_m4a;
+
+        let dir = std::env::temp_dir().join(format!("tensa-asr-wave-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("quiet-then-loud.wav");
+        let output = dir.join("quiet-then-loud.m4a");
+        let recording = crate::audio::recorder::Recording {
+            samples: (0..96_000_u32)
+                .map(|i| if i < 48_000 { 0.05 } else { 1.0 })
+                .collect(),
+            sample_rate: 48_000,
+            channels: 1,
+        };
+        std::fs::write(&input, recording.wav()).unwrap();
+        if afconvert_to_m4a(&input, &output).is_none() {
+            eprintln!("skipping: afconvert is absent or failed");
+            return;
+        }
+        let m4a = std::fs::read(&output).unwrap();
+        let bars = read_audio(&m4a, Some("m4a")).peaks;
+        assert_eq!(bars.len(), WAVEFORM_BARS);
+        // Not the fallback wave: quiet first, at full height at the end
+        // (the encoder's few frames of padding do not reach the last bar).
+        assert!(bars[10] < 0.2, "{bars:?}");
+        assert!(bars.last().is_some_and(|bar| *bar > 0.8), "{bars:?}");
+        // Without the hint the bytes still say what they are, and how long.
+        assert_eq!(read_audio(&m4a, None).peaks, bars);
+        let length = read_audio(&m4a, None).length_ms;
+        // The two seconds of the fixture, and the encoder's few frames of padding.
+        assert!(matches!(length, Some(2_000..=2_200)), "{length:?}");
     }
 
     #[test]

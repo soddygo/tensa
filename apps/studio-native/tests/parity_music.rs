@@ -87,7 +87,8 @@ fn routes() -> Vec<(&'static str, StubResponse)> {
 fn open_library(app: &mut Headless) {
     app.press("role:button[Music]").unwrap();
     app.wait_for("text:ACE-Music Studio").unwrap();
-    app.press("role:button[Library]").unwrap();
+    // The tab counts the two songs, as the web's does.
+    app.press("role:button[Library (2)]").unwrap();
     app.wait_for("text:Dune").unwrap();
 }
 
@@ -215,6 +216,21 @@ fn a_library_card_shows_its_songs_tempo_key_length_size_and_seed() {
     assert!(app.screen().shows("45s"));
     // The preset is no longer a figure: it is searched by, not shown.
     assert!(!app.screen().shows("lofi-chill"));
+}
+
+/// The web's `<audio preload>` shows a file's length before it plays: so
+/// does a card's player, with the length the server measured.
+#[test]
+fn a_library_cards_player_shows_the_songs_length_before_it_plays() {
+    let mut app = start_with(vec![], routes());
+    open_library(&mut app);
+    for clock in ["0:00 / 1:30", "0:00 / 0:45"] {
+        assert!(
+            app.screen().shows(clock),
+            "{clock} is not on the cards: {:?}",
+            app.screen().texts()
+        );
+    }
 }
 
 #[test]
