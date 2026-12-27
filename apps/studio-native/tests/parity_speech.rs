@@ -331,15 +331,28 @@ fn a_done_event_writes_the_summary_and_says_completed_and_mute_silences_the_audi
     );
     app.wait_for("text:Synthesizing segment 1 / 2 · auditioning live…")
         .unwrap();
-    app.wait_for("role:button[Mute Preview]").unwrap();
-    // Mute silences the live audition alone: the synthesis goes on.
-    app.press("role:button[Mute Preview]").unwrap();
-    app.wait_for_gone("role:button[Mute Preview]", WAIT)
-        .unwrap();
-    assert!(
-        tensa_studio_native::store::speech::preview_muted(),
-        "the audition is muted"
-    );
+    // Mute silences the live audition alone: the synthesis goes on. Where
+    // no speaker opens (a runner without a sound card) nothing sounds to
+    // mute: the page says the clip could not be played live instead, and
+    // the stream's end is written either way.
+    app.wait_until("the audition or its refusal", WAIT, |screen| {
+        screen.matches("role:button[Mute Preview]").unwrap_or(false)
+            || shows_containing_screen(screen, "could not be played live")
+    })
+    .unwrap();
+    if app
+        .screen()
+        .matches("role:button[Mute Preview]")
+        .unwrap_or(false)
+    {
+        app.press("role:button[Mute Preview]").unwrap();
+        app.wait_for_gone("role:button[Mute Preview]", WAIT)
+            .unwrap();
+        assert!(
+            tensa_studio_native::store::speech::preview_muted(),
+            "the audition is muted"
+        );
+    }
     app.wait_for("role:button[Stop]").unwrap();
     held.send(
         0,
