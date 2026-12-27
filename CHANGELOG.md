@@ -2,6 +2,65 @@
 
 All notable changes to `tensa` are documented in this file.
 
+## [0.14.0] - 2026-12-26
+
+High-throughput 2D vision & diffusion GPU operator release delivering zero-im2col Metal 4 NAX Implicit-GEMM Conv2d (**3.03× speedup** on Apple M5 Pro with 0 bytes intermediate scratch), native NHWC-BF16 resident vision ops, fused modulation+residual+activation, and per-channel INT8 W8A16 Conv2d (`#212`).
+
+### Added — Zero-Im2Col Metal 4 NAX Conv2d, NHWC-BF16 & W8A16 (`tensa-ops`, `#212`)
+- **Zero-Im2Col Metal 4 NAX Implicit-GEMM 2D Convolution (`conv2d_implicit_nax_bf16`, `_bn32`, `conv2d_implicit_nhwc_nax_bf16`)**:
+  - Streams standard `[Cout, Cin, kh, kw]` BF16 weights directly via `DevBf16Tensor` (`BK=64`, zero `sB` staging, precomputed `s_c/s_kh/s_kw` zero-div indexing), eliminating the 9× global `im2col` write/read traffic and the `nhwc_bf16_to_nchw_f32` transpose pass while fusing `bias`, optional `residual`, and `VisionActivation` directly in FP32 cooperative-tensor registers (`3.49 ms -> 1.15 ms`, **3.03× speedup** on M5 Pro, `cos = 0.999998`).
+  - Automatically active inside `SharedVisionOps::conv2d_nchw_bf16_w` on Apple10+ Metal 4 GPUs; skips `im2col` on `1x1` convolutions across Metal 3 and CUDA via `nchw_f32_to_nhwc_bf16`.
+- **Native NHWC-BF16 Vision Primitives & Deep Elementwise Fusion**:
+  - Added `nchw_f32_to_nhwc_bf16`, `group_norm_nhwc_bf16`, `channel_modulate_residual_nhwc_bf16`, and NCHW `channel_modulate_residual_f32` (collapsing `channel_modulate + add_scaled + activation` into 1 memory pass) across Metal and CUDA.
+- **Per-Channel INT8 W8A16 2D Convolution (`conv2d_nchw_w8a16`, `quantize_conv2d_weights_per_channel_i8`)**:
+  - Added `conv2d_implicit_nax_w8a16` / `_bn32` applying exact FP32 per-channel `w_scale[c_out]` in the register epilogue (**1.61× speedup** vs explicit BF16 `im2col`, 2× smaller weights, `cos >= 0.999`) with portable `dequant_conv_w8_to_bf16` fallback on Metal 3 and CUDA.
+
+### Fixed
+- **Backend Placement & GPU-less CI Hygiene (`#210`, `#212`)**: Honored `Placement` in `Backend` default fill/zero helpers and skipped GPU-only `dflash2` unit tests cleanly when no GPU device is present.
+
+## [0.13.0] - 2026-12-26
+
+Major architectural release inverting `tensa-server` into a zero-model-dependency pure plugin host kernel (publishing `tensa-server` as the 21st public platform crate on crates.io), consolidating all fragmented model families into unified `tensa-*` crates (reducing the workspace from **67 → 42 crates**), and unifying all workspace crates onto `version.workspace = true` (`clade:RFC-157`, `clade:DES-522`), together with CUDA JIT ABI & LogSumExp race fixes (`#206`) and expanded native audio training primitives (`#207`).
+
+### Changed — Pure-Host `tensa-server` Kernel & `tensa-server-builtins`
+- **Zero-Model `tensa-server` (`crates/server`)**:
+  - Removed all `models/*` dependencies from `tensa-server`; `tensa-server` now depends solely on the published core platform crates (`tensa`, `tensa-core`, `tensa-runtime`) and exposes `default = []` + `cuda = ["tensa/cuda"]`.
+  - Added strongly-typed host extension & adapter contracts (`crates/server/src/host/adapter.rs`, `crates/server/src/host/security.rs`): `ModelAdapter`, `CapabilityGroup`, `HostRegistrationContext`, `AdapterRegistration`, `ChatBackend`, `ChatBackendRegistration`, `SpeechBackend`, `RequestGuard`, `MetricsSource`, `HealthContributor`, `ShutdownHook` (LIFO drain + rollback on registration failure), `CheckpointDetector` (pluggable `HfCache` discovery), `HostAuthPolicy`, and `HostRateLimitPolicy`.
+  - Added `tensa-server` to `make publish-crates` and `make check-crate-metadata` (**21 published platform crates**), verified with standalone `cargo package -p tensa-server --locked`.
+- **Workspace-Only Built-In Adapters (`crates/server-builtins`, `publish = false`)**:
+  - Relocated all 11 built-in model adapters, HTTP/SSE/WebSocket routers, offline discovery detectors, `/v1/train/sessions/*` training routes, and model integration tests into `tensa-server-builtins` consumed by `tensa-cli`.
+
+### Changed — Model Family Consolidation & Unified `tensa-*` Naming (67 → 42 Crates)
+- **Consolidated 9 Multi-Crate Model Families into Unified `tensa-*` Crates**:
+  - `tensa-ace-music` (6 → 1), `tensa-ltx` (6 → 1), `tensa-wan` (5 → 1), `tensa-fish-realtime` (4 → 1).
+  - `tensa-cohere-asr` (3 → 1), `tensa-index-tts` (3 → 1, eliminating the reverse `director` dev-dependency), `tensa-unlimited-svg` (3 → 1).
+  - `tensa-voxcpm` (`metal-runtime` + `core` → 1) + isolated `#![allow(unsafe_code)]` macOS AudioToolbox FFI crate `tensa-voxcpm-au-timepitch` (preserving root `#![forbid(unsafe_code)]` on `tensa-voxcpm`).
+  - `tensa-qwen4` (`core` + `tokenizer` + `engine` → 1) + shared `tensa-qwen4-backend` (reused by `tensa-fish-realtime`); workspace-only `qwen4-rs-conformance` & `qwen4-rs-reference` marked `publish = false`.
+- **Unified Remaining Model Crates to `tensa-*` & Workspace Versioning**:
+  - Renamed `gemma4-backbone` → `tensa-gemma4-backbone`, `gemma4-rs` → `tensa-gemma4`, `strands-decider` → `tensa-strands-decider`, `embedding-gemma2` → `tensa-embedding-gemma2`, and `flux-schnell-core` → `tensa-flux-schnell`.
+  - Unified all 42 workspace member crates onto `version.workspace = true`, marked internal crates (`tensa-cli`, `tensa-conformance`, `tensa-server-builtins`, `qwen4-rs-conformance`, `qwen4-rs-reference`) with `publish = false`, and synchronized `deny.toml`, `Makefile`, CI workflows, and `docs/guides/architecture.md`.
+
+### Added — Native Audio Training Primitives & Zero-Sync GPU Ops (`#207`)
+- **`tensa-audio-train`**: Added `Vocos24k` vocoder, optimal-transport CFM (`cfm.rs`), and `WeSpeaker` speaker encoder modules (now depending on `tensa-nn`, `tensa-autograd`, `tensa-tensor`, and `tensa-ops`).
+- **`tensa-tensor`, `tensa-data`, `tensa-ops`**: Added zero-sync GPU `cat`/`pad`, expanded Lance column decoding, and fixed CUDA audio kernel ABI.
+
+### Fixed — JIT Fused Kernels (`#206`)
+- **CUDA launch ABI**: JIT-fused CUDA kernels declared one leading `uint3` parameter while the runtime passes two, so every buffer and uniform was read from the wrong slot. The emitter and the runtime now share one definition (`tensa_core::CUDA_LAUNCH_PARAMS` / `cuda_launch_args`).
+- **`INFINITY` under NVRTC**: fused `Max` and `LogSumExp` reductions used `INFINITY`, which NVRTC does not define; the generated source now defines it.
+- **`LogSumExp` shared-memory race**: fused CUDA and Metal `LogSumExp` kernels reused `sg_buf[0]` to broadcast `row_max` before pass 2 overwrote `sg_buf[sg]` without an intervening barrier; `row_max` now uses its own shared/threadgroup scalar.
+
+## [0.12.1] - 2026-12-26
+
+Patch release shrinking embedded Metal `.metallib` payloads by up to **87%** (**4.00 MiB → 519 KiB**) for Apple Silicon macOS 14+ / iOS 17+ FP16 inference consumers (`clade:DES-509`).
+
+### Added — `ShaderTiers::Metal3Only`, Preprocessor Defines & Precision-Trimmed `tensa-ops`
+- **`tensa-metal-build`**:
+  - Added `ShaderTiers::Metal3Only` compiling a single portable Metal 3.1/3.2 `.metallib` (`macOS 14.0+` / `iOS 17.0+`) without duplicating legacy Metal 2.4 or Metal 4.0/4.1 payloads.
+  - Added `MetalBuildConfig::define(...)` (`pub defines: Vec<String>`) forwarding `-D<macro>` flags to `xcrun metal`.
+- **`tensa-ops`**:
+  - Added opt-in `metal3-only` Cargo feature (excluded from `default` so full Metal 2.4/3.1/4.0/4.1 NAX training & server builds remain unchanged).
+  - Gated FP16 (`half`) vs BF16 (`bfloat`) kernel instantiations in `infer_quant_common.metal`, `infer_attn_lora.metal`, and `audio_infer.metal` behind `TENSA_SELECT_DTYPES` / `TENSA_ENABLE_F16` / `TENSA_ENABLE_BF16`, cutting FP16-only single-tier `.metallib` size from **1,026 KiB → 519 KiB** and 4-tier total from **4,101 KiB → 519 KiB**.
+
 ## [0.12.0] - 2026-12-26
 
 Feature release adding two standalone, backend-generic (`Metal 2/3/4 + iOS Metal 3.1 + CUDA`), `#![forbid(unsafe_code)]`, zero-`tensa-cpu` / zero-`libc++` inference model crates (`tensa-qwen3` and `tensa-qwen3-asr`, `clade:DES-509`).

@@ -46,6 +46,7 @@ jobs:
             rust:
               - 'Cargo.toml'
               - 'Cargo.lock'
+              - 'Makefile'
               - 'rust-toolchain.toml'
               - 'deny.toml'
               - 'crates/**'
@@ -96,6 +97,8 @@ jobs:
         run: cargo +nightly fmt --all -- --check
       - name: Check dependencies (advisories, licenses, bans, sources)
         run: cargo deny check
+      - name: Check crates.io metadata and publish order
+        run: make check-crate-metadata
       - name: Enforce module size & boundary gates (clade:DES-504)
         run: make check-boundaries-static
 
@@ -147,12 +150,9 @@ jobs:
           -p tensa
           -p tensa-runtime
           -p tensa-server
+          -p tensa-server-builtins
           -p tensa-cli
-          -p wan-core
-          -p wan-dit
-          -p wan-umt5
-          -p wan-vae
-          -p wan-pipeline
+          -p tensa-wan
           --features cuda
           --all-targets
           -- -D warnings
@@ -175,19 +175,20 @@ jobs:
           -p tensa-runtime
           -p tensa-lm-train
           -p tensa-server
+          -p tensa-server-builtins
           -p tensa-cli
-          -p qwen4-rs-core
+          -p tensa-qwen4
           -p qwen4-rs-reference
-          -p qwen4-rs-tokenizer
-          && cargo nextest run --features cuda -p qwen4-rs-backend --lib
+          && cargo nextest run --features cuda -p tensa-qwen4-backend --lib
       - name: Execute doc tests
         run: >-
           cargo test
           --features cuda
           -p tensa-core
           -p tensa-runtime
-          -p qwen4-rs-core
-          -p qwen4-rs-backend
+          -p tensa-server
+          -p tensa-qwen4
+          -p tensa-qwen4-backend
           -p qwen4-rs-reference
           --doc
 
