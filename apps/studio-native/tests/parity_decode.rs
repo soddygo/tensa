@@ -10,7 +10,9 @@
 
 mod common;
 
-use std::{path::PathBuf, process::Command};
+use std::path::PathBuf;
+#[cfg(target_os = "macos")]
+use std::process::Command;
 
 use base64::Engine;
 use common::{WAIT, last_request_body_to, start_with, wait_for_request};

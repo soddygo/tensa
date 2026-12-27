@@ -342,30 +342,6 @@ pub(crate) mod tests {
         (cursor.into_inner(), samples)
     }
 
-    /// The loudest frequency of `samples` at `rate`, by a coarse DFT.
-    #[allow(clippy::cast_precision_loss)] // a spectrum over a test's samples
-    fn dominant_hz(samples: &[f32], rate: u32) -> f64 {
-        let n = samples.len();
-        let mut best = (0.0_f64, 0.0_f64);
-        for bin in 1..n / 2 {
-            let hz = bin as f64 * f64::from(rate) / n as f64;
-            if hz < 50.0 || hz > 2_000.0 {
-                continue;
-            }
-            let (mut re, mut im) = (0.0_f64, 0.0_f64);
-            for (i, sample) in samples.iter().enumerate() {
-                let angle = std::f64::consts::TAU * bin as f64 * i as f64 / n as f64;
-                re += f64::from(*sample) * angle.cos();
-                im -= f64::from(*sample) * angle.sin();
-            }
-            let power = re * re + im * im;
-            if power > best.1 {
-                best = (hz, power);
-            }
-        }
-        best.0
-    }
-
     /// Reads `wav` as 16-bit samples with hound.
     #[allow(clippy::cast_lossless, reason = "a test reads hound's u32 rate")]
     fn read_samples(wav: &[u8]) -> (hound::WavSpec, Vec<i16>) {
@@ -481,159 +457,189 @@ pub(crate) mod tests {
         status.success().then_some(())
     }
 
+    /// An AAC file in an MP4 container as macOS's `afconvert` writes one,
+    /// and what the decoder makes of it: only where `afconvert` is.
     #[cfg(target_os = "macos")]
-    #[test]
-    fn test_should_decode_an_aac_m4a_as_the_web_browser_does() {
-        let dir = std::env::temp_dir().join(format!("tensa-decode-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let input = dir.join("tone.wav");
-        let output = dir.join("tone.m4a");
-        let (wav, _) = tone(0.5, 440.0, 48_000);
-        std::fs::write(&input, &wav).unwrap();
-        if afconvert_to_m4a(&input, &output).is_none() {
-            eprintln!("skipping: afconvert is absent or failed");
-            return;
-        }
-        let m4a = std::fs::read(&output).unwrap();
-        let decoded = to_wav(&m4a, Some("m4a")).unwrap();
-        assert_eq!(decoded.sample_rate, 48_000);
-        // afconvert declares no edit list, so the AAC encoder's priming and
-        // padding (2112 + 512 frames at 48 kHz: 55 ms) stay in the clip, as
-        // they do for any reader of this file. A file with an edit list is
-        // trimmed to what it says.
-        assert!(
-            decoded.duration.abs_diff(Duration::from_millis(500)) <= Duration::from_millis(100),
-            "{:?}",
-            decoded.duration
-        );
-        let (_, samples) = read_samples(&decoded.wav);
-        #[allow(clippy::cast_precision_loss)] // samples as -1..1 floats
-        let floats: Vec<f32> = samples
-            .iter()
-            .map(|sample| f32::from(*sample) / 32_768.0)
-            .collect();
-        let dominant = dominant_hz(&floats, decoded.sample_rate);
-        assert!((dominant - 440.0).abs() < 20.0, "{dominant} Hz");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+    mod m4a {
+        use super::*;
 
-    /// A big-endian `u32`.
-    fn be(value: u32) -> [u8; 4] {
-        value.to_be_bytes()
-    }
-
-    /// An atom of `kind` wrapping `body`.
-    fn atom(kind: &[u8], body: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(8 + body.len());
-        out.extend_from_slice(&be(u32::try_from(8 + body.len()).unwrap()));
-        out.extend_from_slice(kind);
-        out.extend_from_slice(body);
-        out
-    }
-
-    /// The atoms of a container: each one's type and body, whole.
-    fn atoms(bytes: &[u8]) -> Vec<(&[u8], &[u8])> {
-        let mut rest = bytes;
-        let mut out = Vec::new();
-        while rest.len() >= 8 {
-            let size = u32::from_be_bytes(rest[0..4].try_into().unwrap()) as usize;
-            out.push((&rest[4..8], &rest[8..size]));
-            rest = &rest[size..];
-        }
-        out
-    }
-
-    /// The containers a chunk offset table may sit under.
-    const CONTAINERS: [&[u8]; 5] = [b"moov", b"trak", b"mdia", b"minf", b"stbl"];
-
-    /// The body of the atom `kind` with `added` added to every 32-bit chunk
-    /// offset under it, as the data moves when the file grows before it.
-    fn chunks_moved(kind: &[u8], body: &[u8], added: u32) -> Vec<u8> {
-        if *kind == *b"stco" {
-            let mut out = body.to_vec();
-            let count = u32::from_be_bytes(out[4..8].try_into().unwrap());
-            for i in 0..count as usize {
-                let at = 8 + i * 4;
-                let offset = u32::from_be_bytes(out[at..at + 4].try_into().unwrap());
-                out[at..at + 4].copy_from_slice(&(offset + added).to_be_bytes());
-            }
-            return out;
-        }
-        if !CONTAINERS.contains(&kind) {
-            return body.to_vec();
-        }
-        let mut out = Vec::new();
-        for (kind, body) in atoms(body) {
-            out.extend_from_slice(&atom(kind, &chunks_moved(kind, body, added)));
-        }
-        out
-    }
-
-    /// `m4a` with its first track given an edit list of one entry: the
-    /// media starts `media_time` frames in and runs `segment_duration`
-    /// frames, as an encoder that records its priming writes. The containers
-    /// grow and the data's chunk offsets move with them (the `moov` comes
-    /// before the `mdat` in afconvert's file).
-    fn with_edit_list(m4a: &[u8], media_time: u32, segment_duration: u32) -> Vec<u8> {
-        let mut elst = Vec::new();
-        elst.extend_from_slice(&[0; 4]);
-        elst.extend_from_slice(&be(1));
-        elst.extend_from_slice(&be(segment_duration));
-        elst.extend_from_slice(&be(media_time));
-        elst.extend_from_slice(&be(0x0001_0000));
-        let edts = atom(b"edts", &atom(b"elst", &elst));
-        let added = u32::try_from(edts.len()).unwrap();
-
-        let mut out = Vec::with_capacity(m4a.len() + edts.len());
-        let mut placed = false;
-        for (kind, body) in atoms(m4a) {
-            if *kind == *b"moov" {
-                let mut moov = Vec::new();
-                for (kind, body) in atoms(body) {
-                    let placed_here = *kind == *b"trak" && !placed;
-                    if placed_here {
-                        placed = true;
-                        let mut trak = chunks_moved(kind, body, added);
-                        // The edit list follows the media, as the file format
-                        // orders it.
-                        trak.extend_from_slice(&edts);
-                        moov.extend_from_slice(&atom(kind, &trak));
-                    } else {
-                        moov.extend_from_slice(&atom(kind, body));
-                    }
+        /// The loudest frequency of `samples` at `rate`, by a coarse DFT.
+        #[allow(clippy::cast_precision_loss)] // a spectrum over a test's samples
+        fn dominant_hz(samples: &[f32], rate: u32) -> f64 {
+            let n = samples.len();
+            let mut best = (0.0_f64, 0.0_f64);
+            for bin in 1..n / 2 {
+                let hz = bin as f64 * f64::from(rate) / n as f64;
+                if hz < 50.0 || hz > 2_000.0 {
+                    continue;
                 }
-                out.extend_from_slice(&atom(b"moov", &moov));
-            } else {
-                out.extend_from_slice(&atom(kind, body));
+                let (mut re, mut im) = (0.0_f64, 0.0_f64);
+                for (i, sample) in samples.iter().enumerate() {
+                    let angle = std::f64::consts::TAU * bin as f64 * i as f64 / n as f64;
+                    re += f64::from(*sample) * angle.cos();
+                    im -= f64::from(*sample) * angle.sin();
+                }
+                let power = re * re + im * im;
+                if power > best.1 {
+                    best = (hz, power);
+                }
             }
+            best.0
         }
-        out
-    }
 
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn test_should_trim_an_m4a_to_its_edit_list() {
-        let dir = std::env::temp_dir().join(format!("tensa-decode-elst-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let input = dir.join("tone.wav");
-        let output = dir.join("tone.m4a");
-        let (wav, _) = tone(0.5, 440.0, 48_000);
-        std::fs::write(&input, &wav).unwrap();
-        if afconvert_to_m4a(&input, &output).is_none() {
-            eprintln!("skipping: afconvert is absent or failed");
-            return;
+        /// A big-endian `u32`.
+        fn be(value: u32) -> [u8; 4] {
+            value.to_be_bytes()
         }
-        let m4a = std::fs::read(&output).unwrap();
-        // afconvert's file: 26624 frames of media, 24000 of tone after 2112
-        // of priming. The same file, with that said in an edit list.
-        let edited = with_edit_list(&m4a, 2_112, 24_000);
-        let decoded = to_wav(&edited, Some("m4a")).unwrap();
-        assert_eq!(decoded.sample_rate, 48_000);
-        assert_eq!(decoded.duration, Duration::from_millis(500));
-        let (spec, samples) = read_samples(&decoded.wav);
-        assert_eq!(spec.sample_rate, 48_000);
-        assert_eq!(samples.len(), 24_000);
-        let _ = std::fs::remove_dir_all(&dir);
+
+        /// An atom of `kind` wrapping `body`.
+        fn atom(kind: &[u8], body: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + body.len());
+            out.extend_from_slice(&be(u32::try_from(8 + body.len()).unwrap()));
+            out.extend_from_slice(kind);
+            out.extend_from_slice(body);
+            out
+        }
+
+        /// The atoms of a container: each one's type and body, whole.
+        fn atoms(bytes: &[u8]) -> Vec<(&[u8], &[u8])> {
+            let mut rest = bytes;
+            let mut out = Vec::new();
+            while rest.len() >= 8 {
+                let size = u32::from_be_bytes(rest[0..4].try_into().unwrap()) as usize;
+                out.push((&rest[4..8], &rest[8..size]));
+                rest = &rest[size..];
+            }
+            out
+        }
+
+        /// The containers a chunk offset table may sit under.
+        const CONTAINERS: [&[u8]; 5] = [b"moov", b"trak", b"mdia", b"minf", b"stbl"];
+
+        /// The body of the atom `kind` with `added` added to every 32-bit chunk
+        /// offset under it, as the data moves when the file grows before it.
+        fn chunks_moved(kind: &[u8], body: &[u8], added: u32) -> Vec<u8> {
+            if *kind == *b"stco" {
+                let mut out = body.to_vec();
+                let count = u32::from_be_bytes(out[4..8].try_into().unwrap());
+                for i in 0..count as usize {
+                    let at = 8 + i * 4;
+                    let offset = u32::from_be_bytes(out[at..at + 4].try_into().unwrap());
+                    out[at..at + 4].copy_from_slice(&(offset + added).to_be_bytes());
+                }
+                return out;
+            }
+            if !CONTAINERS.contains(&kind) {
+                return body.to_vec();
+            }
+            let mut out = Vec::new();
+            for (kind, body) in atoms(body) {
+                out.extend_from_slice(&atom(kind, &chunks_moved(kind, body, added)));
+            }
+            out
+        }
+
+        /// `m4a` with its first track given an edit list of one entry: the
+        /// media starts `media_time` frames in and runs `segment_duration`
+        /// frames, as an encoder that records its priming writes. The containers
+        /// grow and the data's chunk offsets move with them (the `moov` comes
+        /// before the `mdat` in afconvert's file).
+        fn with_edit_list(m4a: &[u8], media_time: u32, segment_duration: u32) -> Vec<u8> {
+            let mut elst = Vec::new();
+            elst.extend_from_slice(&[0; 4]);
+            elst.extend_from_slice(&be(1));
+            elst.extend_from_slice(&be(segment_duration));
+            elst.extend_from_slice(&be(media_time));
+            elst.extend_from_slice(&be(0x0001_0000));
+            let edts = atom(b"edts", &atom(b"elst", &elst));
+            let added = u32::try_from(edts.len()).unwrap();
+
+            let mut out = Vec::with_capacity(m4a.len() + edts.len());
+            let mut placed = false;
+            for (kind, body) in atoms(m4a) {
+                if *kind == *b"moov" {
+                    let mut moov = Vec::new();
+                    for (kind, body) in atoms(body) {
+                        let placed_here = *kind == *b"trak" && !placed;
+                        if placed_here {
+                            placed = true;
+                            let mut trak = chunks_moved(kind, body, added);
+                            // The edit list follows the media, as the file format
+                            // orders it.
+                            trak.extend_from_slice(&edts);
+                            moov.extend_from_slice(&atom(kind, &trak));
+                        } else {
+                            moov.extend_from_slice(&atom(kind, body));
+                        }
+                    }
+                    out.extend_from_slice(&atom(b"moov", &moov));
+                } else {
+                    out.extend_from_slice(&atom(kind, body));
+                }
+            }
+            out
+        }
+
+        #[test]
+        fn test_should_decode_an_aac_m4a_as_the_web_browser_does() {
+            let dir = std::env::temp_dir().join(format!("tensa-decode-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let input = dir.join("tone.wav");
+            let output = dir.join("tone.m4a");
+            let (wav, _) = tone(0.5, 440.0, 48_000);
+            std::fs::write(&input, &wav).unwrap();
+            if afconvert_to_m4a(&input, &output).is_none() {
+                eprintln!("skipping: afconvert is absent or failed");
+                return;
+            }
+            let m4a = std::fs::read(&output).unwrap();
+            let decoded = to_wav(&m4a, Some("m4a")).unwrap();
+            assert_eq!(decoded.sample_rate, 48_000);
+            // afconvert declares no edit list, so the AAC encoder's priming and
+            // padding (2112 + 512 frames at 48 kHz: 55 ms) stay in the clip, as
+            // they do for any reader of this file. A file with an edit list is
+            // trimmed to what it says.
+            assert!(
+                decoded.duration.abs_diff(Duration::from_millis(500)) <= Duration::from_millis(100),
+                "{:?}",
+                decoded.duration
+            );
+            let (_, samples) = read_samples(&decoded.wav);
+            #[allow(clippy::cast_precision_loss)] // samples as -1..1 floats
+            let floats: Vec<f32> = samples
+                .iter()
+                .map(|sample| f32::from(*sample) / 32_768.0)
+                .collect();
+            let dominant = dominant_hz(&floats, decoded.sample_rate);
+            assert!((dominant - 440.0).abs() < 20.0, "{dominant} Hz");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn test_should_trim_an_m4a_to_its_edit_list() {
+            let dir =
+                std::env::temp_dir().join(format!("tensa-decode-elst-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let input = dir.join("tone.wav");
+            let output = dir.join("tone.m4a");
+            let (wav, _) = tone(0.5, 440.0, 48_000);
+            std::fs::write(&input, &wav).unwrap();
+            if afconvert_to_m4a(&input, &output).is_none() {
+                eprintln!("skipping: afconvert is absent or failed");
+                return;
+            }
+            let m4a = std::fs::read(&output).unwrap();
+            // afconvert's file: 26624 frames of media, 24000 of tone after 2112
+            // of priming. The same file, with that said in an edit list.
+            let edited = with_edit_list(&m4a, 2_112, 24_000);
+            let decoded = to_wav(&edited, Some("m4a")).unwrap();
+            assert_eq!(decoded.sample_rate, 48_000);
+            assert_eq!(decoded.duration, Duration::from_millis(500));
+            let (spec, samples) = read_samples(&decoded.wav);
+            assert_eq!(spec.sample_rate, 48_000);
+            assert_eq!(samples.len(), 24_000);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

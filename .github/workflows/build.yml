@@ -238,8 +238,9 @@ jobs:
         run: cargo test --doc
 
   # The same gates on Linux: NSH's Linux backend (GTK 4) and cpal's (ALSA)
-  # link there, and the tests run headless as on macOS. Not yet seen green on
-  # a runner, so it fails softly until its first run is read.
+  # link there, and the tests run headless as on macOS. Not yet seen green
+  # on a runner (its first run stopped at the linter), so it fails softly
+  # until its first green run.
   studio-native-linux:
     needs: changes
     if: needs.changes.outputs.studio_native == 'true'
