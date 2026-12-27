@@ -1,6 +1,7 @@
 //! The Speech page: the voice, its speed, pitch and tone on the left; the
 //! text, the clip made and the clips kept on the right, as the web Studio
-//! lays it out; the voice cloning and the recording studio a tab away.
+//! lays it out; the voice cloning and the recording studio a tab away; the
+//! `F5-TTS` workbench its own view ([`super::f5tts`]).
 
 use std::rc::Rc;
 
@@ -32,11 +33,18 @@ use crate::{
 /// The page: the voice studio, or the recording studio that trains a voice.
 pub fn speech_page() -> impl IntoElement {
     speech::load();
+    crate::store::f5tts::load();
     // `IndexTTS` speaks in the first registered voice until another is chosen.
     effect(move || {
         speech::speech().with(|state| state.engine);
         speech::voices().with(|voices| voices.indextts_voices.len());
         speech::set_default_index_voice();
+    });
+    // `F5-TTS` in the first listed profile until another is chosen, and never
+    // in one the server no longer lists.
+    effect(move || {
+        speech::voices().with(|voices| voices.f5tts_voices.clone());
+        crate::store::f5tts::follow_voices();
     });
     let stage = speech::stage();
     let voxcpm = move || speech::speech().with(|state| state.engine) == TtsEngine::VoxCpm;
@@ -156,7 +164,11 @@ fn error_bar() -> impl IntoElement {
 
 /// What the open stage last failed at: the recording studio keeps its own,
 /// the speech workbench its own; the web has one for the whole page.
+/// `F5-TTS`'s workbench says its own within it.
 fn page_error() -> Option<String> {
+    if speech::speech().with(|state| state.engine) == TtsEngine::F5Tts {
+        return None;
+    }
     if speech::stage().get_untracked() == Stage::Record {
         crate::store::recording::recording().with(|state| state.error.clone())
     } else {
@@ -164,8 +176,8 @@ fn page_error() -> Option<String> {
     }
 }
 
-/// The Text to Speech view: `VoxCPM`'s (the voice column, then the text) or
-/// `IndexTTS`'s, the web Studio's own layout for it.
+/// The Text to Speech view: `VoxCPM`'s (the voice column, then the text),
+/// `IndexTTS`'s, or `F5-TTS`'s, the web Studio's own layout for each.
 fn speak_view(stage: Signal<Stage>) -> impl IntoElement {
     // Only the engine decides the layout: a view rebuilt on every keystroke
     // would take the keyboard from the text box.
@@ -173,6 +185,8 @@ fn speak_view(stage: Signal<Stage>) -> impl IntoElement {
     dynamic(move || {
         if engine.get() == TtsEngine::IndexTts {
             indextts_view().into_element()
+        } else if engine.get() == TtsEngine::F5Tts {
+            crate::pages::f5tts::workbench().into_element()
         } else {
             view()
                 .flex_1()
@@ -913,17 +927,9 @@ fn header() -> impl IntoElement {
                         ))
                         .child(
                             text(move || {
-                                SharedString::from(
-                                    if speech::speech().with(|state| state.engine)
-                                        == TtsEngine::IndexTts
-                                    {
-                                        "IndexTTS-2.5 · Director scripts [[emo=...]], DeepSeek \
-                                         pacing & live streaming audition"
-                                    } else {
-                                        "VoxCPM2 · 48 kHz streaming TTS, 3-step voice cloning & \
-                                         LoRA recording studio"
-                                    },
-                                )
+                                SharedString::from(engine_subtitle(
+                                    speech::speech().with(|state| state.engine),
+                                ))
                             })
                             .text_size(px(11.0))
                             .text_color(palette::text_muted()),
@@ -933,8 +939,25 @@ fn header() -> impl IntoElement {
         .child(engine_switch())
 }
 
-/// `VoxCPM2` or `IndexTTS-2.5`, as the web Studio's segmented switch: the
-/// chosen engine on a white segment of the tan track.
+/// What the head says under its title of the engine shown, as the web's
+/// one line does.
+fn engine_subtitle(engine: TtsEngine) -> &'static str {
+    match engine {
+        TtsEngine::IndexTts => {
+            "IndexTTS-2.5 · Director scripts [[emo=...]], DeepSeek pacing & live streaming audition"
+        }
+        TtsEngine::F5Tts => {
+            "F5-TTS v1 · Pure-Rust BF16 NAX faster-than-real-time bilingual TTS & hot-swappable \
+             LoRA voices"
+        }
+        TtsEngine::VoxCpm => {
+            "VoxCPM2 · 48 kHz streaming TTS, 3-step voice cloning & LoRA recording studio"
+        }
+    }
+}
+
+/// `VoxCPM2`, `IndexTTS-2.5` or `F5-TTS`, as the web Studio's segmented
+/// switch: the chosen engine on a white segment of the tan track.
 fn engine_switch() -> impl IntoElement {
     view()
         .flex_row()
@@ -964,6 +987,7 @@ fn engine_switch() -> impl IntoElement {
                         .name(match engine {
                             TtsEngine::VoxCpm => IconName::AudioLines,
                             TtsEngine::IndexTts => IconName::Sparkles,
+                            TtsEngine::F5Tts => IconName::Cpu,
                         })
                         .size(14.0)
                         .tint(move || {
@@ -2124,25 +2148,27 @@ fn output_audio(with_cli: bool) -> impl IntoElement {
                     played,
                     // The clip's own length, before the player has loaded it.
                     move || clip().and_then(|clip| clip.duration_ms).map(length_ms),
-                    // The web's download: `WAV` under `VoxCPM`, `Download WAV` under
-                    // `IndexTTS`.
-                    if with_cli { "WAV" } else { "Download WAV" },
+                    // The web's download: `WAV` under `VoxCPM`, `Download WAV`
+                    // under `IndexTTS`; and its Clone This Voice under `VoxCPM`.
+                    Some(save_buttons(with_cli, has_clip)),
                 )),
         )
         .child(when(move || with_cli, cli_box))
 }
 
 /// A count of milliseconds as the player measures it.
-fn length_ms(ms: u64) -> f64 {
+pub(crate) fn length_ms(ms: u64) -> f64 {
     f64::from(u32::try_from(ms).unwrap_or(u32::MAX))
 }
 
-/// The row under the waveform: play or pause, restart, the time, the save.
-fn output_controls(
+/// The row under a waveform, as the web Studio's player draws it: play or
+/// pause, restart, the time, then the page's own `trailing` buttons at the
+/// right end.
+pub(crate) fn output_controls(
     has_clip: impl Fn() -> bool + Copy + 'static,
     clip: impl Fn() -> Clip + Copy + 'static,
     clip_duration: impl Fn() -> Option<f64> + Copy + 'static,
-    download: &'static str,
+    trailing: Option<AnyElement>,
 ) -> impl IntoElement {
     let playing = move || {
         let id = clip().id().to_owned();
@@ -2201,8 +2227,16 @@ fn output_controls(
             palette::text_muted,
         ))
         .child(view().flex_1())
-        // The web's Clone This Voice: the clip made last becomes the
-        // reference of a new one.
+        .children(trailing)
+}
+
+/// What follows the time in the player's row: `VoxCPM`'s Clone This Voice
+/// while the clip made last can be cloned, and the WAV's download.
+fn save_buttons(with_cli: bool, has_clip: impl Fn() -> bool + Copy + 'static) -> AnyElement {
+    view()
+        .flex_row()
+        .items_center()
+        .gap_2()
         .child(when(speech::can_clone_latest, move || {
             web::shaped_button(
                 web::Shape::CompactText,
@@ -2215,12 +2249,13 @@ fn output_controls(
         }))
         .child(when(has_clip, move || {
             web::border_button(
-                download,
+                if with_cli { "WAV" } else { "Download WAV" },
                 Some(IconName::Download),
                 speech::save_latest,
                 || false,
             )
         }))
+        .into_element()
 }
 
 /// What the `VoxCPM` clip made last cost, as the web's pills say it: the time

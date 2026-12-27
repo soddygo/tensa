@@ -80,6 +80,14 @@ impl PcmPlayer {
     }
 }
 
+/// Whether this machine has a speaker to play on: a default output is
+/// listed. A live audition sounds only where one is; elsewhere
+/// [`PcmPlayer::start`] says so.
+#[must_use]
+pub fn has_speaker() -> bool {
+    cpal::default_host().default_output_device().is_some()
+}
+
 /// The speaker thread: opens the output, plays what comes, and leaves when
 /// the sender is dropped and the queue has drained.
 fn run(rx: &mpsc::Receiver<Command>, source_rate: u32, ready: &mpsc::Sender<Result<(), String>>) {

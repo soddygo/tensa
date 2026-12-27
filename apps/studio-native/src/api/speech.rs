@@ -1,5 +1,5 @@
-//! Speech and hearing: `/v1/audio/speech` (`VoxCPM` and `IndexTTS`) and
-//! `/v1/audio/transcriptions` with `/v1/audio/transcribe/dual` (Cohere
+//! Speech and hearing: `/v1/audio/speech` (`VoxCPM`, `IndexTTS` and `F5-TTS`)
+//! and `/v1/audio/transcriptions` with `/v1/audio/transcribe/dual` (Cohere
 //! Transcribe), plus the history of what they made.
 
 use std::{future::Future, pin::Pin};
@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     client::{self, ApiError, ApiResult},
+    dto::ModelDescriptor,
     encode_path,
+    f5tts::F5Voice,
     multipart::{Multipart, audio_content_type},
     sse::StreamRequest,
 };
@@ -25,36 +27,54 @@ pub enum TtsEngine {
     VoxCpm,
     /// `IndexTTS` 2.5: expressive, a voice from a reference clip.
     IndexTts,
+    /// `F5-TTS` v1: a voice from a saved profile's reference clip and its
+    /// optional `LoRA` adapter, or from a one-shot reference.
+    F5Tts,
 }
 
 impl TtsEngine {
     /// Every engine, as the settings list them.
-    pub const ALL: [TtsEngine; 2] = [TtsEngine::VoxCpm, TtsEngine::IndexTts];
+    pub const ALL: [TtsEngine; 3] = [TtsEngine::VoxCpm, TtsEngine::IndexTts, TtsEngine::F5Tts];
 
     /// The id of the model the server lists for this engine, `None` while
     /// it lists none (the page then shows no id, as the web's switch does).
+    /// As the web Studio tells them apart: by the family first, then by the
+    /// id's own words — and `VoxCPM` is whatever says it is neither of the
+    /// other two.
     #[must_use]
     pub fn listed_id(self) -> Option<String> {
-        let wants_index = self == TtsEngine::IndexTts;
         crate::store::runtime().with(|runtime| {
             runtime
                 .models
                 .iter()
-                .find(|model| {
+                .filter(|model| {
                     model
                         .descriptor
                         .capabilities
                         .iter()
                         .any(|capability| capability == "tts")
-                        && model
-                            .descriptor
-                            .id
-                            .to_ascii_lowercase()
-                            .contains("indextts")
-                            == wants_index
                 })
+                .find(|model| self.lists(&model.descriptor))
                 .map(|model| model.descriptor.id.clone())
         })
+    }
+
+    /// Whether the model is this engine's, as the web Studio's workbenches
+    /// each ask of the models listed.
+    fn lists(self, descriptor: &ModelDescriptor) -> bool {
+        let family = descriptor.family.to_ascii_lowercase();
+        let id = descriptor.id.to_ascii_lowercase();
+        let index = family == "index-tts" || id.contains("indextts");
+        let f5 = family == "f5-tts" || id.contains("f5-tts") || id.contains("f5tts");
+        match self {
+            TtsEngine::IndexTts => index,
+            TtsEngine::F5Tts => f5,
+            TtsEngine::VoxCpm => match family.as_str() {
+                "voxcpm" => true,
+                "index-tts" | "f5-tts" => false,
+                _ => !index && !f5,
+            },
+        }
     }
 
     /// Where the engine's own draft sits among them: its place in
@@ -64,6 +84,7 @@ impl TtsEngine {
         match self {
             TtsEngine::VoxCpm => 0,
             TtsEngine::IndexTts => 1,
+            TtsEngine::F5Tts => 2,
         }
     }
 
@@ -81,6 +102,7 @@ impl TtsEngine {
         match self {
             TtsEngine::VoxCpm => "voxcpm2-8bit",
             TtsEngine::IndexTts => "indextts-2.5",
+            TtsEngine::F5Tts => "f5-tts",
         }
     }
 
@@ -90,6 +112,7 @@ impl TtsEngine {
         match self {
             TtsEngine::VoxCpm => "VoxCPM2",
             TtsEngine::IndexTts => "IndexTTS-2.5",
+            TtsEngine::F5Tts => "F5-TTS",
         }
     }
 }
@@ -183,7 +206,8 @@ pub struct SpeechRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seed: Option<u64>,
     /// Whether the answer streams its PCM as it is made (the web Studio's
-    /// `stream`): `VoxCPM`'s workbench sends it, and no other does.
+    /// `stream`): `VoxCPM`'s and `F5-TTS`'s workbenches send it, and no
+    /// other does.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stream: Option<bool>,
     /// What the answer holds (`wav`, or `pcm` when streaming), sent with
@@ -195,6 +219,25 @@ pub struct SpeechRequest {
     /// default, whichever engine is asked.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub save_artifact: Option<bool>,
+    /// What the reference clip says, word for word, for `F5-TTS`'s one-shot
+    /// reference (the server reads `prompt_text` as it too).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ref_text: Option<String>,
+    /// The sway sampling coefficient of `F5-TTS` (the server's `-1.0`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sway: Option<f32>,
+    /// Whether `F5-TTS` follows its official `EPSS` step schedule (the
+    /// server's `true`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub use_epss: Option<bool>,
+    /// The last of `F5-TTS`'s steps that skip the guidance (the server's
+    /// `0`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cfg_skip_tail: Option<usize>,
+    /// `F5-TTS`'s `TeaCache` threshold, `0.0` to skip nothing (the server's
+    /// own).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tea_cache_thresh: Option<f32>,
 }
 
 /// A built-in `VoxCPM` voice-design preset (`GET /v1/audio/voices`).
@@ -263,8 +306,8 @@ pub struct IndexTtsVoice {
     pub duration_secs: Option<f64>,
 }
 
-/// The voices the server has: built-in presets, saved clones and `IndexTTS`
-/// voices (`GET /v1/audio/voices`).
+/// The voices the server has: built-in presets, saved clones, `IndexTTS`
+/// voices and `F5-TTS` profiles (`GET /v1/audio/voices`).
 #[derive(Debug, Clone, PartialEq, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Voices {
@@ -274,6 +317,9 @@ pub struct Voices {
     pub voices: Vec<SavedVoice>,
     /// The `IndexTTS` voices.
     pub indextts_voices: Vec<IndexTtsVoice>,
+    /// The `F5-TTS` voice profiles (the server names them `f5ttsVoices`; a
+    /// server without the engine says nothing of them).
+    pub f5tts_voices: Vec<F5Voice>,
 }
 
 /// How a transcription writes: every word as said, or without the fillers.
@@ -325,6 +371,12 @@ pub struct Synthesized {
     /// What a `VoxCPM` synthesis cost, from its headers; the default for
     /// another engine.
     pub vox_telemetry: VoxTelemetry,
+    /// The realtime factor as the `x-tensa-rtf` header spells it (`0.184`),
+    /// when it came.
+    pub rtf: Option<String>,
+    /// How many chunks the text was synthesized in (`x-tensa-chunks`), when
+    /// it came.
+    pub chunks: Option<u64>,
 }
 
 /// What a `VoxCPM` synthesis cost, as the server's `x-voxcpm-*` headers say
@@ -602,6 +654,8 @@ pub async fn synthesize(request: &SpeechRequest) -> ApiResult<Synthesized> {
             duration_secs: header("x-voxcpm-duration-secs").map(|secs| format!("{secs}s")),
             peak: decimal("x-voxcpm-peak-memory-mb").map(|mb| format!("{:.2} GB", mb / 1024.0)),
         },
+        rtf: header("x-tensa-rtf").map(str::to_owned),
+        chunks: number("x-tensa-chunks"),
         bytes: response.body,
     })
 }
@@ -795,7 +849,50 @@ mod tests {
         for (place, engine) in TtsEngine::ALL.into_iter().enumerate() {
             assert_eq!(engine.index(), place);
         }
-        assert_eq!(TtsEngine::ALL.len(), 2, "a draft sits per engine");
+        assert_eq!(TtsEngine::ALL.len(), 3, "a draft sits per engine");
+    }
+
+    #[test]
+    fn test_should_tell_the_engines_apart_as_the_web_studio_does() {
+        let model = |id: &str, family: &str| ModelDescriptor {
+            id: id.to_owned(),
+            family: family.to_owned(),
+            capabilities: vec!["tts".to_owned()],
+            estimated_bytes: 1,
+            source_path: None,
+            default_keep_alive_s: None,
+        };
+        let voxcpm = model("voxcpm2-8bit", "voxcpm");
+        let index = model("IndexTTS-2.5", "index-tts");
+        let f5 = model("f5-tts", "f5-tts");
+        // By the family first, then by the id's own words, when the server
+        // gives none of these.
+        let nameless_index = model("my-indextts", "tts");
+        let nameless_f5 = model("my-f5tts", "tts");
+        let nameless_vox = model("voxcpm2-8bit", "tts");
+        for (descriptor, engine) in [
+            (&voxcpm, TtsEngine::VoxCpm),
+            (&index, TtsEngine::IndexTts),
+            (&f5, TtsEngine::F5Tts),
+            (&nameless_index, TtsEngine::IndexTts),
+            (&nameless_f5, TtsEngine::F5Tts),
+            (&nameless_vox, TtsEngine::VoxCpm),
+        ] {
+            assert!(
+                engine.lists(descriptor),
+                "{engine:?} lists {}",
+                descriptor.id
+            );
+        }
+        // `VoxCPM` is whichever is neither of the other two, and no other is `VoxCPM`'s.
+        assert!(!TtsEngine::VoxCpm.lists(&index));
+        assert!(!TtsEngine::VoxCpm.lists(&f5));
+        assert!(!TtsEngine::IndexTts.lists(&voxcpm));
+        assert!(!TtsEngine::IndexTts.lists(&f5));
+        assert!(!TtsEngine::F5Tts.lists(&voxcpm));
+        assert!(!TtsEngine::F5Tts.lists(&index));
+        assert_eq!(TtsEngine::F5Tts.default_id(), "f5-tts");
+        assert_eq!(TtsEngine::F5Tts.label(), "F5-TTS");
     }
 
     #[test]
@@ -843,6 +940,11 @@ mod tests {
             stream: Some(false),
             response_format: Some("wav".to_owned()),
             save_artifact: None,
+            ref_text: None,
+            sway: None,
+            use_epss: None,
+            cfg_skip_tail: None,
+            tea_cache_thresh: None,
         };
         let json = serde_json::to_string(&request).unwrap();
         assert!(json.contains("\"instruct\":\"warm\""));
@@ -858,6 +960,26 @@ mod tests {
         assert!(!json.contains("refAudioBase64"));
         assert!(!json.contains("temperature"));
         assert!(!json.contains("saveArtifact"));
+        assert!(!json.contains("refText"));
+        assert!(!json.contains("sway"));
+        assert!(!json.contains("useEpss"));
+        assert!(!json.contains("cfgSkipTail"));
+        assert!(!json.contains("teaCacheThresh"));
+        // `F5-TTS`'s workbench's own, as it sends them.
+        let f5 = SpeechRequest {
+            ref_text: Some("Hello there.".to_owned()),
+            sway: Some(-1.0),
+            use_epss: Some(true),
+            cfg_skip_tail: Some(0),
+            tea_cache_thresh: Some(0.0),
+            ..request
+        };
+        let json = serde_json::to_string(&f5).unwrap();
+        assert!(json.contains("\"refText\":\"Hello there.\""), "{json}");
+        assert!(json.contains("\"sway\":-1.0"), "{json}");
+        assert!(json.contains("\"useEpss\":true"), "{json}");
+        assert!(json.contains("\"cfgSkipTail\":0"), "{json}");
+        assert!(json.contains("\"teaCacheThresh\":0.0"), "{json}");
     }
 
     #[test]
@@ -879,12 +1001,18 @@ mod tests {
         assert_eq!(dual.alignment_warning.as_deref(), Some("bad"));
         assert_eq!(dual.metrics.and_then(|m| m.total_ms), Some(4.0));
         let voices: Voices = serde_json::from_str(
-            r#"{"presets":[{"id":"p","label":"Preset","instruct":"warm"}],"voices":[{"name":"mine","hasRefAudio":true}],"indexttsVoices":[{"id":"v1","durationSecs":2.0}]}"#,
+            r#"{"presets":[{"id":"p","label":"Preset","instruct":"warm"}],"voices":[{"name":"mine","hasRefAudio":true}],"indexttsVoices":[{"id":"v1","durationSecs":2.0}],"f5ttsVoices":[{"name":"speaker_main","refText":"Hi","hasLora":true,"loraRank":16,"loraAlpha":32.0,"refDurationSecs":7.4,"loraSizeBytes":45,"createdAtUnix":7}]}"#,
         )
         .unwrap();
         assert_eq!(voices.presets.len(), 1);
         assert_eq!(voices.voices[0].name, "mine");
         assert_eq!(voices.indextts_voices[0].id, "v1");
+        assert_eq!(voices.f5tts_voices[0].name, "speaker_main");
+        assert!(voices.f5tts_voices[0].has_lora);
+        // A server without `F5-TTS` says nothing of its profiles.
+        let without: Voices =
+            serde_json::from_str(r#"{"presets":[],"voices":[],"indexttsVoices":[]}"#).unwrap();
+        assert_eq!(without.f5tts_voices.len(), 0);
     }
 
     #[test]
@@ -1377,7 +1505,7 @@ pub async fn chunk_preview(text: &str, chunk_max_units: Option<usize>) -> ApiRes
         .map(|chunks| chunks.chunks)
 }
 
-// --- The voice-recording studio (LoRA dataset) --------------------------------
+// --- The voice-recording studio (`LoRA` dataset) --------------------------------
 
 /// A dataset the recording studio keeps (`GET /v1/audio/datasets`).
 #[derive(Debug, Clone, PartialEq, Deserialize)]

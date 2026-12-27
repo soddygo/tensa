@@ -138,6 +138,9 @@ pub struct SentenceProps {
     /// The tone of its words.
     #[prop(default)]
     pub tone: Prop<Tint>,
+    /// How heavy its words are; `None` is the usual weight.
+    #[prop(default)]
+    pub weight: Prop<Option<FontWeight>>,
 }
 
 /// What a [`Sentence`] reports.
@@ -159,9 +162,11 @@ pub fn Sentence(props: SentenceProps, cx: Scope<SentenceEvent>) -> impl IntoElem
     provide_context(
         TextViewParts::new()
             .part(TextViewPart::Root, move |s| {
+                let weight = props.weight.get();
                 s.text_size(move || px(size()))
                     .line_height(move || px(line_of(size())))
                     .text_color(tone)
+                    .font_weight(weight.unwrap_or(FontWeight::NORMAL))
             })
             .part(TextViewPart::Strong, |s| {
                 s.text_color(move || theme().foreground)
@@ -748,6 +753,12 @@ pub enum Look {
     /// The page's ink under the page's words, inverted (`Compare Base vs
     /// Tuned`, `Merge Offline`).
     InkFill,
+    /// A card's white under a hairline, muted words at the usual weight
+    /// (`Refresh`, `Cancel`, the sample prompts: the `F5-TTS` workbench's).
+    Quiet,
+    /// The brand's fill under white words of medium weight (the `F5-TTS`
+    /// workbench's Add Voice / Import `LoRA`, Save Voice Profile).
+    FillMedium,
 }
 
 impl Look {
@@ -827,6 +838,20 @@ impl Look {
                 FontWeight::SEMIBOLD,
                 palette::ink_pressed(),
             ),
+            Self::Quiet => (
+                palette::card(),
+                Some(palette::border()),
+                palette::text_muted(),
+                FontWeight::NORMAL,
+                palette::track(),
+            ),
+            Self::FillMedium => (
+                palette::accent(),
+                None,
+                palette::on_accent(),
+                FontWeight::MEDIUM,
+                palette::accent_deep(),
+            ),
         }
     }
 }
@@ -877,6 +902,14 @@ pub enum Shape {
     /// `w-full px-4 py-2.5 text-xs rounded-xl gap-2`: the wizard's own
     /// action, 36 tall and the whole width.
     Roomy,
+    /// `gap-1 rounded-lg px-3 py-1 text-xs`: a card head's filled action, 24
+    /// tall, its glyph 14 points (the `F5-TTS` workbench's Add Voice /
+    /// Import `LoRA`).
+    HeadAction,
+    /// `gap-1.5 rounded-lg px-4 py-1.5 text-xs`: a form's action, 30 tall —
+    /// the 28 of its own room, stretched as its footer row does to the
+    /// bordered Cancel beside it (Save Voice Profile).
+    FormAction,
 }
 
 impl Shape {
@@ -890,8 +923,10 @@ impl Shape {
             // the same on a line of one and a half
             Self::CompactTall => 24.5,
             // `text-xs` on its own 16
-            Self::CompactText | Self::CompactTextPanel => 24.0,
+            Self::CompactText | Self::CompactTextPanel | Self::HeadAction => 24.0,
             Self::Card | Self::Panel | Self::InlineAction => 28.0,
+            // ... stretched to the 30 of the bordered button beside it
+            Self::FormAction => 30.0,
             Self::PanelTall
             | Self::Standard
             | Self::PageAction
@@ -922,7 +957,9 @@ impl Shape {
             | Self::PageAction
             | Self::WideAction
             | Self::Danger
-            | Self::Roomy => 12.0,
+            | Self::Roomy
+            | Self::HeadAction
+            | Self::FormAction => 12.0,
             Self::Big => 14.0,
         }
     }
@@ -936,7 +973,9 @@ impl Shape {
             | Self::CompactNarrow
             | Self::CompactText
             | Self::Card
-            | Self::InlineAction => 8.0,
+            | Self::InlineAction
+            | Self::HeadAction
+            | Self::FormAction => 8.0,
             Self::CompactTextPanel
             | Self::Panel
             | Self::PanelTall
@@ -954,7 +993,7 @@ impl Shape {
     fn padding(self, look: Look) -> f32 {
         let filled = matches!(
             look,
-            Look::Fill | Look::DangerFill | Look::OkFill | Look::InkFill
+            Look::Fill | Look::DangerFill | Look::OkFill | Look::InkFill | Look::FillMedium
         );
         match self {
             Self::Snug | Self::CompactNarrow => 8.0,
@@ -964,8 +1003,12 @@ impl Shape {
             | Self::CompactText
             | Self::CompactTextPanel
             | Self::Card => 10.0,
-            Self::InlineAction | Self::Danger | Self::Panel | Self::PanelTall => 12.0,
-            Self::Standard | Self::PageAction | Self::Big | Self::Roomy => 16.0,
+            Self::InlineAction
+            | Self::Danger
+            | Self::Panel
+            | Self::PanelTall
+            | Self::HeadAction => 12.0,
+            Self::Standard | Self::PageAction | Self::Big | Self::Roomy | Self::FormAction => 16.0,
             Self::WideAction => 20.0,
         }
     }
@@ -978,10 +1021,14 @@ impl Shape {
             | Self::CompactTall
             | Self::CompactNarrow
             | Self::CompactText
-            | Self::Card => 4.0,
-            Self::Panel | Self::PanelTall | Self::InlineAction | Self::Danger | Self::Standard => {
-                6.0
-            }
+            | Self::Card
+            | Self::HeadAction => 4.0,
+            Self::Panel
+            | Self::PanelTall
+            | Self::InlineAction
+            | Self::Danger
+            | Self::Standard
+            | Self::FormAction => 6.0,
             Self::CompactTextPanel
             | Self::PageAction
             | Self::WideAction
@@ -1003,7 +1050,9 @@ impl Shape {
             | Self::InlineAction
             | Self::Standard
             | Self::Danger
-            | Self::Roomy => 14.0,
+            | Self::Roomy
+            | Self::HeadAction
+            | Self::FormAction => 14.0,
             Self::PageAction | Self::WideAction | Self::Big => 16.0,
         }
     }
@@ -1011,12 +1060,14 @@ impl Shape {
 
 /// One of the web Studio's buttons: `shape`'s measures, drawn in `look`,
 /// its whole width when `wide`, `before` drawn ahead of its glyph and its
-/// words, the glyph in `glyph_tint` when it has a tint of its own.
+/// words, the glyph in `glyph_tint` when it has a tint of its own and
+/// `glyph_size` points across when the call says so over the shape's own.
 #[allow(
     clippy::too_many_arguments,
-    reason = "a button is its shape, its look, its width, what leads its words, its glyph and the \
-              glyph's own tint, the words, their name for assistive technology, when they cannot \
-              be pressed and what a press does; a struct to carry them would say it no shorter"
+    reason = "a button is its shape, its look, its width, what leads its words, its glyph, the \
+              glyph's own tint and size, the words, their name for assistive technology, when \
+              they cannot be pressed and what a press does; a struct to carry them would say it \
+              no shorter"
 )]
 fn shaped<B: IntoElement>(
     shape: Shape,
@@ -1025,6 +1076,7 @@ fn shaped<B: IntoElement>(
     before: Option<B>,
     glyph: impl Fn() -> Option<IconName> + 'static,
     glyph_tint: Option<AdaptiveColor>,
+    glyph_size: Option<f32>,
     turning: impl Fn() -> bool + 'static,
     label: impl IntoReactive<SharedString> + 'static,
     // The name follows the words where they follow the page: a button
@@ -1035,7 +1087,7 @@ fn shaped<B: IntoElement>(
 ) -> impl IntoElement {
     let (fill, border, tone, weight, pressed) = look.colors();
     let line = border.unwrap_or(palette::accent());
-    let size = shape.glyph();
+    let size = glyph_size.unwrap_or(shape.glyph());
     let glyph = Rc::new(glyph);
     let turning = Rc::new(turning);
     let spinner_on = Rc::clone(&turning);
@@ -1123,6 +1175,64 @@ pub fn shaped_button(
     )
 }
 
+/// [`shaped_button`] with its glyph `glyph_size` points across, where the
+/// web's class list gives the shape's room a glyph of another size.
+pub fn shaped_button_sized(
+    shape: Shape,
+    look: Look,
+    label: &'static str,
+    glyph: Option<IconName>,
+    glyph_size: f32,
+    disabled: impl Fn() -> bool + 'static,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    shaped_button_sized_as(
+        shape,
+        look,
+        SharedString::from(label),
+        label,
+        move || glyph,
+        glyph_size,
+        || false,
+        disabled,
+        on_press,
+    )
+}
+
+/// [`shaped_button_sized`] whose words follow the page's state, and whose
+/// glyph turns into the web Studio's loader while `turning` says so.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "as [`shaped_button_as`], with the glyph's own size"
+)]
+pub fn shaped_button_sized_as(
+    shape: Shape,
+    look: Look,
+    label: impl IntoReactive<SharedString> + 'static,
+    accessibility: &'static str,
+    glyph: impl Fn() -> Option<IconName> + 'static,
+    glyph_size: f32,
+    turning: impl Fn() -> bool + 'static,
+    disabled: impl Fn() -> bool + 'static,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    let nothing: Option<View> = None;
+    shaped(
+        shape,
+        look,
+        false,
+        nothing,
+        glyph,
+        None,
+        Some(glyph_size),
+        turning,
+        label,
+        accessibility,
+        disabled,
+        on_press,
+    )
+}
+
 /// [`shaped_button`] whose words follow the page's state, named
 /// `accessibility` for assistive technology (a name that may follow the
 /// page too), and whose glyph follows it too, turning into the web
@@ -1149,6 +1259,7 @@ pub fn shaped_button_as(
         false,
         nothing,
         glyph,
+        None,
         None,
         turning,
         label,
@@ -1186,6 +1297,7 @@ pub fn tinted_button_as(
         nothing,
         glyph,
         Some(glyph_tint),
+        None,
         turning,
         label,
         accessibility,
@@ -1244,6 +1356,7 @@ pub fn compact_button_before<B: IntoElement>(
         false,
         Some(before),
         move || glyph,
+        None,
         None,
         || false,
         SharedString::from(label),
@@ -1420,6 +1533,7 @@ pub fn big_accent_button(
         nothing,
         move || Some(glyph()),
         None,
+        None,
         turning,
         label,
         accessibility,
@@ -1445,6 +1559,7 @@ pub fn big_button_as(
         true,
         nothing,
         move || Some(glyph()),
+        None,
         None,
         turning,
         label,
@@ -1472,6 +1587,7 @@ pub fn launch_button(
         true,
         nothing,
         move || Some(glyph()),
+        None,
         None,
         turning,
         label,
@@ -1557,6 +1673,52 @@ pub fn mic_recorder(
                     .child(mic_bar(meter)),
             ),
     )
+}
+
+/// [`mic_recorder`] as a flex item sized by its content, as the web's stands
+/// in a row of a wrap (the `F5-TTS` form's): its column only as wide as the
+/// word over its bar, and so narrower while it records (`REC 1.2s`).
+pub fn mic_recorder_snug(
+    meter: impl Fn() -> MicMeter + Copy + 'static,
+    start_label: &'static str,
+    stop_label: &'static str,
+    toggle: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .gap_3()
+        .child(record_button(meter, start_label, stop_label, toggle))
+        .child(
+            view()
+                .w(move || px(mic_status_width(meter())))
+                .flex_col()
+                .gap_1()
+                .child(mic_status(meter))
+                .child(mic_bar(meter)),
+        )
+}
+
+/// How wide the recorder's column stands when its content sizes it: its
+/// word, and the clip badge beside it while it shows.
+fn mic_status_width(meter: MicMeter) -> f32 {
+    let word = measure_text(
+        &format!("{} 12px {MONO}", FontWeight::NORMAL.0),
+        &meter.status(),
+    )
+    .0;
+    if meter.clipping {
+        word + measure_text(
+            &format!(
+                "{} 10px -apple-system, system-ui, sans-serif",
+                FontWeight::SEMIBOLD.0
+            ),
+            "Clipping detected (peak ≥ 0.92)",
+        )
+        .0 + 12.0
+    } else {
+        word
+    }
 }
 
 /// [`mic_recorder`] on one line, as the web's `compact` recorder (a drop
@@ -1877,13 +2039,16 @@ pub enum Room {
     RegularWide,
     /// `px-3 py-2`: 34 tall, a little more at either side.
     TallWide,
+    /// `px-1.5 py-1`: 26 tall, less at either side (a number field beside a
+    /// text one).
+    Narrow,
 }
 
 impl Room {
     /// How tall the field stands.
     fn height(self) -> f32 {
         match self {
-            Self::Short => 26.0,
+            Self::Short | Self::Narrow => 26.0,
             Self::Regular | Self::RegularWide => 30.0,
             Self::Tall | Self::TallWide => 34.0,
         }
@@ -1892,6 +2057,7 @@ impl Room {
     /// The room at either side of its words.
     fn pad_x(self) -> f32 {
         match self {
+            Self::Narrow => 6.0,
             Self::Short => 8.0,
             Self::Regular | Self::Tall => 10.0,
             Self::RegularWide | Self::TallWide => 12.0,
@@ -2364,6 +2530,8 @@ mod tests {
             (Shape::Panel, 30.0),
             (Shape::PanelTall, 34.0),
             (Shape::Standard, 34.0),
+            (Shape::HeadAction, 26.0),
+            (Shape::FormAction, 32.0),
         ] {
             assert!(
                 (shape.height(Look::Plain) - height).abs() < 0.001,
@@ -2371,8 +2539,12 @@ mod tests {
                 shape.height(Look::Plain)
             );
         }
-        // The wizard's own action has no edge: 36.
+        // The wizard's own action has no edge: 36; the `F5-TTS` workbench's
+        // filled ones stand their body alone: 24, and the 30 the footer row
+        // stretches the save to.
         assert!((Shape::Roomy.height(Look::Fill) - 36.0).abs() < 0.001);
+        assert!((Shape::HeadAction.height(Look::FillMedium) - 24.0).abs() < 0.001);
+        assert!((Shape::FormAction.height(Look::FillMedium) - 30.0).abs() < 0.001);
     }
 
     #[test]
@@ -2383,6 +2555,7 @@ mod tests {
             (Room::RegularWide, 30.0, 12.0),
             (Room::Tall, 34.0, 10.0),
             (Room::TallWide, 34.0, 12.0),
+            (Room::Narrow, 26.0, 6.0),
         ] {
             assert_eq!(room.height(), height, "{room:?}");
             assert_eq!(room.pad_x(), pad_x, "{room:?}");

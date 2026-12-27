@@ -26,6 +26,8 @@ pub enum IconName {
     Radio,
     /// A flame: the Training Studio.
     Flame,
+    /// A lightning bolt: a few-step adapter's badge.
+    Zap,
     /// A ring missing its upper-right arc: lucide's `loader-circle`
     /// (`Loader2`), which the web Studio turns while something works.
     LoaderCircle,
@@ -390,6 +392,12 @@ impl IconName {
                 &[7.0, 17.0, 3.0, 21.0],
             ),
             IconName::Cpu => draw_cpu(painter),
+            IconName::Zap => polygon(
+                painter,
+                &[
+                    13.0, 2.0, 3.0, 14.0, 12.0, 14.0, 11.0, 22.0, 21.0, 10.0, 12.0, 10.0,
+                ],
+            ),
             IconName::Sun => draw_sun(painter),
             IconName::Moon => painter
                 .begin_path()

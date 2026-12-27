@@ -81,6 +81,23 @@ pub fn settings_muted() -> AdaptiveColor {
     AdaptiveColor::rgb(0x006B_685E, 0x00A6_A39A)
 }
 
+/// The ground of a count pill on a card: `#F5F3EC`, `#262624` at night (the
+/// web's `bg-[#F5F3EC] dark:bg-[#262624]`).
+#[must_use]
+pub fn pill() -> AdaptiveColor {
+    AdaptiveColor::rgb(0x00F5_F3EC, 0x0026_2624)
+}
+
+/// The veil of a history column at a page's right: white at seven tenths by
+/// day, `#181816` at nine at night (`bg-white/70 dark:bg-[#181816]/90`).
+#[must_use]
+pub fn veil() -> AdaptiveColor {
+    let mut veil = AdaptiveColor::rgb(0x00FF_FFFF, 0x0018_1816);
+    veil.light = veil.light.opacity(0.7);
+    veil.dark = veil.dark.opacity(0.9);
+    veil
+}
+
 /// A card's border.
 #[must_use]
 pub fn border() -> AdaptiveColor {
@@ -248,6 +265,27 @@ pub fn danger_fill() -> AdaptiveColor {
 #[must_use]
 pub fn danger_deep() -> AdaptiveColor {
     AdaptiveColor::rgb(0x00EF_4444, 0x00EF_4444)
+}
+
+/// The danger in a sentence of what went wrong, where the web says
+/// `text-red-700 dark:text-red-300` (the `F5-TTS` workbench's error).
+#[must_use]
+pub fn danger_words() -> AdaptiveColor {
+    AdaptiveColor::rgb(0x00B9_1C1C, 0x00FC_A5A5)
+}
+
+/// The danger in an icon's glyph, where the web says `text-red-600
+/// dark:text-red-400` (a delete beside a voice).
+#[must_use]
+pub fn danger_glyph() -> AdaptiveColor {
+    AdaptiveColor::rgb(0x00DC_2626, 0x00F8_7171)
+}
+
+/// A warning in a sentence: `amber-800` by day, `amber-200` at night (the
+/// `F5-TTS` workbench's banner).
+#[must_use]
+pub fn warn_words() -> AdaptiveColor {
+    AdaptiveColor::rgb(0x0092_400E, 0x00FD_E68A)
 }
 
 /// What a dialog is shown over: black at half, as the web Studio's

@@ -3,6 +3,7 @@
 pub mod asr;
 pub mod chat;
 pub mod decide;
+pub mod f5tts;
 pub mod music;
 pub mod realtime;
 pub mod recording;

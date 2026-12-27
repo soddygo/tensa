@@ -66,12 +66,13 @@ src/main.rs           the executable: the desktop backend of this OS
 src/shell.rs          the rail of tabs, the telemetry bar, the selected page
 src/store/            the state and what changes it: server config, runtime,
                       chat, users, settings, and one module per page (realtime,
-                      speech, asr, music, video, svg), with the root task
-                      runner and the job follower in store/media.rs
+                      speech and its F5-TTS workbench (f5tts), asr, music,
+                      video, svg), with the root task runner and the job
+                      follower in store/media.rs
 src/api/              the server's API: JSON shapes (dto), request/response
                       calls (client), streams (sse, sse_reqwest), the three
                       chat protocols, and one module per capability (speech,
-                      media)
+                      f5tts, media)
 src/audio/            the player (NSH's AudioPlayer) and the microphone (cpal)
 src/pages/            one file per tab (chat, realtime, speech, asr, music,
                       video, svg, runtime)
@@ -133,8 +134,9 @@ Phases 0–3 of `clade:PLAN-110`:
   24 kHz) goes up as PCM16, the reply's audio goes to the speaker, a
   barge-in or the Interrupt button cuts it; the events on a timeline; and
   the one-shot speech-in reasoning test of a WAV over `POST /v1/realtime/chat`.
-- **Speech**: VoxCPM or IndexTTS; the voice chosen from the server's presets,
-  cloned voices or IndexTTS voices; the tone presets, pitch, CFG, steps and
+- **Speech**: VoxCPM, IndexTTS or F5-TTS; the voice chosen from the server's
+  presets, cloned voices, IndexTTS voices or F5-TTS profiles; the tone
+  presets, pitch, CFG, steps and
   the rest of the advanced knobs; a reference clip; the clip played by NSH's
   `AudioPlayer` as the server streams it, saved as a WAV, and the history;
   the synthesis's status note and measures (`TTFA`, `RTF`, the audio's
@@ -148,7 +150,14 @@ Phases 0–3 of `clade:PLAN-110`:
   teleprompter booth at the list's right — the chosen clip with its
   delivery's tip, Record Clip / Stop & Inspect (Space), the saved take's
   quality and metrics with Clear Take, ← Prev / Next unrecorded / Replay
-  (R), and Auto-replay / Auto-advance.
+  (R), and Auto-replay / Auto-advance. The `F5-TTS` workbench is the web's
+  too: the voice profiles the server keeps (a reference clip, its
+  transcript and an optional `LoRA` adapter) and the one-shot reference; the
+  form that saves a profile, from the microphone or a file; the steps, the
+  guidance, the rate, the tail that skips it, `TeaCache`, the sway and the
+  seed; the stream played live with its time to first audio and its
+  realtime factor, or the WAV kept, summarised from the answer's headers;
+  and the clips `F5-TTS` made.
 - **Transcribe**: an audio file picked or the microphone recorded here
   (`cpal`, a WAV written by hand); the audio read as said and as written, one
   way (verbatim or clean), or a reference script placed on the words; the

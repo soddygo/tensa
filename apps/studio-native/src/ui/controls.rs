@@ -408,6 +408,9 @@ pub enum CheckLabel {
     Strong,
     /// `gap-2 text-xs text-[#57564F]`: a page's own switch (Music, SVG).
     Body,
+    /// `gap-1.5 text-xs text-[#141413]`: the `F5-TTS` workbench's switches,
+    /// their words in the text's own color.
+    Plain,
 }
 
 impl CheckLabel {
@@ -418,6 +421,7 @@ impl CheckLabel {
             Self::Small => (6.0, 11.0, FontWeight::NORMAL, palette::text_body()),
             Self::Strong => (6.0, 12.0, FontWeight::MEDIUM, palette::text()),
             Self::Body => (8.0, 12.0, FontWeight::NORMAL, palette::text_body()),
+            Self::Plain => (6.0, 12.0, FontWeight::NORMAL, palette::text()),
         }
     }
 
@@ -426,7 +430,7 @@ impl CheckLabel {
     fn line(self) -> f32 {
         match self {
             Self::Small => 11.0 * 1.5,
-            Self::Strong | Self::Body => 16.0,
+            Self::Strong | Self::Body | Self::Plain => 16.0,
         }
     }
 }
@@ -450,6 +454,31 @@ pub fn check_row_as(
     on: impl Fn() -> bool + 'static,
     set: impl Fn(bool) + 'static,
 ) -> impl IntoElement {
+    check_row_of(style, label, None, on, set)
+}
+
+/// [`check_row_as`] with a glyph between its box and its words, in the
+/// brand's color, as the web's first switch shows one (the `F5-TTS`
+/// workbench's Stream Playback and its radio).
+pub fn check_row_glyph(
+    style: CheckLabel,
+    label: &'static str,
+    glyph: IconName,
+    on: impl Fn() -> bool + 'static,
+    set: impl Fn(bool) + 'static,
+) -> impl IntoElement {
+    check_row_of(style, label, Some(glyph), on, set)
+}
+
+/// The web's checkbox with its words, and a glyph ahead of them when it
+/// has one.
+fn check_row_of(
+    style: CheckLabel,
+    label: &'static str,
+    glyph: Option<IconName>,
+    on: impl Fn() -> bool + 'static,
+    set: impl Fn(bool) + 'static,
+) -> impl IntoElement {
     let on = Rc::new(on);
     let square_on = Rc::clone(&on);
     let (gap, size, weight, tone) = style.measures();
@@ -462,6 +491,12 @@ pub fn check_row_as(
         .gap(px(gap))
         .indicator_style(|style| style.size(px(13.0)).items_center().justify_center())
         .indicator(tick_square(move || square_on()))
+        .children(glyph.map(|glyph| {
+            icon()
+                .name(glyph)
+                .size(14.0)
+                .tint(move || Tint::from(palette::accent()))
+        }))
         .child(
             text(label)
                 .text_size(px(size))

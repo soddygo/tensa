@@ -8,6 +8,7 @@
 pub mod asr;
 pub mod chance;
 pub mod decide;
+pub mod f5tts;
 pub mod media;
 pub mod mic;
 pub mod music;

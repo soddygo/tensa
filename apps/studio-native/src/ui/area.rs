@@ -190,6 +190,19 @@ impl AreaStyle {
         palette::border,
     );
 
+    /// `px-3 py-1.5 text-xs rounded-lg` on a card: the `F5-TTS` form's
+    /// transcript.
+    pub const CARD_SNUG: Self = Self::new(
+        12.0,
+        16.0,
+        12.0,
+        6.0,
+        8.0,
+        Face::System,
+        on_card,
+        palette::border,
+    );
+
     /// `px-3 py-2 text-xs` on a card: the Video page's negative prompt.
     pub const CARD_WIDE: Self = Self::new(
         12.0,
@@ -212,6 +225,19 @@ impl AreaStyle {
         12.0,
         Face::System,
         on_card,
+        palette::border,
+    );
+
+    /// `p-3 text-sm` on the page's cream, the browser's own line of 20: the
+    /// `F5-TTS` workbench's text.
+    pub const PROSE_PLAIN: Self = Self::new(
+        14.0,
+        20.0,
+        12.0,
+        12.0,
+        12.0,
+        Face::System,
+        palette::inner,
         palette::border,
     );
 
@@ -342,7 +368,7 @@ pub fn area_bound(
 #[cfg(test)]
 impl AreaStyle {
     /// Every recipe.
-    const fn all() -> [Self; 13] {
+    const fn all() -> [Self; 15] {
         [
             Self::CREAM,
             Self::CREAM_RELAXED,
@@ -350,8 +376,10 @@ impl AreaStyle {
             Self::STATE,
             Self::OPTIONS,
             Self::CARD,
+            Self::CARD_SNUG,
             Self::CARD_WIDE,
             Self::CARD_RELAXED,
+            Self::PROSE_PLAIN,
             Self::PROSE,
             Self::EDITORIAL,
             Self::INSTRUCTIONS,
@@ -373,7 +401,7 @@ mod tests {
     /// rows it gives it: a recipe must stand as tall.
     #[test]
     fn test_should_stand_as_tall_as_the_web_measured_its_textareas() {
-        let measured: [(AreaStyle, u32, f32); 16] = [
+        let measured: [(AreaStyle, u32, f32); 18] = [
             (AreaStyle::CREAM, 2, 54.0),
             (AreaStyle::CREAM_RELAXED, 4, 100.0),
             (AreaStyle::CREAM_RELAXED, 5, 119.5),
@@ -382,8 +410,10 @@ mod tests {
             (AreaStyle::STATE, 5, 123.5),
             (AreaStyle::OPTIONS, 3, 67.5),
             (AreaStyle::CARD, 2, 50.0),
+            (AreaStyle::CARD_SNUG, 2, 46.0),
             (AreaStyle::CARD_WIDE, 2, 50.0),
             (AreaStyle::CARD_RELAXED, 4, 100.0),
+            (AreaStyle::PROSE_PLAIN, 4, 106.0),
             (AreaStyle::PROSE, 6, 162.5),
             (AreaStyle::EDITORIAL, 8, 212.0),
             (AreaStyle::INSTRUCTIONS, 2, 58.0),

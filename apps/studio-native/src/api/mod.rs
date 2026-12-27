@@ -7,6 +7,7 @@ pub mod client;
 pub mod decide;
 pub mod download;
 pub mod dto;
+pub mod f5tts;
 pub mod media;
 pub mod multipart;
 pub mod openai;

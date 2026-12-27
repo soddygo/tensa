@@ -1,5 +1,7 @@
 //! Speech synthesis: what to say and how, the voices the server has, the clips
-//! made (the server's history of them, and the latest), and playing them.
+//! made (the server's history of them, and the latest), and playing them. The
+//! `VoxCPM` and `IndexTTS` workbenches' state is here; `F5-TTS`'s workbench
+//! keeps its own in [`super::f5tts`], and only its draft of what to say here.
 
 use std::{
     sync::{
@@ -64,7 +66,8 @@ pub fn reset_emotions() {
 pub struct EngineDraft {
     /// What to say.
     pub text: String,
-    /// The sampling temperature, as typed.
+    /// The sampling temperature, as typed (`F5-TTS` has none: empty, and
+    /// never read under it).
     pub temperature: String,
     /// The speaking rate.
     pub speed: f32,
@@ -94,6 +97,18 @@ impl EngineDraft {
             text: INDEX_SAMPLE.to_owned(),
             temperature: "0.8".to_owned(),
             ..Self::default()
+        }
+    }
+
+    /// `F5-TTS`'s: the web Studio's first sample prompt for it, the rate
+    /// both workbenches open on, and the seed its field opens on (`42`).
+    #[must_use]
+    pub fn f5tts() -> Self {
+        Self {
+            text: super::f5tts::SAMPLE_PROMPTS[0].1.to_owned(),
+            temperature: String::new(),
+            speed: 1.0,
+            seed: "42".to_owned(),
         }
     }
 }
@@ -271,8 +286,11 @@ impl Clip {
 /// The engine a model id names, as the server's history notes it.
 #[must_use]
 pub fn engine_of(model_id: &str) -> String {
-    if model_id.to_ascii_lowercase().contains("indextts") {
+    let id = model_id.to_ascii_lowercase();
+    if id.contains("indextts") {
         "indextts".to_owned()
+    } else if id.contains("f5") {
+        "f5tts".to_owned()
     } else {
         "voxcpm2".to_owned()
     }
@@ -298,18 +316,20 @@ impl From<HistoryEntry> for Clip {
 }
 
 /// How many of the server's clips a page of history shows, as the web Studio
-/// does: 12 for `IndexTTS`, 15 for `VoxCPM`.
+/// does: 12 for `IndexTTS`, 15 for `VoxCPM`, every one read for `F5-TTS`.
 #[must_use]
 pub fn history_shown(engine: TtsEngine) -> usize {
     match engine {
         TtsEngine::IndexTts => 12,
         TtsEngine::VoxCpm => 15,
+        TtsEngine::F5Tts => HISTORY_FETCHED,
     }
 }
 
 /// Whether `clip` is listed under `engine`, as the web Studio filters the
 /// history: `IndexTTS` lists what its engine or model made; `VoxCPM` what
-/// carries no engine note or its own.
+/// carries no engine note or its own; `F5-TTS` what its engine or a model
+/// with `f5` in its id made.
 #[must_use]
 pub fn clip_belongs(clip: &Clip, engine: TtsEngine) -> bool {
     let by_index = clip.engine.as_deref() == Some("indextts")
@@ -320,7 +340,15 @@ pub fn clip_belongs(clip: &Clip, engine: TtsEngine) -> bool {
             .engine
             .as_deref()
             .is_none_or(|engine| engine == "voxcpm2"),
+        TtsEngine::F5Tts => is_f5_clip(clip.engine.as_deref(), &clip.model_id),
     }
+}
+
+/// Whether a clip the history tells of is `F5-TTS`'s, as its workbench
+/// filters them: its engine notes `f5tts`, or its model's id says `f5`.
+#[must_use]
+pub fn is_f5_clip(engine: Option<&str>, model_id: &str) -> bool {
+    engine == Some("f5tts") || model_id.to_ascii_lowercase().contains("f5")
 }
 
 /// The clips the history has under `engine`, newest first: what its title
@@ -353,6 +381,7 @@ pub fn history_words(engine: TtsEngine) -> (&'static str, &'static str) {
     match engine {
         TtsEngine::IndexTts => ("Recent IndexTTS Clips", "No IndexTTS clips yet."),
         TtsEngine::VoxCpm => ("Recent History", "No generated clips yet."),
+        TtsEngine::F5Tts => ("F5-TTS History", "No F5-TTS clips generated yet."),
     }
 }
 
@@ -522,7 +551,7 @@ pub struct SpeechState {
     pub saving_voice: bool,
     /// Each engine's script and temperature, by [`TtsEngine`]: the one
     /// shown is [`Self::draft`].
-    pub drafts: [EngineDraft; 2],
+    pub drafts: [EngineDraft; 3],
     /// The script as it was before the last annotation, to put back.
     pub text_before_annotate: Option<String>,
     /// Whether the `IndexTTS` inline control cheatsheet is open.
@@ -683,7 +712,11 @@ impl Default for SpeechState {
             text_before_annotate: None,
             cheatsheet_open: false,
             index_advanced_open: false,
-            drafts: [EngineDraft::default(), EngineDraft::indextts()],
+            drafts: [
+                EngineDraft::default(),
+                EngineDraft::indextts(),
+                EngineDraft::f5tts(),
+            ],
             ref_audio: None,
             index_ref_audio: None,
             emo_audio: None,
@@ -859,15 +892,7 @@ pub fn pick_voice(value: &str) {
 /// Reads a clip's waveform from its WAV: an artifact from the server, a file
 /// from this device.
 pub async fn load_peaks(clip: &Clip) {
-    let bytes = match &clip.source {
-        ClipSource::Artifact(id) => api::speech::artifact(id).await.ok(),
-        ClipSource::File(path) => tokio::fs::read(path).await.ok(),
-    };
-    let Some(peaks) = bytes
-        .as_deref()
-        .and_then(|bytes| crate::audio::wav::read_wav(bytes).ok())
-        .map(|wav| crate::audio::wav::peaks(&wav.samples, 180))
-    else {
+    let Some(peaks) = peaks_of(clip).await else {
         return;
     };
     let id = clip.id.clone();
@@ -876,6 +901,19 @@ pub async fn load_peaks(clip: &Clip) {
             state.peaks = peaks;
         }
     });
+}
+
+/// A clip's waveform bars, read from its WAV: an artifact from the server,
+/// a file from this device; `None` when there is nothing to read.
+pub(crate) async fn peaks_of(clip: &Clip) -> Option<Vec<f32>> {
+    let bytes = match &clip.source {
+        ClipSource::Artifact(id) => api::speech::artifact(id).await.ok(),
+        ClipSource::File(path) => tokio::fs::read(path).await.ok(),
+    };
+    bytes
+        .as_deref()
+        .and_then(|bytes| crate::audio::wav::read_wav(bytes).ok())
+        .map(|wav| crate::audio::wav::peaks(&wav.samples, 180))
 }
 
 /// The `voxcpm speak` command that says the same thing as the form, as the
@@ -1416,6 +1454,8 @@ fn request_of(state: &SpeechState) -> Option<(SpeechRequest, StreamMeta)> {
     match state.engine {
         TtsEngine::VoxCpm => Some(voxcpm_request(state, seed)),
         TtsEngine::IndexTts => Some(index_tts_request(state, seed)),
+        // `F5-TTS`'s workbench makes its own request ([`super::f5tts`]).
+        TtsEngine::F5Tts => None,
     }
 }
 
@@ -1465,6 +1505,11 @@ fn voxcpm_request(state: &SpeechState, seed: Option<u64>) -> (SpeechRequest, Str
         stream: Some(state.stream),
         response_format: Some("wav".to_owned()),
         save_artifact: None,
+        ref_text: None,
+        sway: None,
+        use_epss: None,
+        cfg_skip_tail: None,
+        tea_cache_thresh: None,
     };
     let meta = StreamMeta {
         voice: match &state.voice {
@@ -1538,6 +1583,11 @@ fn index_tts_request(state: &SpeechState, seed: Option<u64>) -> (SpeechRequest, 
         stream: None,
         response_format: None,
         save_artifact: Some(true),
+        ref_text: None,
+        sway: None,
+        use_epss: None,
+        cfg_skip_tail: None,
+        tea_cache_thresh: None,
     };
     let meta = StreamMeta {
         // The summary names the profile chosen, or `ref-wav` when none is.
@@ -1564,10 +1614,10 @@ pub fn generate() -> bool {
 }
 
 /// `VoxCPM`'s ⌘+Enter on its text (the web Studio's own shortcut): whether
-/// this page takes it.
+/// this page takes it. `IndexTTS`'s and `F5-TTS`'s workbenches bind no key.
 #[must_use]
 pub fn takes_shortcut() -> bool {
-    speech().with(|state| state.engine != TtsEngine::IndexTts) && stage().get() == Stage::Speak
+    speech().with(|state| state.engine == TtsEngine::VoxCpm) && stage().get() == Stage::Speak
 }
 
 /// Says the text as the live stream, whatever the toggle says: ⌘+Enter on
@@ -1919,10 +1969,38 @@ fn set_failed(state: &mut SpeechState, index_tts: bool) {
 }
 
 /// Keeps what a stream played as a WAV this device holds, and makes it the
-/// latest clip; `None` when nothing arrived.
+/// latest clip; `None` when nothing arrived or the file could not be written
+/// (which is then the page's error).
 async fn keep_streamed_clip(bytes: &[u8], sample_rate: u32, meta: &StreamMeta) -> Option<Clip> {
+    let clip = keep_stream(&meta.title, &meta.model, bytes, sample_rate).await;
+    match clip {
+        Ok(clip) => {
+            let listed = clip.clone();
+            speech().update(move |state| {
+                state.clips.insert(0, listed.clone());
+                state.latest = Some(listed);
+                state.peaks.clear();
+            });
+            Some(clip)
+        }
+        Err(error) => {
+            speech().update(move |state| state.error = Some(error));
+            None
+        }
+    }
+}
+
+/// What a stream played, written as a WAV this device holds: the clip, with
+/// how long it is; `Err` when nothing arrived or the file could not be
+/// written (a clip whose file is missing would fail when pressed).
+pub(crate) async fn keep_stream(
+    title: &str,
+    model: &str,
+    bytes: &[u8],
+    sample_rate: u32,
+) -> Result<Clip, String> {
     if bytes.is_empty() {
-        return None;
+        return Err("nothing arrived".to_owned());
     }
     let samples: Vec<f32> = bytes
         .as_chunks::<2>()
@@ -1937,19 +2015,8 @@ async fn keep_streamed_clip(bytes: &[u8], sample_rate: u32, meta: &StreamMeta) -
     };
     let duration_ms = recording.duration().as_millis().try_into().ok();
     let path = std::env::temp_dir().join(format!("tensa-studio-{}.wav", api::dto::make_id("clip")));
-    if let Err(error) = write_bytes(path.clone(), recording.wav()).await {
-        // Not listed: a clip whose file is missing would fail when pressed.
-        speech().update(move |state| state.error = Some(error));
-        return None;
-    }
-    let clip = Clip::local(meta.title.clone(), duration_ms, &meta.model, path);
-    let listed = clip.clone();
-    speech().update(move |state| {
-        state.clips.insert(0, listed.clone());
-        state.latest = Some(listed);
-        state.peaks.clear();
-    });
-    Some(clip)
+    write_bytes(path.clone(), recording.wav()).await?;
+    Ok(Clip::local(title.to_owned(), duration_ms, model, path))
 }
 
 /// Saves the reference clip as a voice under the name typed, slugified as the
@@ -2251,7 +2318,11 @@ pub fn preview_chunks() {
 
 /// The clip a synthesis made: the server's artifact when it kept one, else a
 /// file this device wrote.
-async fn clip_of(title: &str, synthesized: &api::speech::Synthesized, model: &str) -> Clip {
+pub(crate) async fn clip_of(
+    title: &str,
+    synthesized: &api::speech::Synthesized,
+    model: &str,
+) -> Clip {
     if let Some(artifact_id) = synthesized.artifact_id.as_deref() {
         return Clip {
             id: artifact_id.to_owned(),
@@ -2291,35 +2362,38 @@ pub fn save_clip(clip: &Clip) {
     let clip = clip.clone();
     let file_name = download_name(&clip);
     runner::root_spawn(async move {
-        let Some(path) = ask_where_to_save(
-            "save clip",
-            file_dialog()
-                .file_name(file_name)
-                .filter(FileFilter::new("WAV", ["wav"]))
-                .title("Save the clip"),
-        )
-        .await
-        else {
-            return;
-        };
-        let bytes = if let Some(artifact_id) = clip.artifact_id() {
-            match api::speech::artifact(artifact_id).await {
-                Ok(bytes) => bytes,
-                Err(error) => {
-                    speech().update(|state| state.error = Some(error.to_string()));
-                    return;
-                }
-            }
-        } else {
-            let ClipSource::File(path) = &clip.source else {
-                return;
-            };
-            read_bytes(path.clone()).await
-        };
-        if let Err(error) = write_bytes(path, bytes).await {
-            speech().update(|state| state.error = Some(error));
+        if let Err(error) = save_clip_as(&clip, file_name).await {
+            speech().update(move |state| state.error = Some(error));
         }
     });
+}
+
+/// Asks where to save `clip` as `file_name` and writes it there; `Err` says
+/// why it could not be read or written, and `Ok` is also nothing saved (the
+/// dialog was left).
+pub(crate) async fn save_clip_as(clip: &Clip, file_name: String) -> Result<(), String> {
+    let Some(path) = ask_where_to_save(
+        "save clip",
+        file_dialog()
+            .file_name(file_name)
+            .filter(FileFilter::new("WAV", ["wav"]))
+            .title("Save the clip"),
+    )
+    .await
+    else {
+        return Ok(());
+    };
+    let bytes = if let Some(artifact_id) = clip.artifact_id() {
+        api::speech::artifact(artifact_id)
+            .await
+            .map_err(|error| error.to_string())?
+    } else {
+        let ClipSource::File(path) = &clip.source else {
+            return Ok(());
+        };
+        read_bytes(path.clone()).await
+    };
+    write_bytes(path, bytes).await
 }
 
 /// The file name a clip saves under, as the web Studio's downloads are
@@ -2346,7 +2420,8 @@ pub fn download_name(clip: &Clip) -> String {
     format!("{}-{id}.wav", if index { "indextts" } else { "voxcpm" })
 }
 
-async fn read_bytes(path: std::path::PathBuf) -> Vec<u8> {
+/// A file's bytes, empty when it could not be read.
+pub(crate) async fn read_bytes(path: std::path::PathBuf) -> Vec<u8> {
     tokio::fs::read(path).await.unwrap_or_default()
 }
 
@@ -2408,6 +2483,17 @@ mod tests {
         assert!(!clip_belongs(&index, TtsEngine::VoxCpm));
         assert_eq!(history_shown(TtsEngine::IndexTts), 12);
         assert_eq!(history_shown(TtsEngine::VoxCpm), 15);
+        // `F5-TTS`: what its engine made, or a model with `f5` in its id;
+        // the other engines' clips are not its, and its are not theirs.
+        let f5 = Clip::from(entry("e", "f5-tts", Some("f5tts"), 1));
+        let f5_untagged = Clip::from(entry("f", "my-f5tts", None, 1));
+        assert!(clip_belongs(&f5, TtsEngine::F5Tts));
+        assert!(clip_belongs(&f5_untagged, TtsEngine::F5Tts));
+        assert!(!clip_belongs(&f5, TtsEngine::VoxCpm));
+        assert!(!clip_belongs(&f5, TtsEngine::IndexTts));
+        assert!(!clip_belongs(&vox, TtsEngine::F5Tts));
+        assert_eq!(history_shown(TtsEngine::F5Tts), HISTORY_FETCHED);
+        assert_eq!(engine_of("f5-tts"), "f5tts");
     }
 
     #[test]
@@ -2472,6 +2558,7 @@ mod tests {
                     ..EngineDraft::default()
                 },
                 EngineDraft::indextts(),
+                EngineDraft::f5tts(),
             ],
             ..SpeechState::default()
         }
